@@ -1,0 +1,519 @@
+# -*- coding: utf-8 -*-
+"""网关端到端测试：假上游 + 进程内网关，覆盖 OpenAI / Anthropic / 生图 / 管理面。"""
+
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _harness as H  # noqa: E402
+
+gw, rc, raccoon_settings = H.modules()
+
+CHAT = {"model": "raccoon-8c4485",
+        "messages": [{"role": "user", "content": "你好"}]}
+
+
+class GatewayBase(unittest.TestCase):
+    seed = True
+    desktop_only = False
+
+    def setUp(self):
+        os.environ["RACCOON_QUIET"] = "1"
+        self.tmp = H.new_data_dir("raccoon-gw-")
+        self.data_dir = self.tmp.name
+        if self.desktop_only:
+            H.seed_account(self.data_dir, exp_offset=-10, source="desktop")
+        elif self.seed:
+            H.seed_account(self.data_dir)
+        H.enable(self.data_dir)
+        self.srv, self.state, self.upstream, self.restore = H.start_upstream()
+        self.httpd, self.base = H.start_gateway()
+        self._saved = (gw.API_KEY, gw.ADMIN_PASSWORD)
+        gw.API_KEY, gw.ADMIN_PASSWORD = "", ""
+        for name in ("invalidate_models", "invalidate_overview"):
+            fn = getattr(rc, name, None)
+            if fn is not None:
+                fn()
+
+    def tearDown(self):
+        gw.API_KEY, gw.ADMIN_PASSWORD = self._saved
+        H.stop_gateway(self.httpd)
+        H.stop_upstream(self.srv, self.restore)
+
+    # ---- 小工具 ----
+    def chat(self, stream=False, **over):
+        payload = dict(CHAT)
+        payload["stream"] = stream
+        payload.update(over)
+        return H.call_json(self.base, "POST", "/v1/chat/completions", body=payload)
+
+    def pool(self):
+        return rc.pool_for(self.data_dir, trigger_auto=False)
+
+    def chat_requests(self):
+        return [r for r in self.state.requests
+                if r[0] == "POST" and r[1].startswith("/api/web/llm/v2/chat/completions")]
+
+
+class BasicTest(GatewayBase):
+    def test_health(self):
+        status, _h, data = H.call_json(self.base, "GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["data_dir"], self.data_dir)
+
+    def test_panel_served(self):
+        status, _h, raw = H.call(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"raccoon2api-hub", raw)
+
+    def test_cors_preflight(self):
+        status, hdrs, _raw = H.call(self.base, "OPTIONS", "/v1/chat/completions")
+        self.assertEqual(status, 204)
+        allow = hdrs.get("Access-Control-Allow-Headers", "")
+        self.assertIn("anthropic-version", allow)
+        self.assertIn("X-Conversation-Id", allow)
+
+    def test_models_list(self):
+        status, _h, data = H.call_json(self.base, "GET", "/v1/models")
+        self.assertEqual(status, 200)
+        ids = [m["id"] for m in data["data"]]
+        self.assertIn("raccoon-8c4485", ids)
+        self.assertIn(rc.IMAGE_MODEL_ID, ids)
+
+    def test_invalid_json_body(self):
+        status, _h, data = H.call_json(self.base, "POST", "/v1/chat/completions",
+                                       raw=b"{not json")
+        self.assertEqual(status, 400)
+        self.assertIn("error", data)
+
+
+class ChatTest(GatewayBase):
+    def test_nonstream(self):
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], self.state.chat_text)
+        self.assertEqual(data["usage"]["prompt_tokens"], 11)
+        self.assertEqual(data["usage"]["completion_tokens"], 7)
+
+    def test_stream(self):
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        frames = H.sse_frames(raw)
+        self.assertEqual(H.stream_text(frames), self.state.chat_text)
+        self.assertEqual(frames[-1], "[DONE]")
+
+    def test_stream_carries_reasoning(self):
+        _s, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                             body=dict(CHAT, stream=True))
+        frames = [f for f in H.sse_frames(raw) if isinstance(f, dict)]
+        reasoning = ""
+        for frame in frames:
+            for choice in frame.get("choices") or []:
+                reasoning += (choice.get("delta") or {}).get("reasoning_content") or ""
+        self.assertEqual(reasoning, self.state.chat_reasoning)
+
+    def test_unknown_model_rejected(self):
+        status, _h, data = self.chat(stream=False, model="gpt-4o-mini")
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "model_not_found")
+        self.assertEqual(self.chat_requests(), [])
+
+    def test_model_alias(self):
+        rc.save_config(self.data_dir, {"model_aliases": {"gpt-4o": "raccoon-8c4485"}})
+        status, _h, data = self.chat(stream=False, model="gpt-4o")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["model"], "raccoon-8c4485")
+
+    def test_session_headers(self):
+        self.chat(stream=False)
+        headers = {k.lower(): v for k, v in (self.state.last_chat_headers or {}).items()}
+        self.assertIn("x-raccoon-session-id", headers)
+        self.assertIn("x-raccoon-turn-id", headers)
+        self.assertTrue(headers["x-raccoon-session-id"].startswith("ses-"))
+
+    def test_same_session_reuses_session_id(self):
+        self.chat(stream=False)
+        first = self.state.last_chat_headers.get("X-RACCOON-Session-ID")
+        self.chat(stream=False)
+        second = self.state.last_chat_headers.get("X-RACCOON-Session-ID")
+        self.assertEqual(first, second)
+
+    def test_max_tokens_range_is_clamped_and_retried(self):
+        self.state.max_tokens_range_once = True
+        status, _h, data = self.chat(stream=False, max_tokens=8192)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], self.state.chat_text)
+        self.assertGreaterEqual(len(self.chat_requests()), 2)
+
+    def test_escalation_nonstream(self):
+        self.state.empty_length_once = True
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], self.state.chat_text)
+        self.assertEqual(int(self.state.last_body["max_tokens"]), rc.ESCALATED_MAX_TOKENS)
+        rows = [r for r in gw.read_usage(50) if r.get("kind") == "chat"]
+        self.assertTrue(rows[-1].get("escalated"))
+
+    def test_escalation_stream(self):
+        self.state.empty_length_once = True
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        frames = H.sse_frames(raw)
+        self.assertEqual(H.stream_text(frames), self.state.chat_text)
+
+    def test_escalation_still_empty_returns_502(self):
+        self.state.chat_text = ""
+        self.state.chat_finish_reason = "length"
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 502)
+        self.assertIn("额度", data["error"]["message"])
+
+    def test_loop_guard_nonstream(self):
+        self.state.chat_text = "这是一行足够长的重复内容用于触发复读守卫\n" * 12
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 502)
+        self.assertIn("复读", data["error"]["message"])
+
+    def test_loop_guard_stream(self):
+        self.state.chat_text = "这是一行足够长的重复内容用于触发复读守卫\n" * 12
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        frames = [f for f in H.sse_frames(raw) if isinstance(f, dict)]
+        errors = [f for f in frames if isinstance(f.get("error"), dict)]
+        self.assertTrue(errors)
+        self.assertIn("复读", errors[0]["error"]["message"])
+
+    def test_loop_guard_can_be_disabled(self):
+        rc.save_config(self.data_dir, {"loop_guard": False})
+        self.state.chat_text = "这是一行足够长的重复内容用于触发复读守卫\n" * 12
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        self.assertIn("重复内容", data["choices"][0]["message"]["content"])
+
+    def test_restricted_account_is_parked(self):
+        self.state.restricted_once = True
+        status, _h, _data = self.chat(stream=False)
+        self.assertGreaterEqual(status, 400)
+        acct = self.pool().accounts[0]
+        self.assertTrue(acct.view()["restricted"])
+        self.assertFalse(acct.healthy())
+
+    def test_usage_recorded(self):
+        self.chat(stream=False)
+        rows = gw.read_usage(10)
+        self.assertTrue(rows)
+        last = rows[-1]
+        self.assertEqual(last["kind"], "chat")
+        self.assertEqual(last["model"], "raccoon-8c4485")
+        self.assertEqual(last["account"], "10086")
+        self.assertEqual(last["status"], 200)
+
+
+class AnthropicTest(GatewayBase):
+    def body(self, stream=False, **over):
+        payload = {"model": "raccoon-8c4485", "max_tokens": 128,
+                   "messages": [{"role": "user", "content": "你好"}],
+                   "stream": stream}
+        payload.update(over)
+        return payload
+
+    def test_nonstream(self):
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body=self.body())
+        self.assertEqual(status, 200)
+        self.assertEqual(data["type"], "message")
+        self.assertEqual(data["role"], "assistant")
+        self.assertEqual(data["stop_reason"], "end_turn")
+        texts = [b["text"] for b in data["content"] if b["type"] == "text"]
+        self.assertEqual("".join(texts), self.state.chat_text)
+        self.assertEqual(data["usage"]["input_tokens"], 11)
+        self.assertEqual(data["usage"]["output_tokens"], 7)
+
+    def test_stream(self):
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body(stream=True))
+        self.assertEqual(status, 200)
+        frames = [f for f in H.sse_frames(raw) if isinstance(f, dict)]
+        types = [f.get("type") for f in frames]
+        self.assertEqual(types[0], "message_start")
+        self.assertEqual(types[-1], "message_stop")
+        self.assertEqual(H.anthropic_text(frames), self.state.chat_text)
+
+    def test_stream_tool_use(self):
+        self.state.chat_tool_calls = [{"index": 0, "id": "c1", "type": "function",
+                                       "function": {"name": "f", "arguments": "{}"}}]
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body(stream=True))
+        self.assertEqual(status, 200)
+        frames = [f for f in H.sse_frames(raw) if isinstance(f, dict)]
+        starts = [f for f in frames if f.get("type") == "content_block_start"]
+        tool_starts = [f for f in starts
+                       if f["content_block"].get("type") == "tool_use"]
+        self.assertTrue(tool_starts)
+        self.assertEqual(tool_starts[0]["content_block"]["name"], "f")
+        delta = [f for f in frames if f.get("type") == "message_delta"][0]
+        self.assertEqual(delta["delta"]["stop_reason"], "tool_use")
+
+    def test_count_tokens(self):
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages/count_tokens",
+                                       body=self.body())
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(data["input_tokens"], 1)
+
+    def test_system_and_tools_are_translated(self):
+        status, _h, _data = H.call_json(self.base, "POST", "/v1/messages", body=self.body(
+            system="你是助手",
+            tools=[{"name": "get_weather", "description": "天气",
+                    "input_schema": {"type": "object", "properties": {}}}],
+            tool_choice={"type": "any"}))
+        self.assertEqual(status, 200)
+        sent = self.state.last_body
+        self.assertEqual(sent["messages"][0]["role"], "system")
+        self.assertEqual(sent["tools"][0]["function"]["name"], "get_weather")
+        self.assertEqual(sent["tool_choice"], "required")
+
+    def test_unknown_model_rejected(self):
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages",
+                                       body=self.body(model="claude-3-opus"))
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "model_not_found")
+
+    def test_missing_messages(self):
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages",
+                                       body={"model": "raccoon-8c4485"})
+        self.assertEqual(status, 400)
+        self.assertIn("messages", data["error"]["message"])
+
+
+class ImageTest(GatewayBase):
+    def test_generation(self):
+        status, _h, data = H.call_json(self.base, "POST", "/v1/images/generations",
+                                       body={"prompt": "一只浣熊"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["data"][0]["b64_json"])
+
+    def test_generation_with_alias(self):
+        alias = rc.IMAGE_ALIASES[0]
+        status, _h, data = H.call_json(self.base, "POST", "/v1/images/generations",
+                                       body={"model": alias, "prompt": "x"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["data"])
+
+    def test_unknown_image_model(self):
+        status, _h, data = H.call_json(self.base, "POST", "/v1/images/generations",
+                                       body={"model": "not-a-model", "prompt": "x"})
+        self.assertEqual(status, 400)
+        self.assertIn("未知生图模型", data["error"]["message"])
+
+    def test_images_disabled(self):
+        rc.save_config(self.data_dir, {"images_enabled": False})
+        status, _h, data = H.call_json(self.base, "POST", "/v1/images/generations",
+                                        body={"prompt": "x"})
+        self.assertEqual(status, 400)
+        self.assertIn("关闭", data["error"]["message"])
+
+    def test_edit_json(self):
+        status, _h, data = H.call_json(self.base, "POST", "/v1/images/edits",
+                                       body={"prompt": "改成夜景",
+                                             "image": "data:image/png;base64,iVBORw0KGgo="})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["data"][0]["b64_json"])
+
+
+class AuthTest(GatewayBase):
+    def test_api_key_required(self):
+        gw.API_KEY = "sk-test"
+        status, _h, _data = H.call_json(self.base, "GET", "/v1/models")
+        self.assertEqual(status, 401)
+        status, _h, _data = H.call_json(self.base, "GET", "/v1/models",
+                                        headers={"Authorization": "Bearer sk-test"})
+        self.assertEqual(status, 200)
+
+    def test_api_key_via_x_api_key(self):
+        gw.API_KEY = "sk-test"
+        status, _h, _data = H.call_json(self.base, "GET", "/v1/models",
+                                        headers={"X-API-Key": "sk-test"})
+        self.assertEqual(status, 200)
+
+    def test_api_key_wrong(self):
+        gw.API_KEY = "sk-test"
+        status, _h, _data = H.call_json(self.base, "GET", "/v1/models",
+                                        headers={"Authorization": "Bearer nope"})
+        self.assertEqual(status, 401)
+
+    def test_admin_requires_password(self):
+        gw.ADMIN_PASSWORD = "pw"
+        status, _h, _data = H.call_json(self.base, "GET", "/admin/state")
+        self.assertEqual(status, 401)
+        status, _h, data = H.call_json(self.base, "GET", "/admin/state",
+                                       headers={"Authorization": "Bearer pw"})
+        self.assertEqual(status, 200)
+        self.assertIn("raccoon", data)
+        self.assertIn("proxy_slots", data)
+        self.assertIn("model_reasoning_efforts", data)
+        self.assertFalse(data["api_key_set"])
+
+    def test_admin_login_cookie(self):
+        gw.ADMIN_PASSWORD = "pw"
+        status, hdrs, _data = H.call_json(self.base, "POST", "/admin/login",
+                                          body={"password": "pw"})
+        self.assertEqual(status, 200)
+        cookie = hdrs.get("Set-Cookie", "")
+        self.assertIn("rc_session=", cookie)
+        token = cookie.split("rc_session=", 1)[1].split(";", 1)[0]
+        status, _h, _data = H.call_json(self.base, "GET", "/admin/state",
+                                        headers={"Cookie": "rc_session=%s" % token})
+        self.assertEqual(status, 200)
+
+    def test_admin_login_wrong_password(self):
+        gw.ADMIN_PASSWORD = "pw"
+        status, _h, _data = H.call_json(self.base, "POST", "/admin/login",
+                                        body={"password": "bad"})
+        self.assertEqual(status, 401)
+
+
+class AdminTest(GatewayBase):
+    def setUp(self):
+        super().setUp()
+        gw.ADMIN_PASSWORD = "pw"
+        self.auth = {"Authorization": "Bearer pw"}
+
+    def test_state_shape(self):
+        status, _h, data = H.call_json(self.base, "GET", "/admin/state", headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["data_dir"], self.data_dir)
+        self.assertTrue(data["admin_password_set"])
+        self.assertIn("overview", data)
+        self.assertEqual(data["default_model"], rc.DEFAULT_MODEL)
+
+    def test_settings_roundtrip(self):
+        status, _h, _data = H.call_json(self.base, "POST", "/admin/settings",
+                                        body={"raccoon": {"max_concurrent": 3,
+                                                          "strict_models": False}},
+                                        headers=self.auth)
+        self.assertEqual(status, 200)
+        cfg = rc.load_config(self.data_dir)
+        self.assertEqual(cfg["max_concurrent"], 3)
+        self.assertFalse(cfg["strict_models"])
+
+    def test_settings_proxy_slots_and_efforts(self):
+        status, _h, _data = H.call_json(self.base, "POST", "/admin/settings", body={
+            "proxy_slots": [{"url": "http://127.0.0.1:1080", "enabled": True}],
+            "model_reasoning_efforts": {"sn-glm-5-3": {"effort": "high"}},
+        }, headers=self.auth)
+        self.assertEqual(status, 200)
+        slots = raccoon_settings.proxy_slots(self.data_dir)
+        self.assertEqual(len(slots), 1)
+        self.assertEqual(slots[0]["url"], "http://127.0.0.1:1080")
+        rules = raccoon_settings.model_reasoning_efforts(self.data_dir)
+        self.assertEqual(rules["sn-glm-5-3"]["effort"], "high")
+
+    def test_accounts_listing(self):
+        status, _h, data = H.call_json(self.base, "GET", "/admin/accounts", headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(data["accounts"]), 1)
+        self.assertEqual(data["accounts"][0]["uid"], "10086")
+
+    def test_note_and_disable_enable(self):
+        H.call_json(self.base, "POST", "/admin/accounts/note",
+                    body={"uid": "10086", "note": "主号"}, headers=self.auth)
+        H.call_json(self.base, "POST", "/admin/accounts/disable",
+                    body={"uid": "10086"}, headers=self.auth)
+        _s, _h, data = H.call_json(self.base, "GET", "/admin/accounts", headers=self.auth)
+        acct = data["accounts"][0]
+        self.assertEqual(acct["note"], "主号")
+        self.assertTrue(acct["disabled"])
+        H.call_json(self.base, "POST", "/admin/accounts/enable",
+                    body={"uid": "10086"}, headers=self.auth)
+        _s, _h, data = H.call_json(self.base, "GET", "/admin/accounts", headers=self.auth)
+        self.assertFalse(data["accounts"][0]["disabled"])
+
+    def test_set_all_and_delete(self):
+        H.call_json(self.base, "POST", "/admin/accounts/set-all",
+                    body={"enabled": False}, headers=self.auth)
+        _s, _h, data = H.call_json(self.base, "GET", "/admin/accounts", headers=self.auth)
+        self.assertTrue(data["accounts"][0]["disabled"])
+        H.call_json(self.base, "POST", "/admin/accounts/delete",
+                    body={"uid": "10086"}, headers=self.auth)
+        _s, _h, data = H.call_json(self.base, "GET", "/admin/accounts", headers=self.auth)
+        self.assertEqual(data["accounts"], [])
+
+    def test_usage_endpoint(self):
+        self.chat(stream=False)
+        status, _h, data = H.call_json(self.base, "GET", "/admin/usage?limit=50",
+                                       headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["rows"])
+        self.assertGreaterEqual(data["summary"]["totals"]["requests"], 1)
+
+    def test_credits_refresh(self):
+        status, _h, data = H.call_json(self.base, "POST", "/admin/credits/refresh",
+                                       body={}, headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(data.get("ok", True))
+
+    def test_models_refresh(self):
+        status, _h, data = H.call_json(self.base, "POST", "/admin/models/refresh",
+                                       body={}, headers=self.auth)
+        self.assertEqual(status, 200)
+
+    def test_test_endpoint(self):
+        status, _h, data = H.call_json(self.base, "POST", "/admin/test",
+                                       body={}, headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+
+    def test_import_credentials(self):
+        H.call_json(self.base, "POST", "/admin/accounts/delete",
+                    body={"uid": "10086"}, headers=self.auth)
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/import", body={
+            "text": json.dumps({"uid": "20086", "nickname": "导入号",
+                                "access_token": H.fake.make_jwt("20086"),
+                                "refresh_token": "rac-refresh-x"}),
+        }, headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        _s, _h, listing = H.call_json(self.base, "GET", "/admin/accounts", headers=self.auth)
+        self.assertIn("20086", [a["uid"] for a in listing["accounts"]])
+
+    def test_import_callback_url(self):
+        H.call_json(self.base, "POST", "/admin/accounts/delete",
+                    body={"uid": "10086"}, headers=self.auth)
+        status, _h, data = H.call_json(
+            self.base, "POST", "/admin/accounts/import",
+            body={"callback_url": "http://127.0.0.1:8788/auth/callback?code=good_code&state=x"},
+            headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+
+    def test_unknown_admin_endpoint(self):
+        status, _h, _data = H.call_json(self.base, "GET", "/admin/nope", headers=self.auth)
+        self.assertEqual(status, 404)
+
+
+class DesktopImportGateTest(GatewayBase):
+    seed = False
+    desktop_only = True
+
+    def refresh_calls(self):
+        return [r for r in self.state.requests
+                if r[0] == "POST" and r[1].startswith("/api/web/auth/v1/refresh")]
+
+    def test_desktop_account_is_not_refreshed_by_default(self):
+        status, _h, _data = self.chat(stream=False)
+        self.assertGreaterEqual(status, 400)
+        self.assertEqual(self.refresh_calls(), [])
+
+    def test_desktop_account_refreshes_when_allowed(self):
+        rc.save_config(self.data_dir, {"refresh_desktop_imports": True})
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], self.state.chat_text)
+        self.assertTrue(self.refresh_calls())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

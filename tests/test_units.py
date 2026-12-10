@@ -1,0 +1,429 @@
+# -*- coding: utf-8 -*-
+"""纯单元测试：出站规整、错误分类、模型解析、复读守卫、Anthropic 翻译、帧工具。
+
+不联网、不起 HTTP 服务。
+"""
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _harness as H  # noqa: E402
+
+gw, rc, raccoon_settings = H.modules()
+import raccoon_anthropic as ra  # noqa: E402
+import raccoon_loopguard  # noqa: E402
+
+
+class BuildChatBodyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-units-")
+        self.cfg = rc.load_config(self.tmp.name)
+
+    def test_drops_unknown_fields_and_folds_max_tokens(self):
+        body, _ = rc.build_chat_body({
+            "model": "raccoon-8c4485",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.7,
+            "presence_penalty": 1,
+            "max_completion_tokens": 16,
+            "conversation_id": "x",
+            "cache_control": {"type": "ephemeral"},
+        }, self.cfg)
+        self.assertNotIn("temperature", body)
+        self.assertNotIn("presence_penalty", body)
+        self.assertNotIn("conversation_id", body)
+        self.assertNotIn("cache_control", body)
+        self.assertNotIn("max_completion_tokens", body)
+        self.assertIn("max_tokens", body)
+        self.assertGreaterEqual(int(body["max_tokens"]), 16)
+        self.assertTrue(body["stream"])
+        for key in body:
+            self.assertIn(key, rc.CHAT_FIELD_ALLOWLIST)
+
+    def test_reasoning_effort_none_becomes_disabled_thinking(self):
+        body, _ = rc.build_chat_body({
+            "model": "raccoon-8c4485",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+        }, self.cfg)
+        self.assertNotIn("reasoning_effort", body)
+        self.assertEqual(body["extra_body"]["thinking"], {"type": "disabled"})
+
+    def test_top_level_thinking_dict_is_moved_and_extra_body_kept(self):
+        body, _ = rc.build_chat_body({
+            "model": "raccoon-8c4485",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled"},
+            "extra_body": {"foo": "bar"},
+        }, self.cfg)
+        self.assertNotIn("thinking", body)
+        self.assertEqual(body["extra_body"]["thinking"], {"type": "enabled"})
+        self.assertEqual(body["extra_body"]["foo"], "bar")
+
+    def test_enable_thinking_false_disables(self):
+        body, _ = rc.build_chat_body({
+            "model": "raccoon-8c4485",
+            "messages": [{"role": "user", "content": "hi"}],
+            "enable_thinking": False,
+        }, self.cfg)
+        self.assertNotIn("enable_thinking", body)
+        self.assertEqual(body["extra_body"]["thinking"], {"type": "disabled"})
+
+    def test_extra_fields_are_forwarded_when_whitelisted(self):
+        cfg = rc.load_config(self.tmp.name)
+        cfg["chat_extra_fields"] = ["top_k"]
+        body, _ = rc.build_chat_body({
+            "model": "raccoon-8c4485",
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_k": 20,
+        }, cfg)
+        self.assertEqual(body.get("top_k"), 20)
+
+
+class ClassifyErrorTest(unittest.TestCase):
+    def test_restricted_signal(self):
+        self.assertEqual(
+            rc._classify_error(429, '{"code":200109,"message":"临时限制使用"}'),
+            "restricted")
+
+    def test_soft_rate_still_soft(self):
+        self.assertEqual(
+            rc._classify_error(429, '{"code":200103,"message":"limiter_request_error"}'),
+            "soft_rate")
+
+    def test_param_error_wins_over_restricted_words(self):
+        # 参数错优先，避免把 400 的普通报错误判成风控
+        kind = rc._classify_error(400, '{"error":{"message":"max_tokens range must be [1, 4096]"}}')
+        self.assertNotEqual(kind, "restricted")
+        self.assertIn(kind, ("client", "param"))
+
+    def test_stream_text_restricted(self):
+        self.assertEqual(
+            rc._classify_stream_text('{"code":200108,"message":"非官方客户端"}'),
+            "restricted")
+
+
+class ResolveModelTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-resolve-")
+        self.cfg = rc.load_config(self.tmp.name)
+        self.cfg["strict_models"] = True
+        self._saved = rc.model_entries
+        rc.model_entries = lambda cfg: [
+            {"id": "raccoon-8c4485"}, {"id": "sn-glm-5-3"}]
+
+    def tearDown(self):
+        rc.model_entries = self._saved
+
+    def test_exact_alias(self):
+        self.cfg["model_aliases"] = {"gpt-4o": "sn-glm-5-3"}
+        model, err = gw.resolve_model("gpt-4o", self.cfg)
+        self.assertEqual((model, err), ("sn-glm-5-3", ""))
+
+    def test_prefix_alias(self):
+        self.cfg["model_aliases"] = {"claude-*": "sn-glm-5-3"}
+        model, err = gw.resolve_model("claude-sonnet-4-20250514", self.cfg)
+        self.assertEqual((model, err), ("sn-glm-5-3", ""))
+
+    def test_unknown_model_rejected(self):
+        model, err = gw.resolve_model("no-such-model", self.cfg)
+        self.assertEqual(model, "no-such-model")
+        self.assertIn("未知模型", err)
+
+    def test_known_model_passes(self):
+        model, err = gw.resolve_model("sn-glm-5-3", self.cfg)
+        self.assertEqual((model, err), ("sn-glm-5-3", ""))
+
+    def test_strict_off_allows_unknown(self):
+        self.cfg["strict_models"] = False
+        model, err = gw.resolve_model("no-such-model", self.cfg)
+        self.assertEqual((model, err), ("no-such-model", ""))
+
+    def test_empty_name_falls_back_to_default(self):
+        model, err = gw.resolve_model("", self.cfg)
+        self.assertEqual(model, rc.DEFAULT_MODEL)
+        self.assertEqual(err, "")
+
+    def test_image_model_always_allowed(self):
+        model, err = gw.resolve_model(rc.IMAGE_MODEL_ID, self.cfg)
+        self.assertEqual(model, rc.IMAGE_MODEL_ID)
+        self.assertEqual(err, "")
+
+
+class LoopGuardTest(unittest.TestCase):
+    def test_long_line_repeat_trips(self):
+        guard = raccoon_loopguard.LoopGuard()
+        line = "这是一行足够长的重复内容用于触发复读守卫"
+        hit = False
+        for _ in range(12):
+            hit = guard.feed(line + "\n") or hit
+        self.assertTrue(hit)
+        self.assertEqual(guard.tripped, "line")
+
+    def test_repeat_without_newline_trips_period_rule(self):
+        guard = raccoon_loopguard.LoopGuard()
+        hit = False
+        for _ in range(20):
+            hit = guard.feed("这是一行足够长的重复内容用于触发复读守卫") or hit
+        self.assertTrue(hit)
+        self.assertEqual(guard.tripped, "period")
+
+    def test_period_repeat_trips(self):
+        guard = raccoon_loopguard.LoopGuard()
+        hit = False
+        for _ in range(4):
+            hit = guard.feed("abc" * 40) or hit
+        self.assertTrue(hit)
+
+    def test_varied_text_does_not_trip(self):
+        guard = raccoon_loopguard.LoopGuard()
+        for i in range(200):
+            self.assertFalse(guard.feed("第 %d 行不同的内容 %s" % (i, "x" * (i % 17))))
+        self.assertFalse(guard.tripped)
+
+    def test_short_line_repeat_does_not_trip(self):
+        guard = raccoon_loopguard.LoopGuard()
+        hit = False
+        for _ in range(40):
+            hit = guard.feed("ok") or hit
+        self.assertFalse(hit)
+
+
+class AnthropicTranslateTest(unittest.TestCase):
+    def test_to_chat_payload_basic(self):
+        out = ra.to_chat_payload({
+            "model": "claude-sonnet-4",
+            "system": "你是助手",
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "你好"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "get_weather",
+                     "input": {"city": "上海"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "晴"}]},
+            ],
+            "tools": [{"name": "get_weather", "description": "天气",
+                       "input_schema": {"type": "object", "properties": {}}}],
+            "tool_choice": {"type": "any"},
+            "stop_sequences": ["END"],
+        })
+        self.assertEqual(out["model"], "claude-sonnet-4")
+        self.assertEqual(out["max_tokens"], 128)
+        self.assertEqual(out["stop"], ["END"])
+        self.assertEqual(out["tool_choice"], "required")
+        self.assertEqual(out["messages"][0], {"role": "system", "content": "你是助手"})
+        self.assertEqual(out["messages"][1]["content"], "你好")
+        self.assertEqual(out["messages"][2]["tool_calls"][0]["function"]["name"], "get_weather")
+        self.assertEqual(out["messages"][3]["role"], "tool")
+        self.assertEqual(out["messages"][3]["tool_call_id"], "t1")
+        self.assertEqual(len(out["messages"]), 4)  # 只有 tool_result 的轮不补空 user 消息
+        self.assertEqual(out["tools"][0]["type"], "function")
+
+    def test_to_chat_payload_defaults_max_tokens(self):
+        out = ra.to_chat_payload({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(out["max_tokens"], 4096)
+
+    def test_image_block_base64(self):
+        out = ra.to_chat_payload({"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                         "data": "AAAA"}}]}]})
+        content = out["messages"][0]["content"]
+        self.assertEqual(content[0]["type"], "image_url")
+        self.assertTrue(content[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_from_chat_response_text_and_thinking(self):
+        msg = ra.from_chat_response({
+            "id": "chatcmpl-1",
+            "model": "sn-glm-5-3",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "答案",
+                "reasoning_content": "推理"}}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+        }, model="sn-glm-5-3")
+        self.assertEqual(msg["type"], "message")
+        self.assertEqual(msg["stop_reason"], "end_turn")
+        self.assertEqual([b["type"] for b in msg["content"]], ["thinking", "text"])
+        self.assertEqual(msg["content"][1]["text"], "答案")
+        self.assertEqual(msg["usage"], {"input_tokens": 11, "output_tokens": 7})
+
+    def test_from_chat_response_tool_use_and_length(self):
+        msg = ra.from_chat_response({
+            "id": "chatcmpl-2",
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "c1", "function": {
+                    "name": "f", "arguments": '{"a":1}'}}]}}],
+        })
+        self.assertEqual(msg["stop_reason"], "tool_use")
+        block = msg["content"][0]
+        self.assertEqual(block["type"], "tool_use")
+        self.assertEqual(block["input"], {"a": 1})
+
+        msg2 = ra.from_chat_response({
+            "id": "x", "choices": [{"index": 0, "finish_reason": "length",
+                                    "message": {"content": "部分"}}]})
+        self.assertEqual(msg2["stop_reason"], "max_tokens")
+
+    def test_from_chat_response_empty_content_gets_text_block(self):
+        msg = ra.from_chat_response({"id": "x", "choices": [
+            {"index": 0, "finish_reason": "stop", "message": {"content": ""}}]})
+        self.assertEqual(msg["content"], [{"type": "text", "text": ""}])
+
+    def test_translate_stream_terminates(self):
+        frames = [
+            'data: {"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"想"},"finish_reason":null}]}\n\n'.encode("utf-8"),
+            'data: {"id":"1","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":"stop"}]}\n\n'.encode("utf-8"),
+            b'data: {"id":"1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\n',
+            b'data: [DONE]\n\n',
+        ]
+        out = b"".join(ra.translate_stream(frames, model="sn-glm-5-3", message_id="msg_t"))
+        events = H.sse_frames(out)
+        types = [e.get("type") for e in events if isinstance(e, dict)]
+        self.assertEqual(types[0], "message_start")
+        self.assertIn("content_block_start", types)
+        self.assertIn("content_block_delta", types)
+        self.assertEqual(types[-1], "message_stop")
+        self.assertEqual(H.anthropic_text(events), "你好")
+        delta = [e for e in events if isinstance(e, dict) and e.get("type") == "message_delta"][0]
+        self.assertEqual(delta["delta"]["stop_reason"], "end_turn")
+        self.assertEqual(delta["usage"]["output_tokens"], 3)
+
+    def test_translate_stream_error_frame(self):
+        frames = ['data: {"error":{"type":"api_error","message":"上游炸了"}}\n\n'.encode("utf-8")]
+        out = b"".join(ra.translate_stream(frames, model="m", message_id="msg_e"))
+        events = [e for e in H.sse_frames(out) if isinstance(e, dict)]
+        self.assertEqual(events[0]["type"], "error")
+        self.assertEqual(events[-1]["type"], "message_stop")
+
+    def test_translate_stream_tool_calls(self):
+        frames = [
+            b'data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1",'
+            b'"function":{"name":"f","arguments":"{\\"a\\":"}}]},"finish_reason":null}]}\n\n',
+            b'data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
+            b'"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+        ]
+        out = b"".join(ra.translate_stream(frames, model="m", message_id="msg_tool"))
+        events = [e for e in H.sse_frames(out) if isinstance(e, dict)]
+        starts = [e for e in events if e.get("type") == "content_block_start"]
+        self.assertEqual(starts[0]["content_block"]["type"], "tool_use")
+        self.assertEqual(starts[0]["content_block"]["name"], "f")
+        delta = [e for e in events if e.get("type") == "message_delta"][0]
+        self.assertEqual(delta["delta"]["stop_reason"], "tool_use")
+
+    def test_count_tokens(self):
+        small = ra.count_tokens({"messages": [{"role": "user", "content": "hi"}]})
+        big = ra.count_tokens({"system": "很长的系统提示" * 50,
+                               "messages": [{"role": "user", "content": [
+                                   {"type": "text", "text": "问题" * 100}]}]})
+        self.assertGreaterEqual(small["input_tokens"], 1)
+        self.assertGreater(big["input_tokens"], small["input_tokens"])
+        self.assertGreaterEqual(
+            ra.count_tokens({"messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "data": "AA"}}]}]})
+            ["input_tokens"], 1500)
+
+
+class FrameToolsTest(unittest.TestCase):
+    def test_scan_frame(self):
+        content, reasoning, finish, usage = gw.scan_frame(
+            ('data: {"choices":[{"index":0,"delta":{"content":"你","reasoning_content":"想"},'
+             '"finish_reason":"stop"}],"usage":{"prompt_tokens":1}}\n\n').encode("utf-8"))
+        self.assertEqual(content, "你")
+        self.assertEqual(reasoning, "想")
+        self.assertEqual(finish, "stop")
+        self.assertEqual(usage, {"prompt_tokens": 1})
+
+    def test_scan_frame_tolerates_garbage(self):
+        self.assertEqual(gw.scan_frame(b"data: not-json\n\n"), ("", "", "", None))
+        self.assertEqual(gw.scan_frame(b""), ("", "", "", None))
+
+    def test_suppress_reasoning_frame(self):
+        raw = ('data: {"choices":[{"index":0,"delta":{"reasoning_content":"想","content":"你"},'
+               '"finish_reason":null}]}\n\n').encode("utf-8")
+        out = gw.suppress_reasoning_frame(raw)
+        self.assertNotIn(b"reasoning_content", out)
+        self.assertIn(b"content", out)
+
+    def test_escalated_body(self):
+        body = gw.escalated_body({"model": "m", "max_tokens": 2048})
+        self.assertEqual(body["max_tokens"], rc.ESCALATED_MAX_TOKENS)
+
+    def test_estimate_usage(self):
+        usage = gw.estimate_usage(
+            {"messages": [{"role": "user", "content": "你好世界"}]},
+            text="回答内容", reasoning="思考过程")
+        self.assertTrue(usage.get("estimated"))
+        self.assertGreater(usage["prompt_tokens"], 0)
+        self.assertGreater(usage["completion_tokens"], 0)
+        self.assertEqual(usage["total_tokens"],
+                         usage["prompt_tokens"] + usage["completion_tokens"])
+
+
+class RestrictionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-restrict-")
+        H.seed_account(self.tmp.name)
+        H.enable(self.tmp.name, restrict_ttl_seconds=600, restrict_jitter_seconds=0)
+        self.pool = rc.pool_for(self.tmp.name, trigger_auto=False)
+        self.acct = self.pool.accounts[0]
+
+    def test_note_restriction_marks_unhealthy(self):
+        self.assertTrue(self.acct.healthy())
+        delay = self.pool.note_restriction(self.acct, "临时限制使用")
+        self.assertGreater(delay, 0)
+        self.assertFalse(self.acct.healthy())
+        view = self.acct.view()
+        self.assertTrue(view["restricted"])
+        self.assertTrue(view["restricted_until"])
+
+    def test_restriction_is_memory_only(self):
+        self.pool.note_restriction(self.acct, "临时限制使用")
+        self.pool.save_state()
+        import json
+        with open(os.path.join(self.tmp.name, "raccoon", "state.json"),
+                  encoding="utf-8") as fh:
+            state = json.load(fh)
+        blob = json.dumps(state, ensure_ascii=False)
+        self.assertNotIn("restricted_until", blob)
+
+    def test_restriction_expires(self):
+        self.pool.note_restriction(self.acct, "x", ttl=0.01)
+        import time
+        time.sleep(0.05)
+        self.assertTrue(self.acct.healthy())
+
+
+class DefaultsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-defaults-")
+
+    def test_credits_auto_claim_defaults_on(self):
+        cfg = rc.load_config(self.tmp.name)
+        self.assertTrue(cfg["credits_auto_claim"])
+
+    def test_credits_auto_claim_can_be_disabled(self):
+        cfg = rc.save_config(self.tmp.name, {"credits_auto_claim": False})
+        self.assertFalse(cfg["credits_auto_claim"])
+        cfg = rc.save_config(self.tmp.name, {"credits_auto_claim": "off"})
+        self.assertFalse(cfg["credits_auto_claim"])
+
+    def test_fallback_model_entry_is_marked(self):
+        cfg = rc.load_config(self.tmp.name)
+        entries = rc.model_entries(cfg)
+        chat = [m for m in entries if m.get("id") == rc.DEFAULT_MODEL]
+        self.assertEqual(len(chat), 1)
+        self.assertTrue(chat[0].get("fallback"))
+
+    def test_strict_models_and_loop_guard_default_on(self):
+        cfg = rc.load_config(self.tmp.name)
+        self.assertTrue(cfg["strict_models"])
+        self.assertTrue(cfg["loop_guard"])
+        self.assertTrue(cfg["reasoning_escalation"])
+        self.assertFalse(cfg["refresh_desktop_imports"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

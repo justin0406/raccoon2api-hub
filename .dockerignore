@@ -1,0 +1,11 @@
+.git
+.github
+tests
+data
+*.md
+!README.md
+__pycache__
+*.py[cod]
+.DS_Store
+docker-compose.yml
+settings.example.json

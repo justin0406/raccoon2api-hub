@@ -1,0 +1,201 @@
+# raccoon2api-hub
+
+商汤小浣熊（Raccoon / 办公小浣熊）→ **OpenAI + Anthropic 兼容网关**。单进程多线程，**只依赖 Python 3.9+ 标准库**，零第三方包。
+
+从 [niyouqianma/workbuddy2api-hub](https://github.com/niyouqianma/workbuddy2api-hub) 的 `wb_raccoon.py` 独立抽出，并吸收了 GitHub 上 27 个同类小浣熊反代项目里被反复验证的做法（见文末「吸收来源」）。
+
+---
+
+## 快速开始
+
+```bash
+python3 raccoon2api.py --admin-password 你的管理口令 --api-key sk-你的key
+# 面板：http://127.0.0.1:8788/
+```
+
+局域网可见：`python3 raccoon2api.py --lan --admin-password ... --api-key ...`
+
+Docker：
+
+```bash
+RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose up -d
+# 数据落在 ./data
+```
+
+首次使用：打开面板 → 「添加」→ 选一种方式导入账号 → 「设置」里确认「启用」。
+
+---
+
+## 接口
+
+### OpenAI 兼容面（`Authorization: Bearer <API Key>`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/models` | 目录来自上游 `model_catalog`；生图别名一并列出 |
+| POST | `/v1/chat/completions` | `stream: true/false`；工具调用、思考内容（`reasoning_content`）透传 |
+| POST | `/v1/images/generations` | 上游只回 b64；`model` 会被上游忽略，可用 `gpt-image-1` / `dall-e-3` 等别名 |
+| POST | `/v1/images/edits` | multipart/form-data 或 JSON |
+
+### Anthropic 兼容面（同一把 Key，纯翻译层）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/v1/messages` | `stream: true/false`；system / tools / tool_use / tool_result / thinking / stop_sequences 全量翻译 |
+| POST | `/v1/messages/count_tokens` | 上游无此端点，本地估算 |
+
+流式翻译保证以 `message_stop` 收尾；上游报错时回非流式错误体以保留状态码。
+
+### 管理面
+
+`GET /`（面板）、`POST /admin/login` `/admin/logout`、`GET /admin/state` `/admin/accounts` `/admin/desktop/scan` `/admin/usage`、
+`POST /admin/settings` `/admin/test` `/admin/keepalive` `/admin/credits/refresh` `/admin/models/refresh` `/admin/desktop/import`、
+`POST /admin/accounts/{import,oauth/start,oauth/poll,oauth/callback,enable,disable,delete,test,note,tasks,credits,checkin,set-all,proxy,clear-cooldown,bind-device}`、
+`GET /auth/callback`（OAuth 浏览器环回）、`GET /health`。
+
+鉴权三种：面板会话 Cookie、`Authorization: Bearer <管理口令>`、未设口令时仅环回可访问。
+
+---
+
+## 环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `RACCOON_API_KEY` | 空 | `/v1/*` 的 Bearer Key；**留空则免鉴权，公网部署务必设置** |
+| `RACCOON_ADMIN_PASSWORD` | 空 | 管理面板口令；留空时管理面仅本机可访问 |
+| `RACCOON_DATA_DIR` | `./data` | 数据根目录（也兼容 `ACCOUNTS_DIR`） |
+| `RACCOON_HOST` / `RACCOON_PORT` | `127.0.0.1` / `8788` | 监听地址 |
+| `RACCOON_MAX_PAYLOAD_BYTES` | 16 MiB | 请求体上限（按实际读取字节数计，chunked 也拦得住） |
+| `RACCOON_MAX_IMAGE_PAYLOAD_BYTES` | 64 MiB | 生图/改图请求体上限 |
+| `RACCOON_MAX_CONCURRENT_CHAT` | 32 | 网关侧并发闸门（信号量） |
+| `RACCOON_KEEPALIVE_INTERVAL` | 1800s | 保活续期间隔（必须 ≤ `refresh_skew_seconds`） |
+| `RACCOON_CREDITS_INTERVAL` | 3600s | 积分刷新间隔 |
+| `RACCOON_CHECKIN_INTERVAL` | 21600s | 签到兜底间隔（仅 `credits_auto_claim=true` 时生效） |
+| `RACCOON_SANITIZE` | `1` | 客户端身份/计费指纹清洗；`0` 关闭 |
+| `RACCOON_DEBUG` | `0` | 客户端调试日志（含被白名单丢弃的字段） |
+| `RACCOON_ACCESS_LOG` | `0` | 访问日志 |
+| `RACCOON_QUIET` | `0` | 关闭网关自身日志 |
+| `WB_RACCOON_ORIGIN` / `_LLM_BASE` / `_AUTH_BASE` / `_POINTS_BASE` | 官方基址 | 上游地址覆盖（测试用） |
+
+数据目录内容：`settings.json`（设置）、`raccoon/<uid>.json`（账号凭据，0600）、`raccoon/state.json`（池状态）、`usage.jsonl`（请求流水）。
+
+---
+
+## 账号导入（面板「添加」）
+
+1. **浏览器授权登录**：发起授权 → 浏览器登录 → 回调自动落库（环回 `state` 匹配）。
+2. **粘贴凭据**：`auth.json` / 账号 JSON / 授权码 / 回调链接 / 裸 `access_token` 都认。
+3. **桌面端导入**：扫描本机小浣熊客户端的 `auth.json` 并导入。
+
+> 桌面端导入的账号**默认不续期**（与官方客户端共用一份 refresh_token 会互相顶掉）。要续期就在设置里打开「允许续期桌面端导入账号」，或重新导入。
+
+---
+
+## 设置项（`settings.json` → `raccoon`，面板「设置」可改）
+
+| 分组 | 键 | 默认 | 说明 |
+|---|---|---|---|
+| 开关 | `enabled` | false | 网关总开关 |
+| 开关 | `images_enabled` | true | 生图/改图 |
+| 开关 | `credits_auto_claim` | **true** | 自动领取每日登录积分/签到（跟随上游默认；号多怕撞风控就在面板关掉，手动「签到」仍可用） |
+| 开关 | `refresh_desktop_imports` | false | 允许续期桌面端导入账号 |
+| 模型 | `strict_models` | true | 目录非空时拒绝未知模型（上游会静默回落默认模型并回 200） |
+| 模型 | `model_aliases` | `{}` | 别名映射，支持 `claude-*` 前缀通配 |
+| 模型 | `include_upstream_hidden` | true | 列出上游 `visible:false` 的模型 |
+| 模型 | `models_ttl_seconds` | 600 | 目录缓存 |
+| 出站 | `strip_temperature` | true | 不外发 temperature（上游思考模型只接受 1） |
+| 出站 | `min_output_tokens` | 2048 | `max_tokens` 下限（思考 token 计入额度） |
+| 出站 | `chat_extra_fields` | `[]` | 白名单外额外放行的顶层字段 |
+| 稳定性 | `loop_guard` | true | 思考复读守卫 |
+| 稳定性 | `reasoning_escalation` | true | 正文空 + `finish=length` 时抬到 8192 重试一次 |
+| 稳定性 | `restrict_ttl_seconds` / `restrict_jitter_seconds` | 7200 / 600 | 账号级风控停放时长与错峰 |
+| 生图 | `image_limiter_retries` / `image_limiter_wait_seconds` | 3 / 2 | 限流原地重试 |
+| 生图 | `image_timeout_retries` | 2 | 超时同号重试（不换号） |
+| 池 | `max_concurrent` | 2 | 单账号并发 |
+| 池 | `busy_wait_seconds` | 10 | 并发满时等待 |
+| 池 | `soft_cooldown_seconds` / `soft_cooldown_max_seconds` | 60 / 600 | 软限流冷却（指数） |
+| 池 | `err_cooldown_seconds` / `err_threshold` | 600 / 3 | 错误冷却与阈值 |
+| 池 | `credit_cooldown_seconds` | 43200 | 欠费冷却 |
+| 池 | `auth_cooldown_seconds` / `auth_cooldown_max_seconds` | 60 / 1800 | 认证失败冷却 |
+| 池 | `refresh_skew_seconds` | 21600 | 提前续期窗口 |
+| 超时 | `timeout_seconds` / `stream_timeout_seconds` / `image_timeout_seconds` | 30 / 600 / 300 | 流式是 socket 超时，不设总超时 |
+| 其他 | `client_version` / `callback_base` / `client_dirs` | — | 客户端版本号、OAuth 回调基址、桌面端额外扫描目录 |
+
+另有三组顶层键：`proxy_slots`（出口代理槽，每账号可绑一个）、`model_reasoning_efforts`（按模型配思考档位：`{"模型": {"effort": "high", "override": false}}`）、`checkin_delay_min/max`（批量签到的账号间随机延时）。示例见 `settings.example.json`。
+
+---
+
+## 测试
+
+```bash
+python3 tests/run_all.py        # 97 个用例
+python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
+python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
+```
+
+`tests/_fake_raccoon.py` 是一个完整的假上游（目录、对话 SSE、生图、OAuth、刷新、IAM、设备绑定、积分、签到），可注入首帧错误、`max_tokens` 范围错、空正文+`length`、账号级风控等场景。
+
+---
+
+## 目录结构
+
+```
+raccoon2api.py        网关（HTTP 面、鉴权、路由、流式转发、面板托管）
+raccoon_client.py     上游客户端 + 账号池 + 错误分类 + 生图
+raccoon_msg_norm.py   消息/工具/角色规整
+raccoon_settings.py   settings.json 原子读写、代理槽、思考档位
+raccoon_sanitize.py   客户端身份/计费指纹清洗
+raccoon_media.py      图片输入解析与改图 multipart
+raccoon_anthropic.py  Anthropic Messages ⇄ OpenAI 纯翻译层
+raccoon_loopguard.py  思考复读守卫
+raccoon_scheduler.py  保活 / 积分 / 签到定时任务
+panel.html            管理面板（单文件、零外链）
+tests/                测试套件与假上游
+```
+
+---
+
+## 吸收来源
+
+调研覆盖 27 个仓库（`rsfree/xhx2api`、`ShourGG/xhx-manager`、`misakano7545/xiaohuanxiong2api-panel`、`JustCnc/raccoon2api`、`flying-dragon-ai/pi-provider-xhx`、`XcodeFish/opencode-cn-ai-auth`、`xxcyou3/raccoon2api-vercel`、`BlackTor-tor/raccoon-proxy-desktop`、`Squemadylan/AI-Gateway`、`Buddy2api`、`haoxinyu1/xiaohuanxiong2api`、`mickeu/raccoon-gateway` 等）。落地的做法：
+
+| 做法 | 来源 | 本项目落点 |
+|---|---|---|
+| 错误分类 → 账号惩罚，「宁可漏判不可误伤」 | rsfree、misakano7545、JustCnc | `_classify_error` / `_classify_stream_text`，新增 `restricted` 类 |
+| 首帧 peek + 流内错误不换号 | niyou、rsfree、JustCnc | 客户端 SSE 首帧预读 |
+| 思考吃光额度 → 抬 `max_tokens` 重试 | rsfree、ShourGG、niyou | `min_output_tokens` + 网关重试（流式/非流式各一次） |
+| temperature 一律不外发 | rsfree（线上 57% 失败来自这一条）、niyou | `strip_temperature` |
+| 会话粘性 + 稳定 Session/Turn ID | rsfree、JustCnc、xiuchuan666、ShourGG | `session_key_for` + `X-RACCOON-Session-ID` / `X-RACCOON-Turn-ID` |
+| 单飞刷新 + refresh 轮换原子落盘 | JustCnc、haoxinyu1、niyou | `_ensure_token` / `_atomic_write` |
+| 选号排序键 + 软容量 | niyou、xxcyou3、ShourGG、rsfree | `RaccoonPool.pick` |
+| 未知模型直接拒绝 | JustCnc、haoxinyu1、rsfree | `resolve_model` + `strict_models` |
+| 出站字段白名单 | JustCnc（未知字段回 500 而不是 400） | `CHAT_FIELD_ALLOWLIST` + `_apply_field_allowlist` |
+| 思考控制只走 `extra_body.thinking` | XcodeFish、misakano7545、xiuchuan666 | `_normalize_thinking`（`reasoning_effort` / `enable_thinking` / 顶层 `thinking` 统一翻译） |
+| `max_tokens` 范围从错误里读、只夹一次 | flying-dragon-ai、niyou、ShourGG | `_clamp_max_tokens` |
+| 风控限制只放内存 + 错峰重探 | flying-dragon-ai、ShourGG | `RaccoonRestricted` + `note_restriction`（不写 state.json） |
+| 设备绑定走 `/devices_current_bind` | flying-dragon-ai、BlackTor | `bind_device`（`100002` 已绑定算成功） |
+| 生图/改图完整实现 + 限流原地重试 | rsfree、niyou | `generate_image` / `edit_image` + `_post_image` 重试 |
+| 协议层只做翻译 | ShourGG | `raccoon_anthropic.py`（纯函数，可单测） |
+| 思考复读守卫 | rsfree | `raccoon_loopguard.py` |
+| 请求体按实际读取限流 | ShourGG | `_read_body`（chunked / 伪造长度都拦） |
+| 模型别名前缀通配、不做 tier 回退 | misakano7545、XcodeFish | `model_aliases` |
+| 流式不设总超时 | Buddy2api、haoxinyu1、misakano7545 | 流式独立 socket 超时 |
+| 隐藏模型默认列出 | rsfree、xxhhlk | `include_upstream_hidden` |
+| 目录是唯一事实源 | xxhhlk 的反例 | 兜底条目打 `fallback` / `unverified` |
+| 不假装成功 / 不编造金额 / 不误伤账号 | rsfree、XcodeFish、Buddy2api | 未知模型 400；积分只展示不换算百分比；风控只停放不封禁 |
+| 自动签到默认开启、账号间错峰 | niyou（默认 true，日上限 3 次/间隔 1h）、mickeu、xiuchuan666 | `credits_auto_claim` 默认 true，沿用 `checkin_delay_min/max` 账号间随机延时（niyou 原实现是裸循环连签） |
+
+明确**没有**照搬的：
+
+- 共享官方客户端的 refresh_token（refresh 是单次语义，会互相顶掉）→ 桌面端导入账号默认不续期。
+- 把 v1 当主通道（BlackTor 与 ShourGG 结论相反，风控随时间变化）→ 走 v2，不写死降级。
+- 硬编码 vision 黑名单（三份实测互相矛盾）→ 不写死任何一边。
+- 内容审核误报恢复阶梯（ShourGG）→ 破坏性层级会改语义，暂不做。
+- 进程内 httpx transport（ShourGG）→ 坚持零依赖标准库。
+- 单实例内存态当全局状态（xxcyou3、ShourGG）→ 单实例部署下接受软约束，多实例需自行加共享态。
+
+---
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。上游 [niyouqianma/workbuddy2api-hub](https://github.com/niyouqianma/workbuddy2api-hub) 同为 MIT。

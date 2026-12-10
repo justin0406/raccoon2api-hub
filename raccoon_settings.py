@@ -1,0 +1,382 @@
+# -*- coding: utf-8 -*-
+"""独立版设置层：settings.json 的原子读写 + 小浣熊用到的三组附加键。
+
+从 workbuddy2api-hub 的 `wb_settings.py`（4721 行）里裁出本项目真正用到的部分：
+
+- `load` / `save`：settings.json 读写（stat 缓存、原子写、损坏拒写 + `.bak`）
+- `proxy_slots` / `set_proxy_slots`：出口代理槽（id 只增不复用）
+- `model_reasoning_efforts` / `apply_model_reasoning_effort`：按模型配思考强度
+- `checkin_delay_range` / `sample_checkin_delay`：批量签到/保活的账号间随机延时
+
+配置键名与原仓保持一致，方便把旧 `settings.json` 直接搬过来（`raccoon` 子对象原样可用）。
+仅依赖 Python 3.9+ 标准库。
+"""
+
+import json
+import os
+import random
+import re
+import shutil
+import threading
+
+_LOCK = threading.RLock()
+_LOAD_CACHE = {"key": None, "value": {}}
+_LOAD_ERRORS = {}
+
+MODEL_REASONING_EFFORTS_KEY = "model_reasoning_efforts"
+MODEL_REASONING_LEVELS = frozenset((
+    "none", "minimal", "low", "medium", "high", "xhigh", "max"))
+
+CHECKIN_DELAY_MIN_KEY = "checkin_delay_min"
+CHECKIN_DELAY_MAX_KEY = "checkin_delay_max"
+CHECKIN_DELAY_MIN_DEFAULT = 3.0
+CHECKIN_DELAY_MAX_DEFAULT = 8.0
+CHECKIN_DELAY_MIN_CAP = 300.0
+CHECKIN_DELAY_MAX_CAP = 600.0
+
+_SLOT_ID_RE = re.compile(r"^slot-(\d+)$")
+
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+class SettingsCorrupt(RuntimeError):
+    """settings.json 解析失败；调用方必须先人工修复，不能覆盖。"""
+
+
+def accounts_dir():
+    """数据根目录：`RACCOON_DATA_DIR` > `ACCOUNTS_DIR` > `<项目>/data`。"""
+    return (os.environ.get("RACCOON_DATA_DIR")
+            or os.environ.get("ACCOUNTS_DIR")
+            or os.path.join(_BASE_DIR, "data"))
+
+
+def settings_path(accounts_dir_):
+    return os.path.join(accounts_dir_, "settings.json")
+
+
+def _stat_key(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def settings_load_error(accounts_dir_):
+    return _LOAD_ERRORS.get(settings_path(accounts_dir_))
+
+
+def load(accounts_dir_):
+    """返回持久化的设置；全新安装返回空 dict。
+
+    以文件 stat 为键缓存；返回的是顶层副本，调用方可以随意改。
+    """
+    path = settings_path(accounts_dir_)
+    key = _stat_key(path)
+    with _LOCK:
+        if _LOAD_CACHE["key"] == key:
+            return dict(_LOAD_CACHE["value"])
+    data = {}
+    err_msg = None
+    missing = False
+    try:
+        # utf-8-sig 兼容 Windows 记事本写出的 BOM
+        with open(path, encoding="utf-8-sig") as fh:
+            parsed = json.load(fh)
+        if isinstance(parsed, dict):
+            data = parsed
+        else:
+            err_msg = "top-level JSON must be an object, got %s" % type(parsed).__name__
+    except FileNotFoundError:
+        missing = True
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
+    with _LOCK:
+        if missing or err_msg is None:
+            _LOAD_ERRORS.pop(path, None)
+        else:
+            _LOAD_ERRORS[path] = {"path": path, "error": err_msg, "backup": ""}
+        _LOAD_CACHE.update({"key": key, "value": data})
+    return dict(data)
+
+
+def save(accounts_dir_, data):
+    """原子写，崩溃不会留下半截文件；原文件损坏时拒绝覆盖并留 `.bak`。"""
+    with _LOCK:
+        os.makedirs(accounts_dir_, exist_ok=True)
+        path = settings_path(accounts_dir_)
+        if os.path.exists(path):
+            err = settings_load_error(accounts_dir_)
+            if err is not None:
+                raise SettingsCorrupt(
+                    "settings.json 解析失败 (%s)，已拒绝覆盖原文件；请先人工修复 %s"
+                    % (err["error"], path))
+            try:
+                shutil.copy2(path, path + ".bak")
+            except OSError:
+                pass
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        # 写完主动失效：不依赖 mtime 精度（FAT 只有 2s）
+        _LOAD_CACHE["key"] = None
+        _LOAD_ERRORS.pop(path, None)
+        return path
+
+
+# ---------------------------------------------------------------------------
+# 按模型配思考强度
+# ---------------------------------------------------------------------------
+
+def _clean_model_reasoning_rule(model, rule):
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model_reasoning_efforts keys must be nonempty model IDs")
+    if not isinstance(rule, dict) or set(rule) - {"effort", "override"}:
+        raise ValueError("model reasoning rules must contain effort and optional override")
+    effort = rule.get("effort")
+    override = rule.get("override", False)
+    if not isinstance(effort, str) or not isinstance(override, bool):
+        raise ValueError("model reasoning effort must be a string and override a boolean")
+    effort = effort.strip().lower()
+    if effort and effort not in MODEL_REASONING_LEVELS:
+        raise ValueError("unsupported model reasoning effort: " + effort)
+    return model.strip().lower(), {"effort": effort, "override": override}
+
+
+def model_reasoning_efforts(accounts_dir_):
+    """读出可用的模型规则；手改 settings.json 里的坏条目直接忽略。"""
+    raw = load(accounts_dir_).get(MODEL_REASONING_EFFORTS_KEY)
+    rules = {}
+    if isinstance(raw, dict):
+        for model, rule in raw.items():
+            try:
+                model, rule = _clean_model_reasoning_rule(model, rule)
+            except ValueError:
+                continue
+            if rule["effort"]:
+                rules[model] = rule
+    return rules
+
+
+def set_model_reasoning_efforts(accounts_dir_, raw):
+    """原子合并一份补丁；effort 为空的条目表示删除该模型规则。"""
+    if not isinstance(raw, dict):
+        raise ValueError("model_reasoning_efforts must be an object")
+    patch = {}
+    for model, rule in raw.items():
+        model, rule = _clean_model_reasoning_rule(model, rule)
+        if model in patch:
+            raise ValueError("duplicate model reasoning rule: " + model)
+        patch[model] = rule
+    with _LOCK:
+        data = load(accounts_dir_)
+        rules = model_reasoning_efforts(accounts_dir_)
+        for model, rule in patch.items():
+            if rule["effort"]:
+                rules[model] = rule
+            else:
+                rules.pop(model, None)
+        data[MODEL_REASONING_EFFORTS_KEY] = rules
+        save(accounts_dir_, data)
+    return rules
+
+
+def has_explicit_reasoning(payload):
+    thinking = payload.get("thinking")
+    return (any(key in payload for key in
+                ("reasoning_effort", "reasoningEffort", "enable_thinking"))
+            or (isinstance(thinking, dict) and "type" in thinking))
+
+
+def apply_model_reasoning_effort(payload, model, *, accounts_dir=None):
+    """按模型规则注入/覆盖 `reasoning_effort`；返回生效的档位或 None。"""
+    if not accounts_dir or not model:
+        return None
+    rule = model_reasoning_efforts(accounts_dir).get(str(model).strip().lower())
+    if not rule:
+        return None
+    if not rule["override"] and (
+            has_explicit_reasoning(payload) or payload.get("_explicit_reasoning")):
+        return None
+    effort = rule["effort"]
+    if rule["override"]:
+        for key in ("reasoningEffort", "thinking", "enable_thinking"):
+            payload.pop(key, None)
+    payload["reasoning_effort"] = effort
+    if effort == "none":
+        payload["thinking"] = {"type": "disabled"}
+    return effort
+
+
+# ---------------------------------------------------------------------------
+# 批量签到 / 保活的账号间延时
+# ---------------------------------------------------------------------------
+
+def _parse_delay_float(raw, cap):
+    if isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val != val or val < 0.0 or val > cap:
+        return None
+    return val
+
+
+def checkin_delay_range(accounts_dir_):
+    """账号间随机延时区间（秒），默认 (3.0, 8.0)；0 = 不延时。"""
+    data = load(accounts_dir_)
+    lo = _parse_delay_float(data.get(CHECKIN_DELAY_MIN_KEY), CHECKIN_DELAY_MIN_CAP)
+    hi = _parse_delay_float(data.get(CHECKIN_DELAY_MAX_KEY), CHECKIN_DELAY_MAX_CAP)
+    if lo is None:
+        lo = CHECKIN_DELAY_MIN_DEFAULT
+    if hi is None:
+        hi = max(CHECKIN_DELAY_MAX_DEFAULT, lo)
+    if hi < lo:
+        hi = lo
+    return (lo, hi)
+
+
+def set_checkin_delay_range(accounts_dir_, min_sec, max_sec):
+    lo = _parse_delay_float(min_sec, CHECKIN_DELAY_MIN_CAP)
+    if lo is None:
+        raise ValueError("checkin_delay_min must be a number between 0 and %g"
+                         % CHECKIN_DELAY_MIN_CAP)
+    hi = _parse_delay_float(max_sec, CHECKIN_DELAY_MAX_CAP)
+    if hi is None:
+        raise ValueError("checkin_delay_max must be a number between 0 and %g"
+                         % CHECKIN_DELAY_MAX_CAP)
+    if hi < lo:
+        hi = lo
+    with _LOCK:
+        data = load(accounts_dir_)
+        data[CHECKIN_DELAY_MIN_KEY] = lo
+        data[CHECKIN_DELAY_MAX_KEY] = hi
+        save(accounts_dir_, data)
+    return (lo, hi)
+
+
+def sample_checkin_delay(accounts_dir_):
+    lo, hi = checkin_delay_range(accounts_dir_)
+    if hi <= 0.0:
+        return 0.0
+    if hi <= lo:
+        return lo
+    return random.uniform(lo, hi)
+
+
+# ---------------------------------------------------------------------------
+# 出口代理槽
+# ---------------------------------------------------------------------------
+
+def normalize_proxy_url(url):
+    """把用户/供应商写的代理统一成 `http://[user:pass@]host:port`。
+
+    支持 `host:port:user:pass`（供应商格式）、`user:pass@host:port`、标准 URL。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    scheme = "http"
+    if "://" in raw:
+        s, _, rest = raw.partition("://")
+        scheme = s.strip().lower() or "http"
+        raw = rest.strip()
+    parts = raw.split(":")
+    if len(parts) == 4 and parts[1].isdigit():
+        host, port, user, password = parts[0], parts[1], parts[2], parts[3]
+        return "%s://%s:%s@%s:%s" % (scheme, user, password, host, port)
+    return "%s://%s" % (scheme, raw)
+
+
+def _next_slot_id(existing):
+    highest = 0
+    for entry in existing:
+        match = _SLOT_ID_RE.match(str(entry.get("id") or ""))
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return "slot-%d" % (highest + 1)
+
+
+def _clean_slot_entry(entry, fallback_id=""):
+    if not isinstance(entry, dict):
+        return None
+    url = normalize_proxy_url(entry.get("url"))
+    if not url:
+        return None
+    slot_id = str(entry.get("id") or "").strip() or fallback_id
+    try:
+        probed_at = int(entry.get("probed_at") or 0)
+    except (TypeError, ValueError):
+        probed_at = 0
+    return {
+        "id": slot_id,
+        "name": str(entry.get("name") or "").strip(),
+        "url": url,
+        "enabled": entry.get("enabled", True) is not False,
+        "ip": str(entry.get("ip") or "").strip(),
+        "probed_at": probed_at,
+    }
+
+
+def _slot_seq(data):
+    try:
+        return int(data.get("proxy_slot_seq") or 0)
+    except Exception:
+        return 0
+
+
+def proxy_slots(accounts_dir_):
+    """按存储顺序返回全部代理槽。"""
+    data = load(accounts_dir_)
+    stored = data.get("proxy_slots")
+    if not isinstance(stored, list):
+        return []
+    out, seen = [], set()
+    for raw in stored:
+        entry = _clean_slot_entry(raw)
+        if entry and entry["url"] not in seen:
+            seen.add(entry["url"])
+            if not entry["id"]:
+                entry["id"] = _next_slot_id(out)
+            out.append(entry)
+    return out
+
+
+def set_proxy_slots(accounts_dir_, slots):
+    """整体替换槽位表，返回落盘后的列表。
+
+    id 取自只增不减的计数器：账号持久化的是 id，复用被释放的 id 会把老账号
+    静默指到新槽位的出口 IP 上。
+    """
+    with _LOCK:
+        data = load(accounts_dir_)
+        stored = data.get("proxy_slots")
+        stored = stored if isinstance(stored, list) else []
+
+        seq = _slot_seq(data)
+        for entry in list(stored) + list(slots or []):
+            if not isinstance(entry, dict):
+                continue
+            match = _SLOT_ID_RE.match(str(entry.get("id") or ""))
+            if match:
+                seq = max(seq, int(match.group(1)))
+        seq = max(seq, len(stored))
+
+        cleaned, seen = [], set()
+        for raw in slots or []:
+            entry = _clean_slot_entry(raw)
+            if not entry or entry["url"] in seen:
+                continue
+            seen.add(entry["url"])
+            if not entry["id"]:
+                seq += 1
+                entry["id"] = "slot-%d" % seq
+            cleaned.append(entry)
+
+        data["proxy_slots"] = cleaned
+        data["proxy_slot_seq"] = seq
+        save(accounts_dir_, data)
+    return cleaned

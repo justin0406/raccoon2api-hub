@@ -1,0 +1,56 @@
+{
+  "raccoon": {
+    "enabled": true,
+    "max_concurrent": 2,
+    "min_output_tokens": 2048,
+    "strip_temperature": true,
+    "include_upstream_hidden": true,
+    "images_enabled": true,
+    "strict_models": true,
+    "model_aliases": {
+      "claude-*": "sn-glm-5-3"
+    },
+    "loop_guard": true,
+    "reasoning_escalation": true,
+    "credits_auto_claim": true,
+    "refresh_desktop_imports": false,
+    "chat_extra_fields": [],
+    "restrict_ttl_seconds": 7200,
+    "restrict_jitter_seconds": 600,
+    "image_limiter_retries": 3,
+    "image_limiter_wait_seconds": 2,
+    "image_timeout_retries": 2,
+    "timeout_seconds": 30,
+    "stream_timeout_seconds": 600,
+    "image_timeout_seconds": 300,
+    "models_ttl_seconds": 600,
+    "busy_wait_seconds": 10,
+    "soft_cooldown_seconds": 60,
+    "soft_cooldown_max_seconds": 600,
+    "err_cooldown_seconds": 600,
+    "err_threshold": 3,
+    "credit_cooldown_seconds": 43200,
+    "auth_cooldown_seconds": 60,
+    "auth_cooldown_max_seconds": 1800,
+    "refresh_skew_seconds": 21600,
+    "client_version": "v1.1.0",
+    "callback_base": "",
+    "client_dirs": []
+  },
+  "proxy_slots": [
+    {
+      "id": "slot-1",
+      "name": "示例出口",
+      "url": "http://user:pass@host:port",
+      "enabled": true
+    }
+  ],
+  "model_reasoning_efforts": {
+    "sn-glm-5-3": {
+      "effort": "high",
+      "override": false
+    }
+  },
+  "checkin_delay_min": 3,
+  "checkin_delay_max": 8
+}

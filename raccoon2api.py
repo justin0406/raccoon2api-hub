@@ -1,0 +1,1289 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""raccoon2api-hub —— 商汤小浣熊（Raccoon / 办公小浣熊）→ OpenAI 兼容网关。
+
+只依赖 Python 3.9+ 标准库。单进程多线程：
+
+    python3 raccoon2api.py                       # 127.0.0.1:8788
+    python3 raccoon2api.py --host 0.0.0.0 --lan  # 局域网可见
+    RACCOON_API_KEY=sk-xxx python3 raccoon2api.py
+
+OpenAI 兼容面（Bearer API Key）
+    GET  /v1/models
+    POST /v1/chat/completions      stream=true / false
+    POST /v1/images/generations
+    POST /v1/images/edits          multipart/form-data 或 JSON
+
+Anthropic 兼容面（同一把 Bearer API Key，纯翻译层）
+    POST /v1/messages              stream=true / false
+    POST /v1/messages/count_tokens 本地估算
+
+管理面（面板会话或 `Authorization: Bearer <管理口令>`）
+    GET  /                         管理面板
+    POST /admin/login  /admin/logout
+    GET  /admin/state              设置 + 账号总览 + 健康 + 代理槽 + 思考档位
+    POST /admin/settings           保存设置
+    GET  /admin/accounts  /admin/desktop/scan  /admin/usage
+    POST /admin/accounts/{import,oauth/start,oauth/poll,oauth/callback,enable,
+                          disable,delete,test,note,tasks,credits,checkin,
+                          set-all,proxy,clear-cooldown,bind-device}
+    POST /admin/{test,keepalive,credits/refresh,models/refresh,desktop/import}
+    GET  /auth/callback            小浣熊 OAuth 浏览器环回（靠 state 匹配会话）
+
+数据目录（`RACCOON_DATA_DIR`，默认 `./data`）
+    settings.json                  设置（含 `raccoon` 子对象）
+    raccoon/<uid>.json             账号凭据（0600）
+    raccoon/state.json             池状态
+    usage.jsonl                    请求流水
+"""
+
+import argparse
+import base64
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import secrets
+import socketserver
+import sys
+import threading
+import time
+import urllib.parse
+
+import raccoon_anthropic as ra
+import raccoon_client as rc
+import raccoon_loopguard
+import raccoon_media
+import raccoon_settings
+
+VERSION = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# 运行时配置
+# ---------------------------------------------------------------------------
+
+HOST = os.environ.get("RACCOON_HOST", "127.0.0.1")
+PORT = int(os.environ.get("RACCOON_PORT", "8788"))
+API_KEY = os.environ.get("RACCOON_API_KEY", "").strip()
+ADMIN_PASSWORD = os.environ.get("RACCOON_ADMIN_PASSWORD", "").strip()
+DATA_DIR = raccoon_settings.accounts_dir()
+MAX_PAYLOAD_BYTES = int(os.environ.get("RACCOON_MAX_PAYLOAD_BYTES", 16 * 1024 * 1024))
+IMAGE_PAYLOAD_BYTES = int(os.environ.get("RACCOON_MAX_IMAGE_PAYLOAD_BYTES",
+                                         64 * 1024 * 1024))
+MAX_CONCURRENT_CHAT = int(os.environ.get("RACCOON_MAX_CONCURRENT_CHAT", "32"))
+PANEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.html")
+
+_SESSION_SECRET = secrets.token_bytes(32)
+_SESSION_TTL = 12 * 3600
+_CHAT_SEM = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_CHAT))
+_USAGE_LOCK = threading.Lock()
+_LOG_LOCK = threading.Lock()
+
+
+def log(message):
+    if os.environ.get("RACCOON_QUIET", "").strip().lower() in ("1", "true", "yes", "on"):
+        return
+    sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), message))
+    sys.stderr.flush()
+
+
+# ---------------------------------------------------------------------------
+# 面板会话
+# ---------------------------------------------------------------------------
+
+def _session_token():
+    payload = json.dumps({"exp": int(time.time()) + _SESSION_TTL,
+                          "n": secrets.token_hex(8)}).encode("utf-8")
+    body = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_SESSION_SECRET, body.encode("ascii"), hashlib.sha256).hexdigest()
+    return "%s.%s" % (body, sig)
+
+
+def _session_valid(token):
+    try:
+        body, _, sig = str(token or "").partition(".")
+        if not body or not sig:
+            return False
+        expect = hmac.new(_SESSION_SECRET, body.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expect, sig):
+            return False
+        pad = "=" * (-len(body) % 4)
+        data = json.loads(base64.urlsafe_b64decode(body + pad).decode("utf-8"))
+        return int(data.get("exp") or 0) > time.time()
+    except Exception:
+        return False
+
+
+def _cookie_value(headers, name):
+    raw = headers.get("Cookie") or ""
+    for part in raw.split(";"):
+        key, _, val = part.strip().partition("=")
+        if key == name:
+            return val
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 请求流水（usage.jsonl）
+# ---------------------------------------------------------------------------
+
+def usage_path():
+    return os.path.join(DATA_DIR, "usage.jsonl")
+
+
+def record_usage(entry):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        line = json.dumps(entry, ensure_ascii=False)
+        with _USAGE_LOCK:
+            with open(usage_path(), "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+    except Exception as exc:
+        log("usage 写入失败：%s" % exc)
+
+
+def read_usage(limit=200):
+    path = usage_path()
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except Exception:
+                    continue
+    except FileNotFoundError:
+        return []
+    return rows[-max(1, int(limit)):]
+
+
+def usage_summary(rows):
+    by_model, by_account = {}, {}
+    totals = {"requests": 0, "errors": 0, "prompt_tokens": 0,
+              "completion_tokens": 0, "total_tokens": 0}
+    for row in rows:
+        totals["requests"] += 1
+        if row.get("status", 200) >= 400:
+            totals["errors"] += 1
+        usage = row.get("usage") or {}
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            try:
+                totals[key] += int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                pass
+        model = str(row.get("model") or "?")
+        slot = by_model.setdefault(model, {"requests": 0, "total_tokens": 0})
+        slot["requests"] += 1
+        slot["total_tokens"] += int(usage.get("total_tokens") or 0)
+        account = str(row.get("account") or "-")
+        slot = by_account.setdefault(account, {"requests": 0, "errors": 0})
+        slot["requests"] += 1
+        if row.get("status", 200) >= 400:
+            slot["errors"] += 1
+    return {"totals": totals, "by_model": by_model, "by_account": by_account}
+
+
+# ---------------------------------------------------------------------------
+# 会话亲和 key
+# ---------------------------------------------------------------------------
+
+def session_key_for(payload, headers):
+    """同一个会话尽量落到同一个账号（上游有上下文缓存与并发限制）。"""
+    for header in ("X-Session-Id", "X-Conversation-Id"):
+        val = str(headers.get(header) or "").strip()
+        if val:
+            return "h:" + hashlib.sha1(val.encode("utf-8")).hexdigest()[:24]
+    for key in ("user", "session_id", "conversation_id", "prompt_cache_key"):
+        val = str((payload or {}).get(key) or "").strip()
+        if val:
+            return "p:%s:%s" % (key, hashlib.sha1(val.encode("utf-8")).hexdigest()[:24])
+    messages = (payload or {}).get("messages")
+    if isinstance(messages, list) and messages:
+        head = []
+        for msg in messages[:2]:
+            if isinstance(msg, dict):
+                head.append(json.dumps({"r": msg.get("role"),
+                                        "c": msg.get("content")},
+                                       ensure_ascii=False, sort_keys=True))
+        if head:
+            seed = "|".join(head) + "|" + str((payload or {}).get("model") or "")
+            return "m:" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:24]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 非流式聚合
+# ---------------------------------------------------------------------------
+
+def aggregate_stream(stream, model):
+    """把 RaccoonStream 的 OpenAI chunk 帧聚合成一条 chat.completion。"""
+    content, reasoning = [], []
+    tool_calls = {}
+    finish_reason = None
+    usage = None
+    created = int(time.time())
+    chunk_id = "chatcmpl-raccoon"
+    for raw in stream:
+        for line in (raw or b"").split(b"\n"):
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == b"[DONE]":
+                continue
+            try:
+                frame = json.loads(data.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            if not isinstance(frame, dict):
+                continue
+            chunk_id = frame.get("id") or chunk_id
+            created = int(frame.get("created") or created)
+            if isinstance(frame.get("usage"), dict):
+                usage = frame["usage"]
+            choices = frame.get("choices")
+            if not isinstance(choices, list) or not choices:
+                continue
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            if isinstance(delta.get("content"), str):
+                content.append(delta["content"])
+            for key in ("reasoning_content", "reasoning"):
+                if isinstance(delta.get(key), str):
+                    reasoning.append(delta[key])
+            calls = delta.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    idx = int(call.get("index") or 0)
+                    slot = tool_calls.setdefault(idx, {
+                        "index": idx, "id": "", "type": "function",
+                        "function": {"name": "", "arguments": ""}})
+                    if call.get("id"):
+                        slot["id"] = call["id"]
+                    if call.get("type"):
+                        slot["type"] = call["type"]
+                    fn = call.get("function")
+                    if isinstance(fn, dict):
+                        if fn.get("name"):
+                            slot["function"]["name"] = fn["name"]
+                        if isinstance(fn.get("arguments"), str):
+                            slot["function"]["arguments"] += fn["arguments"]
+    message = {"role": "assistant"}
+    text = "".join(content)
+    message["content"] = text if text else (None if tool_calls else "")
+    if reasoning:
+        message["reasoning_content"] = "".join(reasoning)
+    if tool_calls:
+        message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
+    out = {
+        "id": chunk_id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason or ("tool_calls" if tool_calls else "stop"),
+        }],
+    }
+    if usage:
+        out["usage"] = usage
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 模型解析（目录非空时拒绝未知模型，避免上游静默回落）
+# ---------------------------------------------------------------------------
+
+#: 目录里常没有条目、但客户端内置默认档确实可调的模型。
+MODEL_EXTRA_ALLOWED = ("raccoon-chat-ml-5-5",)
+
+
+def resolve_model(name, cfg):
+    """返回 (upstream_model, error_message)。
+
+    上游对未知模型名不报错，会静默回落到默认模型并返回 200，客户端以为用的是自己选的模型，
+    所以目录非空时直接拒绝并列出可用模型。`model_aliases` 支持精确键与 `前缀*`。
+    """
+    raw = str(name or "").strip()
+    if not raw:
+        return rc.DEFAULT_MODEL, ""
+    target = raw
+    aliases = cfg.get("model_aliases") if isinstance(cfg, dict) else None
+    if isinstance(aliases, dict):
+        if raw in aliases:
+            target = str(aliases[raw]).strip() or raw
+        else:
+            for key, val in aliases.items():
+                k = str(key)
+                if k.endswith("*") and raw.lower().startswith(k[:-1].lower()):
+                    target = str(val).strip() or raw
+                    break
+    if rc.is_image_model(target):
+        return target, ""
+    if not (isinstance(cfg, dict) and cfg.get("strict_models", True)):
+        return target, ""
+    if target == rc.DEFAULT_MODEL or target in MODEL_EXTRA_ALLOWED:
+        return target, ""
+    try:
+        entries = rc.model_entries(cfg)
+    except Exception:  # noqa: BLE001 - 目录取不到就不拦
+        return target, ""
+    ids = sorted({str(item.get("id")) for item in entries
+                  if isinstance(item, dict) and item.get("id")})
+    if not ids or target in ids:
+        return target, ""
+    return target, ("未知模型 %s：上游会静默回落到默认模型并返回 200，因此直接拒绝。"
+                    "可用模型：%s" % (raw, ", ".join(ids[:60])))
+
+
+# ---------------------------------------------------------------------------
+# 帧扫描 / 兜底 usage / 思考吃光额度
+# ---------------------------------------------------------------------------
+
+def scan_frame(raw):
+    """从一帧 SSE 里取出 (content, reasoning, finish_reason, usage)；解析失败一律返回空。"""
+    content = reasoning = finish = ""
+    usage = None
+    for line in (raw or b"").split(b"\n"):
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == b"[DONE]":
+            continue
+        try:
+            frame = json.loads(data.decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001 - 帧解析必须宽松，绝不抛
+            continue
+        if not isinstance(frame, dict):
+            continue
+        if isinstance(frame.get("usage"), dict):
+            usage = frame["usage"]
+        choices = frame.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        if choice.get("finish_reason"):
+            finish = str(choice["finish_reason"])
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        if isinstance(delta.get("content"), str):
+            content += delta["content"]
+        for key in ("reasoning_content", "reasoning"):
+            if isinstance(delta.get(key), str):
+                reasoning += delta[key]
+    return content, reasoning, finish, usage
+
+
+def estimate_usage(payload, text="", reasoning=""):
+    """上游没给 usage 时按文本长度估算，并标 estimated=true（不编造精确值）。"""
+    try:
+        prompt_chars = len(json.dumps((payload or {}).get("messages") or [],
+                                      ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        prompt_chars = 0
+    out_chars = len(text or "") + len(reasoning or "")
+    prompt_tokens = max(1, prompt_chars // 3)
+    completion_tokens = max(1, out_chars // 3)
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "estimated": True,
+    }
+
+
+def escalated_body(body):
+    """思考吃光额度时把 max_tokens 抬到 ESCALATED_MAX_TOKENS。"""
+    out = dict(body or {})
+    try:
+        cur = int(out.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        cur = 0
+    out["max_tokens"] = max(cur, int(rc.ESCALATED_MAX_TOKENS))
+    return out
+
+
+def new_guard(cfg):
+    if not (isinstance(cfg, dict) and cfg.get("loop_guard", True)):
+        return None
+    return raccoon_loopguard.LoopGuard()
+
+
+def suppress_reasoning_frame(raw):
+    """重试流里丢掉 reasoning 增量（客户端已经看过第一轮的思考），保留正文/工具/usage。"""
+    out = []
+    changed = False
+    for line in (raw or b"").split(b"\n"):
+        stripped = line.strip()
+        if not stripped.startswith(b"data:"):
+            out.append(line)
+            continue
+        data = stripped[5:].strip()
+        if not data or data == b"[DONE]":
+            out.append(line)
+            continue
+        try:
+            frame = json.loads(data.decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            out.append(line)
+            continue
+        if not isinstance(frame, dict):
+            out.append(line)
+            continue
+        choices = frame.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta")
+            if isinstance(delta, dict):
+                for key in ("reasoning_content", "reasoning"):
+                    if key in delta:
+                        delta.pop(key, None)
+                        changed = True
+        out.append(("data: " + json.dumps(frame, ensure_ascii=False)).encode("utf-8"))
+    if not changed:
+        return raw
+    return b"\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# HTTP Handler
+# ---------------------------------------------------------------------------
+
+class BodyTooLarge(Exception):
+    def __init__(self, length):
+        super().__init__("payload too large")
+        self.length = length
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "raccoon2api-hub/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    # ---- 基础工具 ---------------------------------------------------------
+
+    def log_message(self, fmt, *args):  # 静音默认访问日志
+        if os.environ.get("RACCOON_ACCESS_LOG", "").strip().lower() in ("1", "true", "yes", "on"):
+            log("http %s" % (fmt % args))
+
+    def _send(self, status, body=b"", content_type="application/json; charset=utf-8",
+              extra_headers=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for key, val in (extra_headers or {}).items():
+            self.send_header(key, val)
+        self.end_headers()
+        if body:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def _json(self, status, obj, extra_headers=None):
+        self._send(status, json.dumps(obj, ensure_ascii=False),
+                   extra_headers=extra_headers)
+
+    def _error(self, status, message, err_type="invalid_request_error",
+               code=None, extra_headers=None):
+        payload = {"error": {"message": str(message), "type": err_type}}
+        if code:
+            payload["error"]["code"] = code
+        self._json(status, payload, extra_headers=extra_headers)
+
+    def _cors_headers(self):
+        return {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": ("Authorization, Content-Type, X-Session-Id, "
+                                             "X-Conversation-Id, X-API-Key, anthropic-version"),
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        }
+
+    def _read_body(self, limit):
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            if "chunked" in str(self.headers.get("Transfer-Encoding") or "").lower():
+                raise ValueError("不支持 chunked 请求体，请带 Content-Length")
+            return b""
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise ValueError("Content-Length 非法")
+        if length < 0:
+            raise ValueError("Content-Length 非法")
+        if length > limit:
+            raise BodyTooLarge(length)
+        data = b""
+        while len(data) < length:
+            chunk = self.rfile.read(min(65536, length - len(data)))
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > limit:
+                raise BodyTooLarge(len(data))
+        return data
+
+    def _read_json(self, limit=MAX_PAYLOAD_BYTES):
+        raw = self._read_body(limit)
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8", "replace"))
+        except Exception:
+            raise ValueError("invalid JSON body")
+
+    # ---- 鉴权 -------------------------------------------------------------
+
+    def _api_key_ok(self):
+        if not API_KEY:
+            return True
+        auth = str(self.headers.get("Authorization") or "").strip()
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not token:
+            token = str(self.headers.get("X-API-Key") or "").strip()
+        return hmac.compare_digest(token, API_KEY)
+
+    def _is_loopback(self):
+        host = str(self.client_address[0] or "")
+        return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
+
+    def _admin_ok(self):
+        """管理面：面板会话 cookie / Bearer 管理口令 / 未设口令时的环回。"""
+        if _session_valid(_cookie_value(self.headers, "rc_session")):
+            return True
+        auth = str(self.headers.get("Authorization") or "").strip()
+        if ADMIN_PASSWORD and auth.lower().startswith("bearer "):
+            if hmac.compare_digest(auth[7:].strip(), ADMIN_PASSWORD):
+                return True
+        if not ADMIN_PASSWORD and self._is_loopback():
+            return True
+        return False
+
+    # ---- 路由 -------------------------------------------------------------
+
+    def do_OPTIONS(self):
+        self._send(204, b"", extra_headers=self._cors_headers())
+
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        path = path.rstrip("/") or "/"
+        params = urllib.parse.parse_qs(query)
+        try:
+            if path in ("/", "/panel", "/panel.html"):
+                return self._serve_panel()
+            if path == "/health":
+                return self._json(200, {"ok": True, "version": VERSION,
+                                        "data_dir": DATA_DIR})
+            if path == "/auth/callback":
+                return self._oauth_callback_get(params)
+            if path in ("/v1/models", "/models"):
+                if not self._api_key_ok():
+                    return self._error(401, "invalid api key", "authentication_error")
+                return self._get_models()
+            if path.startswith("/admin/"):
+                if not self._admin_ok():
+                    return self._error(401, "需要面板会话或管理口令",
+                                       "authentication_error")
+                return self._admin_get(path, params)
+            return self._error(404, "not found: %s" % path)
+        except rc.RaccoonError as exc:
+            return self._raccoon_error(exc)
+        except Exception as exc:  # noqa: BLE001 - 网关不能因单请求异常崩掉
+            log("GET %s 异常：%r" % (path, exc))
+            return self._error(500, "internal error: %s" % exc, "server_error")
+
+    def do_POST(self):
+        path, _, _query = self.path.partition("?")
+        path = path.rstrip("/") or "/"
+        try:
+            if path == "/admin/login":
+                return self._admin_login()
+            if path == "/admin/logout":
+                return self._admin_logout()
+            if path.startswith("/admin/"):
+                if not self._admin_ok():
+                    return self._error(401, "需要面板会话或管理口令",
+                                       "authentication_error")
+                return self._admin_post(path)
+            if path in ("/v1/chat/completions", "/chat/completions"):
+                if not self._api_key_ok():
+                    return self._error(401, "invalid api key", "authentication_error")
+                return self._post_chat()
+            if path in ("/v1/messages", "/messages"):
+                if not self._api_key_ok():
+                    return self._error(401, "invalid api key", "authentication_error")
+                return self._post_messages()
+            if path in ("/v1/messages/count_tokens", "/messages/count_tokens"):
+                if not self._api_key_ok():
+                    return self._error(401, "invalid api key", "authentication_error")
+                try:
+                    payload = self._read_json()
+                except ValueError as exc:
+                    return self._error(400, str(exc))
+                return self._json(200, ra.count_tokens(payload), self._cors_headers())
+            if path in ("/v1/images/generations", "/images/generations",
+                        "/v1/images/edits", "/images/edits"):
+                if not self._api_key_ok():
+                    return self._error(401, "invalid api key", "authentication_error")
+                return self._post_image(path)
+            return self._error(404, "not found: %s" % path)
+        except BodyTooLarge as exc:
+            return self._error(413, "payload too large (%d bytes > %d limit)"
+                               % (exc.length, MAX_PAYLOAD_BYTES))
+        except ValueError as exc:
+            return self._error(400, str(exc))
+        except rc.RaccoonError as exc:
+            return self._raccoon_error(exc)
+        except Exception as exc:  # noqa: BLE001
+            log("POST %s 异常：%r" % (path, exc))
+            return self._error(500, "internal error: %s" % exc, "server_error")
+
+    # ---- 错误映射 ---------------------------------------------------------
+
+    def _raccoon_error(self, exc):
+        if isinstance(exc, rc.RaccoonBadRequest):
+            status, err_type = 400, "invalid_request_error"
+        elif isinstance(exc, rc.RaccoonRestricted):
+            # 账号级风控：换模型无效、窗口内重试只会加深标记，不透传 Retry-After
+            status, err_type = 429, "rate_limit_error"
+        elif isinstance(exc, rc.RaccoonAuthError):
+            status, err_type = 502, "server_error"
+        elif isinstance(exc, (rc.RaccoonNotFound, rc.RaccoonConflict)):
+            status, err_type = 409, "invalid_request_error"
+        elif isinstance(exc, rc.RaccoonBusy):
+            status, err_type = 429, "rate_limit_error"
+        elif getattr(exc, "status", None) == 429:
+            status, err_type = 429, "rate_limit_error"
+        elif getattr(exc, "status", None) in (400, 422):
+            status, err_type = 400, "invalid_request_error"
+        else:
+            status, err_type = 502, "server_error"
+        return self._error(status, str(exc), err_type,
+                           code=getattr(exc, "code", None))
+
+    # ---- 面板 -------------------------------------------------------------
+
+    def _serve_panel(self):
+        try:
+            with open(PANEL_PATH, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            return self._send(404, "panel.html 未找到", "text/plain; charset=utf-8")
+        self._send(200, body, "text/html; charset=utf-8",
+                   {"Cache-Control": "no-store"})
+
+    def _admin_login(self):
+        try:
+            payload = self._read_json(64 * 1024)
+        except ValueError:
+            payload = {}
+        password = str((payload or {}).get("password") or "")
+        if not ADMIN_PASSWORD:
+            if self._is_loopback():
+                return self._json(200, {"ok": True, "message": "未设置管理口令，环回免登录"})
+            return self._error(403, "未设置管理口令，仅允许本机访问；请设置 RACCOON_ADMIN_PASSWORD")
+        if not hmac.compare_digest(password, ADMIN_PASSWORD):
+            return self._error(401, "口令错误", "authentication_error")
+        cookie = "rc_session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (
+            _session_token(), _SESSION_TTL)
+        return self._json(200, {"ok": True}, {"Set-Cookie": cookie})
+
+    def _admin_logout(self):
+        cookie = "rc_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        return self._json(200, {"ok": True}, {"Set-Cookie": cookie})
+
+    # ---- 模型 -------------------------------------------------------------
+
+    def _get_models(self):
+        cfg = rc.load_config(DATA_DIR)
+        if not rc.configured_config(cfg):
+            return self._error(503, "小浣熊出口未启用：请在面板打开「启用」。")
+        try:
+            data = rc.model_entries(cfg)
+        except rc.RaccoonAuthError as exc:
+            return self._error(502, str(exc), "server_error")
+        if cfg.get("images_enabled", True):
+            now = int(time.time())
+            known = {str(item.get("id")) for item in data}
+            for alias in rc.IMAGE_ALIASES:
+                if alias in known:
+                    continue
+                data.append({
+                    "id": alias, "object": "model", "created": now,
+                    "owned_by": "raccoon", "provider": "raccoon",
+                    "name": "%s（小浣熊生图别名）" % alias,
+                    "capabilities": {"vision": False, "tool_calls": False,
+                                     "reasoning": False},
+                    "category": "image", "alias_of": rc.IMAGE_MODEL_ID,
+                })
+        return self._json(200, {"object": "list", "data": data,
+                                "catalog": rc.models_meta(cfg)},
+                          self._cors_headers())
+
+    # ---- 对话 -------------------------------------------------------------
+
+    def _post_chat(self):
+        payload = self._read_json()
+        if not isinstance(payload, dict):
+            return self._error(400, "请求体必须是 JSON 对象")
+        cfg = rc.load_config(DATA_DIR)
+        if not rc.configured_config(cfg):
+            return self._error(503, "小浣熊出口未启用：请在面板打开「启用」。")
+        model, model_err = resolve_model(payload.get("model"), cfg)
+        if model_err:
+            return self._error(400, model_err, code="model_not_found")
+        payload = dict(payload)
+        payload["model"] = model
+        want_stream = bool(payload.get("stream"))
+        started = time.time()
+        if not _CHAT_SEM.acquire(timeout=30):
+            return self._error(503, "并发已满，请稍后重试", "server_error")
+        session_key = session_key_for(payload, self.headers)
+        try:
+            body, turn_title = rc.build_chat_body(payload, cfg)
+            stream, account, served_model = rc.open_chat(
+                cfg, body, session_key, turn_title=turn_title)
+        except rc.RaccoonError as exc:
+            _CHAT_SEM.release()
+            record_usage({"ts": int(started), "kind": "chat", "model": model,
+                          "status": getattr(exc, "status", 502) or 502,
+                          "elapsed_ms": int((time.time() - started) * 1000),
+                          "error": str(exc)[:200]})
+            return self._raccoon_error(exc)
+        except Exception:
+            _CHAT_SEM.release()
+            raise
+        ctx = {"cfg": cfg, "body": body, "payload": payload,
+               "session_key": session_key, "turn_title": turn_title,
+               "started": started}
+        if want_stream:
+            return self._chat_stream(stream, account, served_model, ctx)
+        return self._chat_nonstream(stream, account, served_model, ctx)
+
+    def _write_stream_error(self, exc):
+        try:
+            self.wfile.write(("data: " + json.dumps(
+                {"error": {"message": str(exc), "type": "server_error"}},
+                ensure_ascii=False) + "\n\n").encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _chat_stream(self, stream, account, model, ctx):
+        cfg = ctx["cfg"]
+        guard = new_guard(cfg)
+        usage_box = {}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        for key, val in self._cors_headers().items():
+            self.send_header(key, val)
+        self.end_headers()
+        self.close_connection = True
+        status = 200
+        error = ""
+        saw_content = False
+        finish = ""
+        escalated = False
+        try:
+            with stream:
+                for frame in stream:
+                    content, reasoning, fin, usage = scan_frame(frame)
+                    if usage:
+                        usage_box.update(usage)
+                    if fin:
+                        finish = fin
+                    if content:
+                        saw_content = True
+                    if guard is not None and (content or reasoning):
+                        if guard.feed(content) or guard.feed(reasoning):
+                            raise rc.RaccoonServerError(
+                                "上游输出出现复读，已中止（loop guard）", status=502)
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+            if (not saw_content and finish == "length" and not escalated
+                    and cfg.get("reasoning_escalation", True)):
+                # 思考吃光额度：正文空 + finish=length，抬额度重试一次
+                escalated = True
+                self._retry_stream(ctx, model, guard)
+        except (BrokenPipeError, ConnectionResetError):
+            error = "client disconnected"
+        except rc.RaccoonError as exc:
+            status = getattr(exc, "status", 502) or 502
+            error = str(exc)[:200]
+            self._write_stream_error(exc)
+        finally:
+            _CHAT_SEM.release()
+            record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
+                          "account": getattr(account, "uid", ""), "stream": True,
+                          "status": status, "error": error,
+                          "escalated": escalated,
+                          "elapsed_ms": int((time.time() - ctx["started"]) * 1000),
+                          "usage": usage_box})
+
+    def _retry_stream(self, ctx, model, guard):
+        """抬额度重试：丢弃重试流里的 reasoning（客户端已经看过第一轮思考）。"""
+        cfg = ctx["cfg"]
+        try:
+            stream2, _acct2, _model2 = rc.open_chat(
+                cfg, escalated_body(ctx["body"]), ctx["session_key"],
+                turn_title=ctx["turn_title"])
+        except rc.RaccoonError as exc:
+            self._write_stream_error(exc)
+            return
+        saw_content = False
+        finish = ""
+        try:
+            with stream2:
+                for frame in stream2:
+                    frame = suppress_reasoning_frame(frame)
+                    content, _reasoning, fin, _usage = scan_frame(frame)
+                    if fin:
+                        finish = fin
+                    if content:
+                        saw_content = True
+                        if guard is not None and guard.feed(content):
+                            raise rc.RaccoonServerError(
+                                "上游输出出现复读，已中止（loop guard）", status=502)
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+        except rc.RaccoonError as exc:
+            self._write_stream_error(exc)
+            return
+        if not saw_content and finish == "length":
+            self._write_stream_error(rc.RaccoonServerError(
+                "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），请换非思考模型或调大 max_tokens"
+                % int(rc.ESCALATED_MAX_TOKENS), status=502))
+
+    def _chat_nonstream(self, stream, account, model, ctx):
+        cfg = ctx["cfg"]
+        guard = new_guard(cfg)
+        escalated = False
+        try:
+            with stream:
+                result = aggregate_stream(stream, model)
+            choice = result["choices"][0]
+            message = choice.get("message") or {}
+            text = message.get("content") or ""
+            reasoning = message.get("reasoning_content") or ""
+            finish = choice.get("finish_reason")
+            if guard is not None and (guard.feed(text) or guard.feed(reasoning)):
+                raise rc.RaccoonServerError("上游输出出现复读，已中止（loop guard）", status=502)
+            exhausted = (not text and not message.get("tool_calls") and finish == "length")
+            if exhausted and cfg.get("reasoning_escalation", True):
+                escalated = True
+                stream2, account, _model2 = rc.open_chat(
+                    cfg, escalated_body(ctx["body"]), ctx["session_key"],
+                    turn_title=ctx["turn_title"])
+                with stream2:
+                    result = aggregate_stream(stream2, model)
+                choice = result["choices"][0]
+                message = choice.get("message") or {}
+                text = message.get("content") or ""
+                reasoning = message.get("reasoning_content") or ""
+                if not text and not message.get("tool_calls") \
+                        and choice.get("finish_reason") == "length":
+                    raise rc.RaccoonServerError(
+                        "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），"
+                        "请换非思考模型或调大 max_tokens" % int(rc.ESCALATED_MAX_TOKENS),
+                        status=502)
+            if not result.get("usage"):
+                result["usage"] = estimate_usage(ctx["payload"], text, reasoning)
+        except rc.RaccoonError as exc:
+            record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
+                          "account": getattr(account, "uid", ""), "stream": False,
+                          "status": getattr(exc, "status", 502) or 502,
+                          "error": str(exc)[:200],
+                          "escalated": escalated,
+                          "elapsed_ms": int((time.time() - ctx["started"]) * 1000)})
+            return self._raccoon_error(exc)
+        finally:
+            _CHAT_SEM.release()
+        record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
+                      "account": getattr(account, "uid", ""), "stream": False,
+                      "status": 200, "escalated": escalated,
+                      "elapsed_ms": int((time.time() - ctx["started"]) * 1000),
+                      "usage": result.get("usage") or {}})
+        return self._json(200, result, self._cors_headers())
+
+    # ---- Anthropic Messages ------------------------------------------------
+
+    def _post_messages(self):
+        payload = self._read_json()
+        if not isinstance(payload, dict):
+            return self._error(400, "请求体必须是 JSON 对象")
+        cfg = rc.load_config(DATA_DIR)
+        if not rc.configured_config(cfg):
+            return self._error(503, "小浣熊出口未启用：请在面板打开「启用」。")
+        try:
+            chat_payload = ra.to_chat_payload(payload, default_model=rc.DEFAULT_MODEL)
+        except ValueError as exc:
+            return self._error(400, str(exc))
+        model, model_err = resolve_model(chat_payload.get("model"), cfg)
+        if model_err:
+            return self._error(400, model_err, code="model_not_found")
+        chat_payload["model"] = model
+        want_stream = bool(chat_payload.get("stream"))
+        started = time.time()
+        if not _CHAT_SEM.acquire(timeout=30):
+            return self._error(503, "并发已满，请稍后重试", "server_error")
+        session_key = session_key_for(chat_payload, self.headers)
+        try:
+            body, turn_title = rc.build_chat_body(chat_payload, cfg)
+            stream, account, served_model = rc.open_chat(
+                cfg, body, session_key, turn_title=turn_title)
+        except rc.RaccoonError as exc:
+            _CHAT_SEM.release()
+            record_usage({"ts": int(started), "kind": "messages", "model": model,
+                          "status": getattr(exc, "status", 502) or 502,
+                          "elapsed_ms": int((time.time() - started) * 1000),
+                          "error": str(exc)[:200]})
+            return self._raccoon_error(exc)
+        except Exception:
+            _CHAT_SEM.release()
+            raise
+        ctx = {"cfg": cfg, "body": body, "payload": chat_payload,
+               "session_key": session_key, "turn_title": turn_title,
+               "started": started}
+        if want_stream:
+            return self._messages_stream(stream, account, served_model, ctx)
+        return self._messages_nonstream(stream, account, served_model, ctx)
+
+    def _messages_stream(self, stream, account, model, ctx):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        for key, val in self._cors_headers().items():
+            self.send_header(key, val)
+        self.end_headers()
+        self.close_connection = True
+        status = 200
+        error = ""
+        try:
+            with stream:
+                for event in ra.translate_stream(stream, model=model):
+                    self.wfile.write(event)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            error = "client disconnected"
+        except rc.RaccoonError as exc:
+            status = getattr(exc, "status", 502) or 502
+            error = str(exc)[:200]
+            try:
+                self.wfile.write((
+                    "event: error\ndata: " + json.dumps(
+                        {"type": "error", "error": {"type": "api_error",
+                                                    "message": str(exc)}},
+                        ensure_ascii=False) + "\n\n").encode("utf-8"))
+                self.wfile.write(b"event: message_stop\ndata: "
+                                 b"{\"type\":\"message_stop\"}\n\n")
+                self.wfile.flush()
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            _CHAT_SEM.release()
+            record_usage({"ts": int(ctx["started"]), "kind": "messages",
+                          "model": model, "account": getattr(account, "uid", ""),
+                          "stream": True, "status": status, "error": error,
+                          "elapsed_ms": int((time.time() - ctx["started"]) * 1000)})
+
+    def _messages_nonstream(self, stream, account, model, ctx):
+        try:
+            with stream:
+                result = aggregate_stream(stream, model)
+            if not result.get("usage"):
+                message = result["choices"][0].get("message") or {}
+                result["usage"] = estimate_usage(
+                    ctx["payload"], message.get("content") or "",
+                    message.get("reasoning_content") or "")
+            message_obj = ra.from_chat_response(result, model=model)
+        except rc.RaccoonError as exc:
+            record_usage({"ts": int(ctx["started"]), "kind": "messages",
+                          "model": model, "account": getattr(account, "uid", ""),
+                          "stream": False,
+                          "status": getattr(exc, "status", 502) or 502,
+                          "error": str(exc)[:200],
+                          "elapsed_ms": int((time.time() - ctx["started"]) * 1000)})
+            return self._raccoon_error(exc)
+        finally:
+            _CHAT_SEM.release()
+        record_usage({"ts": int(ctx["started"]), "kind": "messages", "model": model,
+                      "account": getattr(account, "uid", ""), "stream": False,
+                      "status": 200,
+                      "elapsed_ms": int((time.time() - ctx["started"]) * 1000),
+                      "usage": result.get("usage") or {}})
+        return self._json(200, message_obj, self._cors_headers())
+
+    # ---- 生图 / 改图 ------------------------------------------------------
+
+    def _post_image(self, path):
+        cfg = rc.load_config(DATA_DIR)
+        if not rc.configured_config(cfg):
+            return self._error(503, "小浣熊出口未启用：请在面板打开「启用」。")
+        is_edit = path in ("/v1/images/edits", "/images/edits")
+        content_type = str(self.headers.get("Content-Type") or "")
+        limit = max(MAX_PAYLOAD_BYTES, IMAGE_PAYLOAD_BYTES)
+        if is_edit and "multipart/form-data" in content_type.lower():
+            payload = raccoon_media.parse_edit_multipart(self._read_body(limit),
+                                                         content_type)
+        else:
+            payload = self._read_json(limit)
+            if not isinstance(payload, dict):
+                return self._error(400, "请求体必须是 JSON 对象")
+        model_name = str(payload.get("model") or rc.IMAGE_MODEL_ID).strip()
+        if model_name and model_name not in (rc.IMAGE_MODEL_ID,) + tuple(rc.IMAGE_ALIASES):
+            return self._error(400, "未知生图模型：%s（可用：%s）"
+                               % (model_name, ", ".join((rc.IMAGE_MODEL_ID,)
+                                                        + tuple(rc.IMAGE_ALIASES))))
+        started = time.time()
+        try:
+            if is_edit:
+                res, account = rc.edit_image(cfg, payload)
+            else:
+                res, account = rc.generate_image(cfg, payload)
+        except rc.RaccoonBadRequest as exc:
+            record_usage({"ts": int(started), "kind": "image", "model": model_name,
+                          "status": 400, "error": str(exc)[:200],
+                          "elapsed_ms": int((time.time() - started) * 1000)})
+            return self._error(400, str(exc))
+        except rc.RaccoonError as exc:
+            status = 429 if getattr(exc, "status", None) == 429 else 502
+            record_usage({"ts": int(started), "kind": "image", "model": model_name,
+                          "status": status, "error": str(exc)[:200],
+                          "elapsed_ms": int((time.time() - started) * 1000)})
+            return self._error(status, str(exc),
+                               "rate_limit_error" if status == 429 else "server_error")
+        usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+        record_usage({"ts": int(started), "kind": "image", "model": model_name,
+                      "account": getattr(account, "uid", ""), "status": 200,
+                      "elapsed_ms": int((time.time() - started) * 1000),
+                      "usage": usage})
+        return self._json(200, res, self._cors_headers())
+
+    # ---- OAuth 环回 -------------------------------------------------------
+
+    def _oauth_callback_get(self, params):
+        cfg = rc.load_config(DATA_DIR)
+        status, html = rc.oauth_callback_get(cfg, params)
+        self._send(status, html, "text/html; charset=utf-8")
+
+    # ---- 管理面 GET -------------------------------------------------------
+
+    def _admin_get(self, path, params):
+        cfg = rc.load_config(DATA_DIR)
+        if path == "/admin/state":
+            out = {
+                "version": VERSION,
+                "data_dir": DATA_DIR,
+                "api_key_set": bool(API_KEY),
+                "admin_password_set": bool(ADMIN_PASSWORD),
+                "raccoon": rc.masked_config(DATA_DIR),
+                "proxy_slots": raccoon_settings.proxy_slots(DATA_DIR),
+                "model_reasoning_efforts": raccoon_settings.model_reasoning_efforts(DATA_DIR),
+                "checkin_delay": list(raccoon_settings.checkin_delay_range(DATA_DIR)),
+                "base_url": rc.ORIGIN,
+                "image_model": rc.IMAGE_MODEL_ID,
+                "image_aliases": list(rc.IMAGE_ALIASES),
+                "default_model": rc.DEFAULT_MODEL,
+            }
+            if rc.configured_config(cfg):
+                try:
+                    out["overview"] = rc.overview(cfg)
+                except rc.RaccoonError as exc:
+                    out["overview_error"] = str(exc)
+                try:
+                    out["health"] = rc.health(cfg)
+                except rc.RaccoonError as exc:
+                    out["health_error"] = str(exc)
+            return self._json(200, out)
+        if path == "/admin/accounts":
+            if not rc.configured_config(cfg):
+                return self._error(503, "小浣熊出口未启用：请在面板打开「启用」。")
+            data = rc.overview(cfg)
+            return self._json(200, {"provider": "raccoon",
+                                    "accounts": data.get("accounts") or [],
+                                    "stats": data.get("stats") or {},
+                                    "models": data.get("models") or [],
+                                    "base_url": rc.ORIGIN})
+        if path == "/admin/desktop/scan":
+            return self._json(200, rc.desktop_scan(cfg))
+        if path == "/admin/usage":
+            try:
+                limit = int((params.get("limit") or ["200"])[0])
+            except (TypeError, ValueError):
+                limit = 200
+            rows = read_usage(limit)
+            return self._json(200, {"rows": rows, "summary": usage_summary(rows)})
+        return self._error(404, "unknown admin endpoint: %s" % path)
+
+    # ---- 管理面 POST ------------------------------------------------------
+
+    def _admin_post(self, path):
+        payload = self._read_json(4 * 1024 * 1024)
+        if not isinstance(payload, dict):
+            payload = {}
+        cfg = rc.load_config(DATA_DIR)
+        uid = str(payload.get("uid") or "").strip()
+        uids = payload.get("uids")
+        if isinstance(uids, str):
+            uids = [uids]
+
+        if path == "/admin/settings":
+            patch = payload.get("raccoon") if isinstance(payload.get("raccoon"), dict) else payload
+            before = rc.load_config(DATA_DIR)
+            after = rc.save_config(DATA_DIR, patch)
+            if (before["models_ttl_seconds"] != after["models_ttl_seconds"]
+                    or before["include_upstream_hidden"] != after["include_upstream_hidden"]
+                    or before["enabled"] != after["enabled"]
+                    or before["images_enabled"] != after["images_enabled"]):
+                rc.invalidate_models()
+            rc.invalidate_overview()
+            if "proxy_slots" in payload and isinstance(payload["proxy_slots"], list):
+                slots = raccoon_settings.set_proxy_slots(DATA_DIR, payload["proxy_slots"])
+                rc.drop_missing_bindings(DATA_DIR, slots)
+            if isinstance(payload.get("model_reasoning_efforts"), dict):
+                raccoon_settings.set_model_reasoning_efforts(
+                    DATA_DIR, payload["model_reasoning_efforts"])
+            if "checkin_delay" in payload and isinstance(payload["checkin_delay"], (list, tuple)):
+                lo, hi = payload["checkin_delay"][:2]
+                raccoon_settings.set_checkin_delay_range(DATA_DIR, lo, hi)
+            return self._json(200, {"ok": True, "raccoon": rc.masked_config(DATA_DIR)})
+
+        # 下面这些入口在「未启用」时也要能用（否则无法从零开始配置）
+        open_paths = ("/admin/test", "/admin/desktop/import", "/admin/accounts/import",
+                      "/admin/accounts/oauth/start", "/admin/accounts/oauth/poll",
+                      "/admin/accounts/oauth/callback", "/admin/settings")
+        if not rc.configured_config(cfg) and path not in open_paths:
+            return self._error(503, "小浣熊出口未启用：请先在设置里打开「启用」。")
+
+        if path == "/admin/test":
+            health = rc.health(cfg, force=True)
+            data = rc.overview(cfg, force=True)
+            return self._json(200, {"ok": True, "health": health,
+                                    "accounts": data.get("accounts") or [],
+                                    "stats": data.get("stats") or {}})
+        if path == "/admin/desktop/import":
+            return self._json(200, rc.desktop_import(cfg, payload.get("paths")))
+        if path == "/admin/accounts/import":
+            return self._json(200, rc.import_credentials(cfg, payload))
+        if path == "/admin/accounts/oauth/start":
+            port = self.server.server_address[1] if self.server else PORT
+            return self._json(200, rc.oauth_start(cfg, port))
+        if path == "/admin/accounts/oauth/poll":
+            return self._json(200, rc.oauth_poll(cfg, payload.get("session_id")))
+        if path == "/admin/accounts/oauth/callback":
+            return self._json(200, rc.oauth_callback(
+                cfg, payload.get("session_id"), payload.get("callback_url")))
+        if path == "/admin/keepalive":
+            return self._json(200, rc.keepalive(cfg, uids=uids))
+        if path == "/admin/models/refresh":
+            return self._json(200, rc.refresh_models(cfg))
+        if path == "/admin/credits/refresh":
+            return self._json(200, rc.refresh_credits(cfg, uids=uids))
+        if path == "/admin/accounts/checkin":
+            return self._json(200, rc.checkin(cfg, uid, uids=uids))
+        if path == "/admin/accounts/set-all":
+            return self._json(200, rc.set_all(
+                cfg, bool(payload.get("enabled")), uids=uids,
+                reason=str(payload.get("reason") or "")))
+        if path == "/admin/accounts/credits":
+            return self._json(200, rc.credit_detail(cfg, uid))
+        if path == "/admin/accounts/bind-device":
+            return self._json(200, rc.bind_device(cfg, uid))
+        if path == "/admin/accounts/proxy":
+            return self._json(200, rc.set_proxy_slot(cfg, uid, payload.get("slot_id")))
+        if path == "/admin/accounts/note":
+            return self._json(200, rc.set_note(cfg, uid, str(payload.get("note") or "")))
+        if path == "/admin/accounts/tasks":
+            return self._json(200, rc.set_tasks_enabled(
+                cfg, uid, bool(payload.get("enabled"))))
+        if path == "/admin/accounts/test":
+            return self._json(200, rc.test_account(cfg, uid))
+        if path == "/admin/accounts/enable":
+            return self._json(200, rc.enable(cfg, uid))
+        if path == "/admin/accounts/disable":
+            return self._json(200, rc.disable(
+                cfg, uid, str(payload.get("reason") or "manual disable")))
+        if path == "/admin/accounts/delete":
+            return self._json(200, rc.remove(cfg, uid))
+        if path == "/admin/accounts/clear-cooldown":
+            return self._json(200, rc.clear_cooldown(cfg, uid))
+        return self._error(404, "unknown admin endpoint: %s" % path)
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    global HOST, PORT, API_KEY, ADMIN_PASSWORD, DATA_DIR
+    parser = argparse.ArgumentParser(description="商汤小浣熊 → OpenAI 兼容网关")
+    parser.add_argument("--host", default=HOST)
+    parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--lan", action="store_true", help="监听 0.0.0.0")
+    parser.add_argument("--api-key", default=API_KEY, help="OpenAI 侧 Bearer Key")
+    parser.add_argument("--admin-password", default=ADMIN_PASSWORD, help="管理面板口令")
+    parser.add_argument("--data-dir", default=DATA_DIR)
+    parser.add_argument("--no-scheduler", action="store_true", help="不启动保活/签到定时器")
+    args = parser.parse_args(argv)
+
+    HOST = "0.0.0.0" if args.lan else args.host
+    PORT = args.port
+    API_KEY = str(args.api_key or "").strip()
+    ADMIN_PASSWORD = str(args.admin_password or "").strip()
+    DATA_DIR = os.path.abspath(os.path.expanduser(args.data_dir))
+    os.environ["RACCOON_DATA_DIR"] = DATA_DIR
+    os.makedirs(DATA_DIR, exist_ok=True)
+
+    if not API_KEY:
+        log("警告：未设置 API Key，/v1/* 免鉴权（公网部署请设 RACCOON_API_KEY）")
+    if not ADMIN_PASSWORD:
+        log("提示：未设置管理口令，管理面仅本机(环回)可访问")
+
+    scheduler = None
+    if not args.no_scheduler:
+        try:
+            import raccoon_scheduler
+            scheduler = raccoon_scheduler.start(DATA_DIR, log=log)
+        except Exception as exc:  # noqa: BLE001
+            log("定时任务启动失败（不影响网关）：%r" % exc)
+
+    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    log("raccoon2api-hub %s 已启动：http://%s:%d  数据目录 %s"
+        % (VERSION, HOST, PORT, DATA_DIR))
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        log("收到中断，退出")
+    finally:
+        if scheduler is not None:
+            scheduler.stop()
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

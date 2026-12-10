@@ -1,0 +1,50 @@
+# raccoon2api-hk 服务器侧部署（aliyun-hk，127.0.0.1:8792）
+#
+# 目录：/root/raccoon2api/
+#   compose.yml     ← 本文件
+#   secrets.env      ← 运行口令（0600，不进仓库）
+#   data/            ← 面板设置/账号凭据/流水，属主 10001:10001
+#
+# 用法：
+#   docker compose pull && docker compose up -d
+#   docker compose logs -f --tail 50
+services:
+  raccoon2api:
+    image: ghcr.io/justin0406/raccoon2api-hub:latest
+    container_name: raccoon2api
+    restart: unless-stopped
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # 只绑环回，公网入口交给 Caddy
+      - "127.0.0.1:8792:8788"
+    environment:
+      RACCOON_DATA_DIR: /data
+      RACCOON_HOST: 0.0.0.0
+      RACCOON_PORT: "8788"
+      RACCOON_QUIET: "0"
+      TZ: Asia/Shanghai
+    env_file:
+      - ./secrets.env
+    volumes:
+      # 不挂 :ro —— 面板保存设置、写账号凭据都要回写
+      - ./data:/data
+    healthcheck:
+      # 镜像内置 HEALTHCHECK 已探 8788，这里再显式钉一次，换端口时记得同步
+      test:
+        - CMD
+        - python3
+        - -c
+        - import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8788/health', timeout=4).status == 200 else 1)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

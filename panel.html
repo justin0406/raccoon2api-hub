@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raccoon2api-hub</title>
+<style>
+:root{
+  --bg:#0f1115; --panel:#171a21; --line:#262b36; --text:#e6e9ef; --dim:#8b93a5;
+  --accent:#3b82f6; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
+header h1{font-size:15px;margin:0;font-weight:600}
+header .ver{color:var(--dim);font-size:12px}
+nav{display:flex;gap:4px;margin-left:auto}
+nav button{background:none;border:1px solid transparent;color:var(--dim);padding:6px 12px;border-radius:6px;cursor:pointer;font-size:13px}
+nav button.on{color:var(--text);border-color:var(--line);background:var(--panel)}
+main{padding:20px;max-width:1200px;margin:0 auto}
+section{display:none}
+section.on{display:block}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+.card h2{font-size:13px;margin:0 0 12px;color:var(--dim);font-weight:600;letter-spacing:.02em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+.stat{background:#12151b;border:1px solid var(--line);border-radius:8px;padding:12px}
+.stat .k{color:var(--dim);font-size:12px}
+.stat .v{font-size:20px;font-weight:600;margin-top:4px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:500;white-space:nowrap}
+td.act{white-space:nowrap}
+button,select,input,textarea{font:inherit;color:var(--text);background:#12151b;border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+button{cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+button.sm{padding:3px 8px;font-size:12px}
+input[type=checkbox]{width:16px;height:16px;padding:0;vertical-align:middle}
+label.row{display:flex;align-items:center;gap:8px;margin:6px 0}
+label.row span{min-width:190px;color:var(--dim)}
+textarea{width:100%;min-height:90px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.tag{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;border:1px solid var(--line);color:var(--dim)}
+.tag.ok{color:var(--ok);border-color:#14532d}
+.tag.warn{color:var(--warn);border-color:#78350f}
+.tag.bad{color:var(--bad);border-color:#7f1d1d}
+.muted{color:var(--dim)}
+.toast{position:fixed;right:20px;bottom:20px;background:#1f2430;border:1px solid var(--line);border-radius:8px;padding:10px 14px;max-width:420px;display:none;z-index:9}
+.toast.on{display:block}
+.toast.bad{border-color:#7f1d1d;color:#fecaca}
+#login{max-width:340px;margin:80px auto;display:none}
+.flex{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+pre{background:#12151b;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;max-height:320px;font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>raccoon2api-hub</h1>
+  <span class="ver" id="ver"></span>
+  <nav id="nav" style="display:none">
+    <button data-tab="status" class="on">状态</button>
+    <button data-tab="accounts">账号</button>
+    <button data-tab="add">添加</button>
+    <button data-tab="settings">设置</button>
+    <button data-tab="models">模型</button>
+    <button data-tab="usage">用量</button>
+    <button id="logout" class="muted">退出</button>
+  </nav>
+</header>
+
+<div id="login" class="card">
+  <h2>管理口令</h2>
+  <input type="password" id="pwd" placeholder="RACCOON_ADMIN_PASSWORD" style="width:100%">
+  <div class="flex" style="margin-top:10px"><button class="pri" id="doLogin">登录</button></div>
+</div>
+
+<main id="app" style="display:none">
+  <section id="tab-status" class="on">
+    <div class="card">
+      <h2>总览</h2>
+      <div class="grid" id="stats"></div>
+      <div class="flex" style="margin-top:12px">
+        <button id="btnTest">连通性测试</button>
+        <button id="btnKeepalive">保活续期</button>
+        <button id="btnCredits">刷新积分</button>
+        <button id="btnCheckin">全部签到</button>
+      </div>
+      <pre id="testOut" style="display:none"></pre>
+    </div>
+    <div class="card">
+      <h2>接入</h2>
+      <div class="muted" id="endpoint"></div>
+    </div>
+  </section>
+
+  <section id="tab-accounts">
+    <div class="card">
+      <h2>账号</h2>
+      <div class="flex" style="margin-bottom:10px">
+        <button id="btnRefreshAcct">刷新</button>
+        <button id="btnEnableAll">全部启用</button>
+        <button id="btnDisableAll">全部停用</button>
+      </div>
+      <table>
+        <thead><tr>
+          <th>账号</th><th>状态</th><th>积分</th><th>票据</th><th>模型</th><th>代理</th><th>备注</th><th>操作</th>
+        </tr></thead>
+        <tbody id="acctBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-add">
+    <div class="card">
+      <h2>浏览器授权登录</h2>
+      <div class="flex">
+        <button class="pri" id="btnOauth">发起授权</button>
+        <span class="muted" id="oauthHint"></span>
+      </div>
+      <div class="flex" style="margin-top:10px">
+        <input id="cbUrl" placeholder="粘贴回调链接（含 code）" style="flex:1;min-width:280px">
+        <button id="btnCb">提交回调</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>粘贴凭据</h2>
+      <textarea id="importText" placeholder="auth.json / 账号 JSON / 授权码 / 回调链接 / 裸 access_token"></textarea>
+      <div class="flex" style="margin-top:10px"><button class="pri" id="btnImport">导入</button></div>
+    </div>
+    <div class="card">
+      <h2>桌面端导入</h2>
+      <div class="flex"><button id="btnScan">扫描本机客户端</button><button id="btnDeskImport">导入全部</button></div>
+      <pre id="scanOut" style="display:none"></pre>
+    </div>
+  </section>
+
+  <section id="tab-settings">
+    <div class="card">
+      <h2>网关</h2>
+      <div id="cfgForm"></div>
+      <div class="flex" style="margin-top:12px"><button class="pri" id="btnSave">保存</button></div>
+    </div>
+    <div class="card">
+      <h2>代理槽</h2>
+      <div id="slotForm"></div>
+      <div class="flex" style="margin-top:10px"><button id="btnAddSlot">新增槽位</button></div>
+    </div>
+    <div class="card">
+      <h2>思考档位（按模型）</h2>
+      <div class="muted" style="margin-bottom:8px">模型 → {"effort": "none|minimal|low|medium|high|xhigh|max", "override": false}；effort 留空即删除该规则</div>
+      <textarea id="efforts" placeholder='{"sn-glm-5-3": {"effort": "high", "override": false}}'></textarea>
+    </div>
+  </section>
+
+  <section id="tab-models">
+    <div class="card">
+      <h2>模型目录</h2>
+      <div class="flex" style="margin-bottom:10px"><button id="btnRefreshModels">刷新目录</button></div>
+      <table><thead><tr><th>id</th><th>名称</th><th>上下文</th><th>最大输出</th><th>倍率</th></tr></thead>
+      <tbody id="modelBody"></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-usage">
+    <div class="card">
+      <h2>用量</h2>
+      <div class="grid" id="usageStats"></div>
+      <table style="margin-top:12px">
+        <thead><tr><th>时间</th><th>类型</th><th>模型</th><th>账号</th><th>状态</th><th>耗时</th><th>tokens</th><th>错误</th></tr></thead>
+        <tbody id="usageBody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let STATE = null;
+let OAUTH = null;
+
+function toast(msg, bad) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.className = 'toast on' + (bad ? ' bad' : '');
+  setTimeout(() => { el.className = 'toast'; }, 3600);
+}
+
+async function api(method, path, body) {
+  const opt = { method, headers: {}, credentials: 'same-origin' };
+  if (body !== undefined) {
+    opt.headers['Content-Type'] = 'application/json';
+    opt.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opt);
+  const text = await res.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { raw: text }; }
+  if (res.status === 401) { showLogin(); throw new Error(data.error?.message || '需要登录'); }
+  if (!res.ok) throw new Error(data.error?.message || ('HTTP ' + res.status));
+  return data;
+}
+
+function showLogin() {
+  $('login').style.display = 'block';
+  $('app').style.display = 'none';
+  $('nav').style.display = 'none';
+}
+
+function showApp() {
+  $('login').style.display = 'none';
+  $('app').style.display = 'block';
+  $('nav').style.display = 'flex';
+}
+
+function esc(v) {
+  return String(v === null || v === undefined ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fmtTs(ts) {
+  if (!ts) return '';
+  return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false });
+}
+
+// ---- 状态 ----
+async function loadState() {
+  STATE = await api('GET', '/admin/state');
+  $('ver').textContent = 'v' + (STATE.version || '');
+  const r = STATE.raccoon || {};
+  const ov = STATE.overview || {};
+  const st = ov.stats || {};
+  const cards = [
+    ['启用', r.enabled ? '是' : '否'],
+    ['账号', st.total ?? r.accounts ?? 0],
+    ['健康', st.healthy ?? r.healthy ?? 0],
+    ['冷却', st.cooling ?? 0],
+    ['需重登', st.needs_relogin ?? 0],
+    ['积分合计', st.credits ?? '—'],
+  ];
+  $('stats').innerHTML = cards.map(([k, v]) =>
+    `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('');
+  const host = location.origin;
+  $('endpoint').innerHTML =
+    `OpenAI：<code>${esc(host)}/v1/chat/completions</code> · <code>/v1/models</code> · ` +
+    `<code>/v1/images/generations</code> · <code>/v1/images/edits</code><br>` +
+    `Anthropic：<code>${esc(host)}/v1/messages</code> · <code>/v1/messages/count_tokens</code><br>` +
+    `API Key：${STATE.api_key_set ? '已设置' : '未设置（免鉴权）'}`;
+  renderSettings();
+  renderSlots();
+}
+
+// ---- 账号 ----
+function statusTags(a) {
+  const out = [];
+  if (a.disabled) out.push('<span class="tag bad">停用</span>');
+  else out.push('<span class="tag ok">启用</span>');
+  if (a.needs_relogin) out.push('<span class="tag bad">需重登</span>');
+  if (a.cooling) out.push('<span class="tag warn">冷却至 ' + esc(a.until) + '</span>');
+  if (a.restricted) out.push('<span class="tag bad">风控至 ' + esc(a.restricted_until) + '</span>');
+  if (a.session_capped) out.push('<span class="tag warn">会话到顶</span>');
+  if (a.is_iam) out.push('<span class="tag">IAM</span>');
+  if (a.tasks_enabled === false) out.push('<span class="tag">任务关</span>');
+  return out.join(' ');
+}
+
+async function loadAccounts() {
+  const data = await api('GET', '/admin/accounts');
+  const rows = data.accounts || [];
+  $('acctBody').innerHTML = rows.map((a) => {
+    const c = a.credits || {};
+    const credit = a.credits ? `${c.remain ?? '—'}（日 ${c.daily ?? 0} / 月 ${c.monthly ?? 0}）` : '—';
+    const acts = [
+      ['test', '测试'], ['checkin', '签到'], ['credits', '积分'], ['bind-device', '绑设备'],
+      [a.disabled ? 'enable' : 'disable', a.disabled ? '启用' : '停用'],
+      ['clear-cooldown', '解冷却'], ['delete', '删除'],
+    ].map(([p, label]) =>
+      `<button class="sm" data-act="${p}" data-uid="${esc(a.uid)}">${label}</button>`).join(' ');
+    return `<tr>
+      <td><b>${esc(a.nickname || a.uid)}</b><div class="muted">${esc(a.uid)}</div>
+          ${a.last_error ? `<div class="tag bad" title="${esc(a.last_error)}">${esc(a.last_error.slice(0, 40))}</div>` : ''}</td>
+      <td>${statusTags(a)}</td>
+      <td>${esc(credit)}</td>
+      <td>${esc(a.token_remaining || '—')}<div class="muted">${esc(a.expires_at || '')}</div></td>
+      <td>${esc(a.models ?? 0)}</td>
+      <td>${esc(a.proxy_slot || '—')}</td>
+      <td><input class="note" data-uid="${esc(a.uid)}" value="${esc(a.note || '')}" style="width:120px"></td>
+      <td class="act">${acts}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="8" class="muted">还没有账号</td></tr>';
+}
+
+$('acctBody').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-act]');
+  if (!btn) return;
+  const act = btn.dataset.act, uid = btn.dataset.uid;
+  if (act === 'delete' && !confirm('确认删除该账号？')) return;
+  try {
+    const res = await api('POST', '/admin/accounts/' + act, { uid });
+    toast(res.message || '完成');
+    await loadAccounts();
+  } catch (e) { toast(e.message, true); }
+});
+
+$('acctBody').addEventListener('change', async (ev) => {
+  const el = ev.target.closest('input.note');
+  if (!el) return;
+  try {
+    await api('POST', '/admin/accounts/note', { uid: el.dataset.uid, note: el.value });
+    toast('备注已保存');
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---- 设置 ----
+const CFG_FIELDS = [
+  ['enabled', '启用网关', 'bool'],
+  ['images_enabled', '启用生图/改图', 'bool'],
+  ['credits_auto_claim', '自动领取登录奖励', 'bool'],
+  ['strict_models', '拒绝未知模型', 'bool'],
+  ['loop_guard', '思考复读守卫', 'bool'],
+  ['reasoning_escalation', '思考吃光额度自动加额', 'bool'],
+  ['refresh_desktop_imports', '允许续期桌面端导入账号', 'bool'],
+  ['strip_temperature', '不外发 temperature', 'bool'],
+  ['include_upstream_hidden', '列出上游隐藏模型', 'bool'],
+  ['max_concurrent', '单账号并发', 'num'],
+  ['min_output_tokens', 'max_tokens 下限', 'num'],
+  ['timeout_seconds', '普通请求超时(s)', 'num'],
+  ['stream_timeout_seconds', '流式超时(s)', 'num'],
+  ['image_timeout_seconds', '生图超时(s)', 'num'],
+  ['models_ttl_seconds', '目录缓存(s)', 'num'],
+  ['busy_wait_seconds', '并发满等待(s)', 'num'],
+  ['soft_cooldown_seconds', '软冷却(s)', 'num'],
+  ['soft_cooldown_max_seconds', '软冷却上限(s)', 'num'],
+  ['err_cooldown_seconds', '错误冷却(s)', 'num'],
+  ['err_threshold', '错误阈值', 'num'],
+  ['credit_cooldown_seconds', '欠费冷却(s)', 'num'],
+  ['auth_cooldown_seconds', '认证冷却(s)', 'num'],
+  ['auth_cooldown_max_seconds', '认证冷却上限(s)', 'num'],
+  ['refresh_skew_seconds', '续期窗口(s)', 'num'],
+  ['restrict_ttl_seconds', '风控停放(s)', 'num'],
+  ['restrict_jitter_seconds', '风控错峰(s)', 'num'],
+  ['image_limiter_retries', '生图限流重试', 'num'],
+  ['image_limiter_wait_seconds', '生图限流等待(s)', 'num'],
+  ['image_timeout_retries', '生图超时重试', 'num'],
+  ['client_version', '客户端版本号', 'text'],
+  ['callback_base', '回调基址', 'text'],
+];
+
+function renderSettings() {
+  const r = STATE.raccoon || {};
+  const html = CFG_FIELDS.map(([key, label, kind]) => {
+    if (kind === 'bool') {
+      return `<label class="row"><span>${esc(label)}</span>
+        <input type="checkbox" data-cfg="${key}" ${r[key] ? 'checked' : ''}></label>`;
+    }
+    const val = r[key] === undefined || r[key] === null ? '' : r[key];
+    return `<label class="row"><span>${esc(label)}</span>
+      <input data-cfg="${key}" value="${esc(val)}" style="width:220px"></label>`;
+  }).join('');
+  const aliases = JSON.stringify(r.model_aliases || {}, null, 2);
+  const extras = (r.chat_extra_fields || []).join(', ');
+  $('cfgForm').innerHTML = html +
+    `<label class="row"><span>模型别名（JSON，支持 前缀*）</span>
+       <textarea data-cfg="model_aliases" style="width:420px;min-height:70px">${esc(aliases)}</textarea></label>
+     <label class="row"><span>额外放行的出站字段</span>
+       <input data-cfg="chat_extra_fields" value="${esc(extras)}" style="width:420px"></label>`;
+  $('efforts').value = JSON.stringify(STATE.model_reasoning_efforts || {}, null, 2);
+}
+
+function collectCfg() {
+  const patch = {};
+  document.querySelectorAll('[data-cfg]').forEach((el) => {
+    const key = el.dataset.cfg;
+    if (el.type === 'checkbox') { patch[key] = el.checked; return; }
+    const raw = el.value.trim();
+    if (key === 'model_aliases') {
+      try { patch[key] = raw ? JSON.parse(raw) : {}; } catch (e) { throw new Error('模型别名 JSON 解析失败'); }
+      return;
+    }
+    if (key === 'chat_extra_fields') { patch[key] = raw ? raw.split(',').map(s => s.trim()).filter(Boolean) : []; return; }
+    if (raw === '') return;
+    const num = Number(raw);
+    patch[key] = Number.isNaN(num) ? raw : num;
+  });
+  return patch;
+}
+
+$('btnSave').addEventListener('click', async () => {
+  try {
+    const patch = collectCfg();
+    let efforts = {};
+    const raw = $('efforts').value.trim();
+    if (raw) efforts = JSON.parse(raw);
+    await api('POST', '/admin/settings', { raccoon: patch, model_reasoning_efforts: efforts });
+    toast('设置已保存');
+    await loadState();
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---- 代理槽 ----
+function renderSlots() {
+  const slots = STATE.proxy_slots || [];
+  $('slotForm').innerHTML = slots.map((s, i) => `
+    <label class="row"><span>${esc(s.id)}${s.name ? ' · ' + esc(s.name) : ''}</span>
+      <input data-slot="${i}" data-field="url" value="${esc(s.url || '')}" placeholder="http://user:pass@host:port" style="width:320px">
+      <input type="checkbox" data-slot="${i}" data-field="enabled" ${s.enabled ? 'checked' : ''}>
+    </label>`).join('') || '<div class="muted">未配置代理槽</div>';
+}
+
+function collectSlots() {
+  const slots = (STATE.proxy_slots || []).map(s => ({ ...s }));
+  document.querySelectorAll('[data-slot]').forEach((el) => {
+    const s = slots[Number(el.dataset.slot)];
+    if (!s) return;
+    if (el.dataset.field === 'url') s.url = el.value.trim();
+    else s.enabled = el.checked;
+  });
+  return slots;
+}
+
+$('btnAddSlot').addEventListener('click', async () => {
+  try {
+    const slots = collectSlots();
+    slots.push({ url: '', enabled: true });
+    const res = await api('POST', '/admin/settings', { proxy_slots: slots });
+    STATE.proxy_slots = res.proxy_slots || slots;
+    renderSlots();
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---- 模型 ----
+async function loadModels() {
+  const cfg = await api('GET', '/admin/state');
+  const ov = cfg.overview || {};
+  const models = ov.models || [];
+  const full = await api('GET', '/admin/accounts');
+  const rows = (full.models || models).map(m => `<tr><td><code>${esc(m.id)}</code></td>
+    <td>${esc(m.name || '')}</td></tr>`).join('');
+  $('modelBody').innerHTML = rows || '<tr><td colspan="2" class="muted">无模型</td></tr>';
+}
+
+// ---- 用量 ----
+async function loadUsage() {
+  const data = await api('GET', '/admin/usage?limit=200');
+  const s = data.summary || {};
+  const cards = [
+    ['请求', s.total ?? 0], ['成功', s.ok ?? 0], ['失败', s.failed ?? 0],
+    ['输入 tokens', s.prompt_tokens ?? 0], ['输出 tokens', s.completion_tokens ?? 0],
+  ];
+  $('usageStats').innerHTML = cards.map(([k, v]) =>
+    `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('');
+  $('usageBody').innerHTML = (data.rows || []).slice().reverse().map((r) => {
+    const u = r.usage || {};
+    return `<tr>
+      <td>${esc(fmtTs(r.ts))}</td>
+      <td>${esc(r.kind || '')}${r.stream ? ' · stream' : ''}</td>
+      <td>${esc(r.model || '')}</td>
+      <td>${esc(r.account || '')}</td>
+      <td>${esc(r.status || '')}</td>
+      <td>${esc(r.elapsed_ms ?? '')}ms</td>
+      <td>${esc(u.total_tokens ?? ((u.prompt_tokens || 0) + (u.completion_tokens || 0)))}</td>
+      <td class="muted">${esc((r.error || '').slice(0, 60))}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="8" class="muted">暂无记录</td></tr>';
+}
+
+// ---- 添加账号 ----
+$('btnOauth').addEventListener('click', async () => {
+  try {
+    OAUTH = await api('POST', '/admin/accounts/oauth/start', {});
+    $('oauthHint').textContent = '已发起授权，请在浏览器完成登录';
+    if (OAUTH.auth_url) window.open(OAUTH.auth_url, '_blank');
+    pollOauth();
+  } catch (e) { toast(e.message, true); }
+});
+
+async function pollOauth() {
+  if (!OAUTH || !OAUTH.session_id) return;
+  for (let i = 0; i < 180; i++) {
+    await new Promise(r => setTimeout(r, 2000));
+    try {
+      const res = await api('POST', '/admin/accounts/oauth/poll', { session_id: OAUTH.session_id });
+      if (res.status === 'done' || res.ok) {
+        toast(res.message || '授权成功');
+        OAUTH = null; $('oauthHint').textContent = '';
+        return;
+      }
+    } catch (e) { toast(e.message, true); return; }
+  }
+}
+
+$('btnCb').addEventListener('click', async () => {
+  const url = $('cbUrl').value.trim();
+  if (!url) return toast('请先粘贴回调链接', true);
+  try {
+    const res = await api('POST', '/admin/accounts/import', { callback_url: url });
+    toast(res.message || '导入成功');
+    $('cbUrl').value = '';
+  } catch (e) { toast(e.message, true); }
+});
+
+$('btnImport').addEventListener('click', async () => {
+  const text = $('importText').value.trim();
+  if (!text) return toast('请先粘贴凭据', true);
+  try {
+    const res = await api('POST', '/admin/accounts/import', { text });
+    toast(res.message || '导入成功');
+    $('importText').value = '';
+  } catch (e) { toast(e.message, true); }
+});
+
+$('btnScan').addEventListener('click', async () => {
+  try {
+    const res = await api('GET', '/admin/desktop/scan');
+    $('scanOut').style.display = 'block';
+    $('scanOut').textContent = JSON.stringify(res, null, 2);
+  } catch (e) { toast(e.message, true); }
+});
+
+$('btnDeskImport').addEventListener('click', async () => {
+  try {
+    const res = await api('POST', '/admin/desktop/import', {});
+    toast(res.message || '导入完成');
+    $('scanOut').style.display = 'block';
+    $('scanOut').textContent = JSON.stringify(res, null, 2);
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---- 状态页按钮 ----
+$('btnTest').addEventListener('click', async () => {
+  try {
+    const res = await api('POST', '/admin/test', {});
+    $('testOut').style.display = 'block';
+    $('testOut').textContent = JSON.stringify(res.health || res, null, 2);
+    toast('测试完成');
+  } catch (e) { toast(e.message, true); }
+});
+$('btnKeepalive').addEventListener('click', async () => {
+  try { const r = await api('POST', '/admin/keepalive', {}); toast(r.message || '保活完成'); }
+  catch (e) { toast(e.message, true); }
+});
+$('btnCredits').addEventListener('click', async () => {
+  try { const r = await api('POST', '/admin/credits/refresh', {}); toast(r.message || '积分已刷新'); }
+  catch (e) { toast(e.message, true); }
+});
+$('btnCheckin').addEventListener('click', async () => {
+  try { const r = await api('POST', '/admin/accounts/checkin', {}); toast(r.message || '签到完成'); }
+  catch (e) { toast(e.message, true); }
+});
+$('btnRefreshAcct').addEventListener('click', () => loadAccounts().catch(e => toast(e.message, true)));
+$('btnEnableAll').addEventListener('click', async () => {
+  try { await api('POST', '/admin/accounts/set-all', { enabled: true }); await loadAccounts(); }
+  catch (e) { toast(e.message, true); }
+});
+$('btnDisableAll').addEventListener('click', async () => {
+  try { await api('POST', '/admin/accounts/set-all', { enabled: false }); await loadAccounts(); }
+  catch (e) { toast(e.message, true); }
+});
+$('btnRefreshModels').addEventListener('click', async () => {
+  try { const r = await api('POST', '/admin/models/refresh', {}); toast('目录已刷新：%s 个模型' % r.models); await loadModels(); }
+  catch (e) { toast(e.message, true); }
+});
+
+// ---- 登录 / 导航 ----
+$('doLogin').addEventListener('click', async () => {
+  try {
+    await api('POST', '/admin/login', { password: $('pwd').value });
+    $('pwd').value = '';
+    showApp();
+    await boot();
+  } catch (e) { toast(e.message, true); }
+});
+$('logout').addEventListener('click', async () => {
+  try { await api('POST', '/admin/logout', {}); } catch (e) {}
+  showLogin();
+});
+
+$('nav').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-tab]');
+  if (!btn) return;
+  document.querySelectorAll('#nav button[data-tab]').forEach(b => b.classList.toggle('on', b === btn));
+  const tab = btn.dataset.tab;
+  document.querySelectorAll('main section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + tab));
+  try {
+    if (tab === 'accounts') await loadAccounts();
+    if (tab === 'models') await loadModels();
+    if (tab === 'usage') await loadUsage();
+    if (tab === 'settings') await loadState();
+  } catch (e) { toast(e.message, true); }
+});
+
+async function boot() {
+  try {
+    await loadState();
+    showApp();
+  } catch (e) {
+    showLogin();
+  }
+}
+boot();
+</script>
+</body>
+</html>
