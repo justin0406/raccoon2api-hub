@@ -406,6 +406,51 @@ class HeartbeatGatewayTest(GatewayBase):
         self.assertEqual(H.stream_text(H.sse_frames(raw)), self.state.chat_text)
 
 
+class CheckinClaimTest(GatewayBase):
+    """每日积分：上游改成 prepare + daily-claim（要验证码）后，
+    网关只探出「待人工领取」，不再假装自动到账。"""
+
+    def setUp(self):
+        super().setUp()
+        gw.ADMIN_PASSWORD = "pw"
+        self.auth = {"Authorization": "Bearer pw"}
+
+    def _checkin(self):
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/checkin",
+                                       body={}, headers=self.auth)
+        self.assertEqual(status, 200)
+        return data
+
+    def test_pending_points_surface_as_manual(self):
+        self.state.claim_token = "fake-claim-token"
+        self.state.claim_points = 300.0
+        data = self._checkin()
+        row = data["results"][0]
+        self.assertEqual(row["status"], "manual")
+        self.assertEqual(row["pending_points"], 300)
+        self.assertIn("待人工领取", row["message"])
+        self.assertEqual(data["manual"], 1)
+        self.assertIn("待人工领取", data["message"])
+        # 旧 grant 接口彻底不碰
+        paths = [p for (m, p, *_rest) in self.state.requests if m == "POST"]
+        self.assertNotIn("/api/web/desktop/v1/login/points/grant", paths)
+        self.assertNotIn("/api/web/mobile/v1/login/points/grant", paths)
+        self.assertIn("/api/web/points/v2/daily-claim/prepare", paths)
+        # 账号行里也能看到状态与领取入口
+        status, _h, overview = H.call_json(self.base, "GET", "/admin/accounts",
+                                           headers=self.auth)
+        self.assertEqual(status, 200)
+        acct = overview["accounts"][0]
+        self.assertEqual(acct["checkin"]["status"], "manual")
+        self.assertTrue(acct["checkin"]["claim_url"])
+
+    def test_no_token_means_already_settled(self):
+        self.state.claim_token = ""
+        data = self._checkin()
+        self.assertEqual(data["manual"], 0)
+        self.assertNotEqual(data["results"][0]["status"], "manual")
+
+
 class AdminTest(GatewayBase):
     def setUp(self):
         super().setUp()

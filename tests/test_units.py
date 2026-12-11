@@ -507,5 +507,80 @@ class CheckinLockTest(unittest.TestCase):
                       rc._checkin_lock("1", "/tmp/pool-c"))
 
 
+class ManualDailyClaimTest(unittest.TestCase):
+    """上游 2026-12-09 起每日积分改 prepare + daily-claim（要验证码），
+    签到只能探测出「待人工领取」，不能再自动到账。"""
+
+    def _acct(self):
+        class _Pool(object):
+            accounts_dir = "/tmp/raccoon-claim-test"
+            config = dict(rc.DEFAULTS)
+
+            def save_state(self):
+                pass
+
+        auth = {"uid": "4242", "access_token": "tok", "expires_at": 0}
+        acct = rc.RaccoonAccount(auth, _Pool())
+        acct.checkin = None
+        return acct
+
+    def _patch(self, prepare_payload, balance=None, bills=None):
+        from unittest import mock
+        bal = balance or {"remain": 5146.0, "daily": 0.0, "monthly": 0.0}
+        calls = []
+
+        def fake_json(method, url, **kw):
+            calls.append(url)
+            return prepare_payload
+
+        return mock.patch.multiple(
+            rc,
+            _json_http=fake_json,
+            fetch_balance=lambda *a, **k: dict(bal),
+            fetch_income_bills=lambda *a, **k: list(bills or []),
+            get_user_info=lambda *a, **k: (_ for _ in ()).throw(
+                rc.RaccoonError("skip")),
+            save_auth=lambda d, a: a,
+        ), calls
+
+    def test_pending_points_report_manual(self):
+        payload = {"claim_token": "abc", "points": 300, "business_date": "2026-12-11"}
+        patcher, calls = self._patch(payload)
+        with patcher:
+            res = rc._checkin_account(self._acct())
+        self.assertEqual(res["status"], "manual")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["pending_points"], 300)
+        self.assertIn("待人工领取", res["message"])
+        self.assertTrue(res["claim_url"].startswith("https://xiaohuanxiong.com"))
+        self.assertEqual(len(calls), 1, "只该探一次 prepare，不再打旧 grant 接口")
+        self.assertTrue(calls[0].endswith("/api/web/points/v2/daily-claim/prepare"))
+
+    def test_no_token_means_nothing_to_claim(self):
+        patcher, calls = self._patch({"claim_token": "", "points": 0})
+        with patcher:
+            res = rc._checkin_account(self._acct())
+        self.assertNotEqual(res["status"], "manual")
+        self.assertNotIn("pending_points", res)
+
+    def test_granted_today_short_circuits_without_probe(self):
+        bills = [{"biz_type": "daily_grant",
+                  "grant_at": rc._beijing_today() + "T00:05:00+08:00",
+                  "points": 300}]
+        patcher, calls = self._patch({"claim_token": "abc", "points": 300}, bills=bills)
+        with patcher:
+            res = rc._checkin_account(self._acct())
+        self.assertEqual(res["status"], "already")
+        self.assertEqual(calls, [], "已到账就不该再探 prepare")
+
+    def test_probe_swallows_upstream_errors(self):
+        from unittest import mock
+        def boom(*a, **k):
+            raise rc.RaccoonError("网络炸了")
+        with mock.patch.object(rc, "_json_http", boom):
+            out = rc.probe_daily_claim(self._acct())
+        self.assertEqual(out, {"claimable": False, "points": 0.0, "business_date": ""})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

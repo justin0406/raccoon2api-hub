@@ -262,6 +262,12 @@ function statusTags(a) {
   if (a.session_capped) out.push('<span class="tag warn">会话到顶</span>');
   if (a.is_iam) out.push('<span class="tag">IAM</span>');
   if (a.tasks_enabled === false) out.push('<span class="tag">任务关</span>');
+  const ck = a.checkin || {};
+  if (ck.status === 'manual') {
+    const pts = ck.pending_points ? ' ' + esc(ck.pending_points) : '';
+    out.push('<a class="tag warn" target="_blank" rel="noreferrer" ' +
+      'href="' + esc(ck.claim_url || 'https://xiaohuanxiong.com/') + '">待领' + pts + '</a>');
+  }
   return out.join(' ');
 }
 

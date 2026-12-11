@@ -75,7 +75,8 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | `RACCOON_DEBUG` | `0` | 客户端调试日志（含被白名单丢弃的字段） |
 | `RACCOON_ACCESS_LOG` | `0` | 访问日志 |
 | `RACCOON_QUIET` | `0` | 关闭网关自身日志 |
-| `WB_RACCOON_ORIGIN` / `_LLM_BASE` / `_AUTH_BASE` / `_POINTS_BASE` | 官方基址 | 上游地址覆盖（测试用） |
+| `WB_RACCOON_ORIGIN` / `_LLM_BASE` / `_AUTH_BASE` / `_POINTS_BASE` / `_POINTS_V2_BASE` | 官方基址 | 上游地址覆盖（测试用） |
+| `WB_RACCOON_USER_AGENT` | 标准 Chrome UA | 出站 UA 默认不带身份特征，需要自报家门时才覆盖 |
 
 数据目录内容：`settings.json`（设置）、`raccoon/<uid>.json`（账号凭据，0600）、`raccoon/state.json`（池状态）、`usage.jsonl`（请求流水）。
 
@@ -97,7 +98,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 |---|---|---|---|
 | 开关 | `enabled` | false | 网关总开关 |
 | 开关 | `images_enabled` | true | 生图/改图 |
-| 开关 | `credits_auto_claim` | **true** | 自动领取每日登录积分/签到（跟随上游默认；号多怕撞风控就在面板关掉，手动「签到」仍可用） |
+| 开关 | `credits_auto_claim` | **true** | 自动探活每日积分（跟随上游默认；号多怕撞风控就在面板关掉，手动「签到」仍可用）。**上游 2026-12-09 起每日赠送改为手动领取 + 阿里云验证码，网关只能探测出「待人工领取」并在面板给出领取入口，不再自动到账** |
 | 开关 | `refresh_desktop_imports` | false | 允许续期桌面端导入账号 |
 | 模型 | `strict_models` | true | 目录非空时拒绝未知模型（上游会静默回落默认模型并回 200） |
 | 模型 | `model_aliases` | `{}` | 别名映射，支持 `claude-*` 前缀通配 |
@@ -186,6 +187,8 @@ tests/                测试套件与假上游
 | 目录是唯一事实源 | xxhhlk 的反例 | 兜底条目打 `fallback` / `unverified` |
 | 不假装成功 / 不编造金额 / 不误伤账号 | rsfree、XcodeFish、Buddy2api | 未知模型 400；积分只展示不换算百分比；风控只停放不封禁 |
 | 自动签到默认开启、账号间错峰 | niyou（默认 true，日上限 3 次/间隔 1h）、mickeu、xiuchuan666 | `credits_auto_claim` 默认 true，沿用 `checkin_delay_min/max` 账号间随机延时（niyou 原实现是裸循环连签） |
+| 每日积分 v2 协议探测（`prepare` → `daily-claim`） | mickeu（`0fdcb4d`，Go + WebView 过验证码） | `probe_daily_claim`：只探第一步拿 `claim_token`，判「待人工领取」并在面板给领取入口；不猜验证码、不逐号硬撞 |
+| 出站 UA 去特征化 | ShourGG（v1.2.7） | 默认标准 Chrome UA，`WB_RACCOON_USER_AGENT` 可覆盖 |
 
 明确**没有**照搬的：
 

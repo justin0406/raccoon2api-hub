@@ -16,6 +16,7 @@
   - GET  /api/web/points/v1/bills
   - POST /api/web/desktop/v1/login/points/grant
   - POST /api/web/mobile/v1/login/points/grant
+  - POST /api/web/points/v2/daily-claim/prepare
 
 文件名不以 `_test_` 开头，`tests/run_all.py` 不会把它当套件跑。
 """
@@ -89,6 +90,8 @@ class FakeRaccoonState(object):
         self.device_already_bound_error = False  # True 时 /devices_current_bind 返回 400 100002
         self.desktop_granted = True
         self.mobile_granted = True
+        self.claim_token = "fake-claim-token"   # 非空 = 今日有待领取积分
+        self.claim_points = 300.0
 
         self.catalog_categories = [
             {
@@ -344,6 +347,15 @@ def _make_handler(state):
                 })
                 return
 
+            if path == "/api/web/points/v2/daily-claim/prepare":
+                self._send_json(200, {
+                    "code": 0,
+                    "data": {"claim_token": state.claim_token,
+                             "points": state.claim_points,
+                             "business_date": "2026-12-11"},
+                })
+                return
+
             if path == "/api/web/mobile/v1/login/points/grant":
                 self._send_json(200, {
                     "code": 0,
@@ -466,13 +478,17 @@ def stop_server(srv):
 
 def patch_raccoon_module(mod, base):
     """把 wb_raccoon 的上游常量改指到假服务器，并返回恢复函数。"""
-    saved = (mod.ORIGIN, mod.LLM_BASE, mod.AUTH_BASE, mod.POINTS_BASE)
+    saved = (mod.ORIGIN, mod.LLM_BASE, mod.AUTH_BASE, mod.POINTS_BASE,
+             mod.POINTS_V2_BASE, mod.CLAIM_PAGE)
     mod.ORIGIN = base
     mod.LLM_BASE = base + "/api/web/llm/v2"
     mod.AUTH_BASE = base + "/api/web/auth/v1"
     mod.POINTS_BASE = base + "/api/web/points/v1"
+    mod.POINTS_V2_BASE = base + "/api/web/points/v2"
+    mod.CLAIM_PAGE = base + "/"
 
     def restore():
-        mod.ORIGIN, mod.LLM_BASE, mod.AUTH_BASE, mod.POINTS_BASE = saved
+        (mod.ORIGIN, mod.LLM_BASE, mod.AUTH_BASE, mod.POINTS_BASE,
+         mod.POINTS_V2_BASE, mod.CLAIM_PAGE) = saved
 
     return restore

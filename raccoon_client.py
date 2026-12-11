@@ -54,6 +54,9 @@ AUTH_BASE = (os.environ.get("WB_RACCOON_AUTH_BASE")
              or "https://xiaohuanxiong.com/api/web/auth/v1").rstrip("/")
 POINTS_BASE = (os.environ.get("WB_RACCOON_POINTS_BASE")
                or "https://xiaohuanxiong.com/api/web/points/v1").rstrip("/")
+#: 2026-12-09 起每日积分改走 points/v2 的 prepare + daily-claim 两步。
+POINTS_V2_BASE = (os.environ.get("WB_RACCOON_POINTS_V2_BASE")
+                  or "https://xiaohuanxiong.com/api/web/points/v2").rstrip("/")
 ORIGIN = (os.environ.get("WB_RACCOON_ORIGIN")
           or "https://xiaohuanxiong.com").rstrip("/")
 
@@ -69,8 +72,10 @@ EP_DEVICE_BIND = "/devices_current_bind"
 EP_DEVICE_HEARTBEAT = "/devices_current_heartbeat"
 EP_BALANCE = "/balance"
 EP_BILLS = "/bills"
-EP_DESKTOP_GRANT = "/api/web/desktop/v1/login/points/grant"
-EP_MOBILE_GRANT = "/api/web/mobile/v1/login/points/grant"
+EP_DAILY_CLAIM_PREPARE = "/daily-claim/prepare"
+EP_DAILY_CLAIM = "/daily-claim"
+#: 每日积分领取页（上游要求阿里云验证码，只能人工点）。
+CLAIM_PAGE = ORIGIN + "/"
 
 BILLS_INCOME_QUERY = "paging.limit=100&type=income"
 BILLS_RECENT_QUERY = "paging.limit=%d&type=all&paging.offset=0"
@@ -96,7 +101,12 @@ DEFAULT_CLIENT_VERSION = "v1.1.0"
 CLIENT_NAME = "@raccoon/office-desktop"
 CLIENT_PLATFORM = "desktop-windows-x64"
 CLIENT_CHANNEL = "official"
-USER_AGENT = "workbuddy2api-hub-raccoon/1.0"
+#: 出站 UA 不带身份特征——上游按 UA 反查反代已是常规手段（ShourGG v1.2.7 同策略）。
+#: 需要自报家门时用 WB_RACCOON_USER_AGENT 覆盖。
+USER_AGENT = (os.environ.get("WB_RACCOON_USER_AGENT")
+              or "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                 "AppleWebKit/537.36 (KHTML, like Gecko) "
+                 "Chrome/131.0.0.0 Safari/537.36")
 
 #: 续期返回的票短于 5 分钟即判定为 30 天 IAM 会话到顶（防止续期风暴）。
 SESSION_CAP_WINDOW = 300.0
@@ -202,8 +212,6 @@ _REFRESH_FLIGHTS = {}
 _REFRESH_FLIGHTS_LOCK = threading.Lock()
 _CHECKIN_LOCKS = {}
 _CHECKIN_LOCKS_LOCK = threading.Lock()
-_MOBILE_GRANT_DONE = set()
-_MOBILE_GRANT_LOCK = threading.Lock()
 _AUTO_CHECKIN_SUPPRESS = threading.local()
 _AUTO_CHECKIN_LOCK = threading.Lock()
 _AUTO_CHECKIN_STATE = {}
@@ -4075,27 +4083,6 @@ def _checkin_lock(uid, accounts_dir=""):
         return lock
 
 
-def _claim_desktop_grant(acct, cfg, timeout=15.0):
-    data = _json_http("POST", ORIGIN + EP_DESKTOP_GRANT, headers=_auth_headers(acct, cfg),
-                      body_obj={}, timeout=float(timeout),
-                      proxy=getattr(acct, "proxy", ""), unwrap=True)
-    return data.get("granted") is True
-
-
-def _claim_mobile_grant(acct, cfg, timeout=15.0):
-    with _MOBILE_GRANT_LOCK:
-        if acct.uid in _MOBILE_GRANT_DONE:
-            return False
-    h = _auth_headers(acct, cfg)
-    h["x-client-platform"] = "app-android"
-    h["x-client-version"] = "v1.0.3"
-    data = _json_http("POST", ORIGIN + EP_MOBILE_GRANT, headers=h, body_obj={},
-                      timeout=float(timeout), proxy=getattr(acct, "proxy", ""), unwrap=True)
-    with _MOBILE_GRANT_LOCK:
-        _MOBILE_GRANT_DONE.add(acct.uid)
-    return data.get("granted") is True
-
-
 def checkin_account(acct, cfg=None, timeout=15.0):
     lock = _checkin_lock(
         acct.uid, getattr(getattr(acct, "pool", None), "accounts_dir", ""))
@@ -4106,6 +4093,35 @@ def checkin_account(acct, cfg=None, timeout=15.0):
         return _checkin_account(acct, cfg=cfg, timeout=timeout)
     finally:
         lock.release()
+
+
+def probe_daily_claim(acct, cfg=None, timeout=15.0):
+    """探测今日是否有待领的每日积分。
+
+    上游 2026-12-09 把每日赠送从「登录自动发放」改成手动领取：
+
+        POST /api/web/points/v2/daily-claim/prepare  {}  → {claim_token, points}
+        POST /api/web/points/v2/daily-claim  {claim_token, captcha_param}
+
+    第二步要过阿里云验证码 2.0（SceneId 1pkmy0x3），服务端拿不到票据，
+    所以这里只做第一步探测：有 claim_token 就说明今天还有分没领。
+    """
+    cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
+    try:
+        data = _json_http("POST", POINTS_V2_BASE + EP_DAILY_CLAIM_PREPARE,
+                          headers=_auth_headers(acct, cfg), body_obj={},
+                          timeout=float(timeout),
+                          proxy=getattr(acct, "proxy", ""), unwrap=True)
+    except RaccoonError:
+        return {"claimable": False, "points": 0.0, "business_date": ""}
+    if not isinstance(data, dict):
+        return {"claimable": False, "points": 0.0, "business_date": ""}
+    points = _as_float(data.get("points")) or 0.0
+    return {
+        "claimable": bool(str(data.get("claim_token") or "").strip()),
+        "points": points,
+        "business_date": str(data.get("business_date") or ""),
+    }
 
 
 def _checkin_account(acct, cfg=None, timeout=15.0):
@@ -4131,30 +4147,18 @@ def _checkin_account(acct, cfg=None, timeout=15.0):
         acct.pool.save_state()
         return res
 
-    granted = False
-    try:
-        granted = _claim_desktop_grant(acct, cfg, timeout=timeout)
-    except RaccoonError:
-        pass
-    try:
-        _claim_mobile_grant(acct, cfg, timeout=timeout)
-    except RaccoonError:
-        pass
-
-    if bill_err is None or granted:
-        try:
-            income_items = fetch_income_bills(acct, cfg, timeout=timeout)
-            today_ok, ever_ok = _check_daily_grant(income_items)
-            bal = fetch_balance(acct, cfg, timeout=timeout)
-            credits = bal["remain"]
-        except RaccoonError:
-            pass
-    if today_ok or granted:
-        msg = "本次领取成功，流水已确认到账" if granted else "今日每日积分已到账"
-        res = {"ok": True, "status": "ok", "credits": credits,
-               "message": msg, "checked_at": _beijing_iso()}
+    # 旧接口（desktop/mobile login points grant）自 2026-12-09 起恒返回
+    # granted:false，不再重试它们；改为探测 v2 daily-claim 是否有待领额度。
+    claim = probe_daily_claim(acct, cfg, timeout=timeout)
+    if claim["claimable"]:
+        points = claim["points"]
+        res = {"ok": False, "status": "manual", "credits": credits,
+               "pending_points": points, "claim_url": CLAIM_PAGE,
+               "message": "今日 %g 积分待人工领取（上游要求验证码）" % points,
+               "checked_at": _beijing_iso()}
         acct.checkin = res
         with acct._lock:
+            # 打上今日标记，避免自动签到每隔几分钟重复探测浪费风控额度
             acct.auth["checked_in"] = _beijing_today()
             acct.auth = save_auth(acct.pool.accounts_dir, acct.auth)
         acct.pool.save_state()
@@ -4253,11 +4257,16 @@ def _checkin(config, uid="", uids=None):
             results.append({"uid": acct.uid, "ok": False, "status": "failed", "message": str(exc)})
     invalidate_overview()
     ok_count = sum(1 for r in results if r.get("ok"))
+    manual = sum(1 for r in results if r.get("status") == "manual")
+    message = "已检查 %d 个账号，其中 %d 个今日积分已到账" % (len(results), ok_count)
+    if manual:
+        message += "；%d 个待人工领取（上游要求验证码）" % manual
     return {
         "ok": all(r.get("ok") for r in results) if results else True,
         "checked": ok_count,
         "total": len(results),
-        "message": "已检查 %d 个账号，其中 %d 个今日积分已到账" % (len(results), ok_count),
+        "manual": manual,
+        "message": message,
         "results": results,
     }
 
