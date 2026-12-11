@@ -35,7 +35,8 @@
     "refresh_skew_seconds": 21600,
     "client_version": "v1.1.0",
     "callback_base": "",
-    "client_dirs": []
+    "client_dirs": [],
+    "stream_heartbeat_seconds": 15
   },
   "proxy_slots": [
     {

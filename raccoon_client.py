@@ -18,6 +18,7 @@ import hmac
 import io
 import json
 import os
+import queue
 import random
 import re
 import secrets
@@ -151,6 +152,7 @@ DEFAULTS = {
     "enabled": False,
     "timeout_seconds": 30.0,
     "stream_timeout_seconds": 600.0,
+    "stream_heartbeat_seconds": 15.0,
     "image_timeout_seconds": 300.0,
     "models_ttl_seconds": CATALOG_TTL,
     "max_concurrent": 2,
@@ -522,6 +524,9 @@ def _normalize_config(raw, accounts_dir):
         "stream_timeout_seconds": _positive_float(
             raw.get("stream_timeout_seconds"),
             DEFAULTS["stream_timeout_seconds"], 1.0, 3600.0),
+        "stream_heartbeat_seconds": _positive_float(
+            raw.get("stream_heartbeat_seconds"),
+            DEFAULTS["stream_heartbeat_seconds"], 0.0, 300.0),
         "image_timeout_seconds": _positive_float(
             raw.get("image_timeout_seconds"),
             DEFAULTS["image_timeout_seconds"], 5.0, 1200.0),
@@ -3114,6 +3119,96 @@ class _ReplayRaw(object):
             self._resp = None
 
 
+class _HeartbeatRaw(object):
+    """静默期补注释保活帧的底层流包装。
+
+    为什么要它：urllib 传的 timeout 是 **socket 级**的（不是总超时），深度思考时
+    上游可能静默数十秒；Caddy/CF 这类中间层对流空闲有自己的阈值，长时间无字节会
+    断开。这里把 readline() 挪到后台线程，主线程按流式超时轮询：超过 heartbeat
+    秒没有真实字节就吐一条 SSE 注释帧 `: keep-alive`。
+
+    为什么安全：
+    - 注释帧以 `:` 开头，没有 `data:` 前缀，OpenAI/Anthropic 客户端都按注释忽略；
+      本项目的 scan_frame / anthropic 翻译层同样只认 `data:`，不受影响。
+    - 帧边界由后台线程写入队列的顺序保证：每行都是完整一行，心跳只会插在两行
+      之间，绝不会切断半行 JSON。
+    - 只在**首个真实字节之后**才发心跳：首帧之前上游没响应属于连接建立阶段，
+      发心跳会让客户端误以为请求已开始（首帧错误也就无法再回非流式错误体）。
+    """
+
+    def __init__(self, inner, interval, timeout=None, keepalive=b": keep-alive\n\n"):
+        self._inner = inner
+        # interval<=0 表示关闭心跳（此时退化成持续等待，不会插帧）
+        try:
+            self._interval = max(0.0, float(interval or 0.0))
+        except (TypeError, ValueError):
+            self._interval = 0.0
+        self._heartbeat_on = self._interval > 0.0
+        self._timeout = float(timeout) if timeout else None
+        self._keepalive = keepalive
+        self._queue = queue.Queue()
+        self._stop = threading.Event()
+        self._thread = None
+        self._started = False
+        self._saw_data = False
+        self._closed = False
+
+    def _pump(self):
+        try:
+            while not self._stop.is_set():
+                line = self._inner.readline()
+                if not line:
+                    break
+                self._queue.put(("line", line))
+        except Exception as exc:  # noqa: BLE001 - 上游读失败交给主线程处理
+            self._queue.put(("error", exc))
+        finally:
+            self._queue.put(("eof", None))
+
+    def readline(self):
+        if not self._started:
+            self._started = True
+            t = threading.Thread(target=self._pump, name="raccoon-sse-pump", daemon=True)
+            self._thread = t
+            t.start()
+        deadline = (time.time() + self._timeout) if self._timeout else None
+        while True:
+            wait = self._interval if self._heartbeat_on else None
+            if deadline is not None:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise socket.timeout("read timed out")
+                wait = remaining if wait is None else min(wait, remaining)
+            try:
+                kind, payload = self._queue.get(block=True, timeout=wait)
+            except queue.Empty:
+                if self._saw_data and self._heartbeat_on:
+                    return self._keepalive
+                continue
+            if kind == "line":
+                if not self._saw_data:
+                    self._saw_data = True
+                if deadline is not None:
+                    deadline = time.time() + self._timeout
+                return payload
+            if kind == "error":
+                raise payload
+            return b""
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._stop.set()
+        try:
+            self._inner.close()
+        except Exception:
+            pass
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=1.0)
+
+
 class RaccoonStream(object):
     """小浣熊 SSE 流包装器，兼容 wb_proxy 的流式/非流式聚合与并发释放契约。"""
 
@@ -3165,6 +3260,10 @@ class RaccoonStream(object):
             if not line:
                 break
             stripped = line.strip()
+            if stripped.startswith(b":"):
+                # 保活注释帧：不解析，原样交给下游转发，别吞掉
+                yield line if line.endswith(b"\n") else line + b"\n"
+                continue
             if not stripped.startswith(b"data:"):
                 continue
             data = stripped[5:].strip()
@@ -3379,7 +3478,10 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
             status = 429 if kind in ("plan_limit", "soft_rate") else (
                 401 if kind == "session_dead" else 502)
             _raise_classified(kind, status, _error_text(raw_str.encode("utf-8")))
-    return RaccoonStream(_ReplayRaw(peeked, resp), requested_model, acct, acct.pool)
+    raw = _HeartbeatRaw(
+        _ReplayRaw(peeked, resp),
+        float(cfg.get("stream_heartbeat_seconds", 15.0)))
+    return RaccoonStream(raw, requested_model, acct, acct.pool)
 
 
 def _rate_retry_backoff(attempt):
@@ -3962,12 +4064,14 @@ def credit_detail(config, uid):
     }
 
 
-def _checkin_lock(uid):
+def _checkin_lock(uid, accounts_dir=""):
+    # 键含账号目录：多实例共用同一 uid 时互不阻塞（上游 1134fd9 的同类修复）
+    key = (os.path.abspath(str(accounts_dir)) if accounts_dir else "", str(uid))
     with _CHECKIN_LOCKS_LOCK:
-        lock = _CHECKIN_LOCKS.get(uid)
+        lock = _CHECKIN_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
-            _CHECKIN_LOCKS[uid] = lock
+            _CHECKIN_LOCKS[key] = lock
         return lock
 
 
@@ -3993,7 +4097,8 @@ def _claim_mobile_grant(acct, cfg, timeout=15.0):
 
 
 def checkin_account(acct, cfg=None, timeout=15.0):
-    lock = _checkin_lock(acct.uid)
+    lock = _checkin_lock(
+        acct.uid, getattr(getattr(acct, "pool", None), "accounts_dir", ""))
     if not lock.acquire(False):
         return {"ok": False, "status": "busy", "credits": 0.0,
                 "message": "该账号签到正在进行中，稍后刷新即可"}

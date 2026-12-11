@@ -6,6 +6,7 @@
 
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -423,6 +424,87 @@ class DefaultsTest(unittest.TestCase):
         self.assertTrue(cfg["loop_guard"])
         self.assertTrue(cfg["reasoning_escalation"])
         self.assertFalse(cfg["refresh_desktop_imports"])
+
+
+class HeartbeatRawTest(unittest.TestCase):
+    """静默期保活帧：只在首字节之后发，且不破坏帧边界。"""
+
+    class _Source(object):
+        def __init__(self, script):
+            self.script = list(script)
+        def readline(self):
+            if not self.script:
+                return b""
+            item = self.script.pop(0)
+            if isinstance(item, tuple):
+                time.sleep(item[0])
+                return item[1]
+            return item
+        def close(self):
+            pass
+
+    def test_heartbeat_only_after_first_byte(self):
+        # 首行按外部约定可能带固有延时（含在 0.6s 里），之后才进入静默期
+        src = self._Source([(0.6, b'data: {"a":1}\n'), (0.5, b'data: {"b":2}\n'),
+                            (0.0, b"")])
+        raw = rc._HeartbeatRaw(src, interval=0.2)
+        try:
+            first = raw.readline()
+            self.assertEqual(first, b'data: {"a":1}\n')
+            second = raw.readline()
+            self.assertTrue(second.startswith(b":"),
+                            "静默期应输出保活注释帧，实际 %r" % (second,))
+        finally:
+            raw.close()
+
+    def test_no_heartbeat_before_first_byte(self):
+        src = self._Source([(0.15, b""), (0.15, b"")])
+        raw = rc._HeartbeatRaw(src, interval=0.1)
+        try:
+            self.assertEqual(raw.readline(), b"")
+        finally:
+            raw.close()
+
+    def test_heartbeat_does_not_break_frame_boundary(self):
+        src = self._Source([(0.0, b'data: {"a":1}\n'), (0.5, b'data: {"b":2}\n'),
+                            (0.0, b"")])
+        raw = rc._HeartbeatRaw(src, interval=0.2)
+        seen = []
+        try:
+            for _ in range(6):
+                line = raw.readline()
+                if line == b"":
+                    break
+                seen.append(line)
+        finally:
+            raw.close()
+        data_lines = [l for l in seen if l.startswith(b"data:")]
+        hb_lines = [l for l in seen if l.startswith(b":")]
+        self.assertEqual(len(data_lines), 2)
+        self.assertGreaterEqual(len(hb_lines), 1)
+        for line in data_lines:
+            self.assertTrue(line.endswith(b"\n"))
+
+    def test_close_is_idempotent(self):
+        raw = rc._HeartbeatRaw(self._Source([b"x\n"]), interval=1.0)
+        raw.readline()
+        raw.close()
+        raw.close()
+
+
+class CheckinLockTest(unittest.TestCase):
+    """签到锁按 (账号目录, uid) 隔离，不同池不互相阻塞。"""
+
+    def test_same_uid_different_dirs_get_different_locks(self):
+        a = rc._checkin_lock("10086", "/tmp/pool-a")
+        b = rc._checkin_lock("10086", "/tmp/pool-b")
+        self.assertIsNot(a, b)
+        self.assertIs(a, rc._checkin_lock("10086", "/tmp/pool-a"))
+        self.assertIs(b, rc._checkin_lock("10086", "/tmp/pool-b"))
+
+    def test_same_dir_same_uid_shared(self):
+        self.assertIs(rc._checkin_lock("1", "/tmp/pool-c"),
+                      rc._checkin_lock("1", "/tmp/pool-c"))
 
 
 if __name__ == "__main__":

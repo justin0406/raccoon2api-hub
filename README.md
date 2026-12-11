@@ -119,6 +119,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 池 | `auth_cooldown_seconds` / `auth_cooldown_max_seconds` | 60 / 1800 | 认证失败冷却 |
 | 池 | `refresh_skew_seconds` | 21600 | 提前续期窗口 |
 | 超时 | `timeout_seconds` / `stream_timeout_seconds` / `image_timeout_seconds` | 30 / 600 / 300 | 流式是 socket 超时，不设总超时 |
+| 流式 | `stream_heartbeat_seconds` | 15 | 上游静默超过 N 秒补一条 SSE 注释保活帧 `: keep-alive`（0 = 关闭）；只在首帧之后发，不切断 JSON 行 |
 | 其他 | `client_version` / `callback_base` / `client_dirs` | — | 客户端版本号、OAuth 回调基址、桌面端额外扫描目录 |
 
 另有三组顶层键：`proxy_slots`（出口代理槽，每账号可绑一个）、`model_reasoning_efforts`（按模型配思考档位：`{"模型": {"effort": "high", "override": false}}`）、`checkin_delay_min/max`（批量签到的账号间随机延时）。示例见 `settings.example.json`。
@@ -180,6 +181,7 @@ tests/                测试套件与假上游
 | 请求体按实际读取限流 | ShourGG | `_read_body`（chunked / 伪造长度都拦） |
 | 模型别名前缀通配、不做 tier 回退 | misakano7545、XcodeFish | `model_aliases` |
 | 流式不设总超时 | Buddy2api、haoxinyu1、misakano7545 | 流式独立 socket 超时 |
+| SSE 注释保活帧（静默期防中间层断流） | ShourGG（`17df3bc`，`: keep-alive\n\n` + 行边界保护） | `stream_heartbeat_seconds` + `_HeartbeatRaw` |
 | 隐藏模型默认列出 | rsfree、xxhhlk | `include_upstream_hidden` |
 | 目录是唯一事实源 | xxhhlk 的反例 | 兜底条目打 `fallback` / `unverified` |
 | 不假装成功 / 不编造金额 / 不误伤账号 | rsfree、XcodeFish、Buddy2api | 未知模型 400；积分只展示不换算百分比；风控只停放不封禁 |

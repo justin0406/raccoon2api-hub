@@ -804,6 +804,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             with stream:
                 for frame in stream:
+                    if frame.startswith(b":"):
+                        # 保活注释帧（_HeartbeatRaw 补的），原样转发给下游
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                        continue
                     content, reasoning, fin, usage = scan_frame(frame)
                     if usage:
                         usage_box.update(usage)
@@ -980,6 +985,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             with stream:
                 for event in ra.translate_stream(stream, model=model):
+                    if event.startswith(b":"):
+                        self.wfile.write(event)
+                        self.wfile.flush()
+                        continue
                     self.wfile.write(event)
                     self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):

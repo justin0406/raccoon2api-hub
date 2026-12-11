@@ -81,6 +81,7 @@ class FakeRaccoonState(object):
         self.chat_finish_reason = "stop"    # 正常帧的 finish_reason
         self.empty_length_once = False      # 第一次返回空正文 + finish_reason=length（测额度吃光重试）
         self.restricted_once = False        # 第一次返回 429 账号级风控（测限制停放）
+        self.silence_after_first = 0.0      # >0 时首帧后静默 N 秒（测静默期保活帧）
         self.oauth_refresh_cap = False      # True 时返回 < 300s 短票触发会话到顶
         self.refresh_error = None           # (status, dict)
         self.iam_confirm_required = False   # True 时第一次 /user_info 返回 200901
@@ -170,7 +171,7 @@ def _make_handler(state):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_sse(self, events):
+        def _send_sse(self, events, silence_after_first=0.0):
             chunks = []
             for ev in events:
                 if ev == "[DONE]":
@@ -180,10 +181,19 @@ def _make_handler(state):
                         ("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n")
                         .encode("utf-8")
                     )
-            body = b"".join(chunks)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            if silence_after_first:
+                # 分块写 + 首帧后静默，模拟深度思考的上游
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(chunks[0])
+                self.wfile.flush()
+                time.sleep(float(silence_after_first))
+                self.wfile.write(b"".join(chunks[1:]))
+                return
+            body = b"".join(chunks)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -423,7 +433,7 @@ def _make_handler(state):
                         "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
                     })
                     events.append("[DONE]")
-                    self._send_sse(events)
+                    self._send_sse(events, silence_after_first=state.silence_after_first)
                 else:
                     self._send_json(200, {
                         "id": "chatcmpl-rac-sync",

@@ -375,6 +375,37 @@ class AuthTest(GatewayBase):
         self.assertEqual(status, 401)
 
 
+class HeartbeatGatewayTest(GatewayBase):
+    """上游静默时网关必须下发 SSE 注释保活帧，且不破坏 data 帧。"""
+
+    def test_comment_frames_are_forwarded_during_silence(self):
+        H.enable(self.data_dir, stream_heartbeat_seconds=0.3)
+        rc.invalidate_pool()
+        self.state.silence_after_first = 1.2
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        lines = raw.split(b"\n")
+        comments = [l for l in lines if l.startswith(b":")]
+        self.assertGreaterEqual(len(comments), 1,
+                                "静默期应有注释保活帧")
+        self.assertEqual(comments[0].strip(), b": keep-alive")
+        # data 帧完整、正文正确、DONE 收尾
+        frames = H.sse_frames(raw)
+        self.assertEqual(frames[-1], "[DONE]")
+        self.assertEqual(H.stream_text(frames), self.state.chat_text)
+
+    def test_heartbeat_can_be_disabled(self):
+        H.enable(self.data_dir, stream_heartbeat_seconds=0)
+        rc.invalidate_pool()
+        self.state.silence_after_first = 1.2
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        self.assertEqual(len([l for l in raw.split(b"\n") if l.startswith(b":")]), 0)
+        self.assertEqual(H.stream_text(H.sse_frames(raw)), self.state.chat_text)
+
+
 class AdminTest(GatewayBase):
     def setUp(self):
         super().setUp()
