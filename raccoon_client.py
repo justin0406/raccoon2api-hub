@@ -78,7 +78,10 @@ EP_DAILY_CLAIM = "/daily-claim"
 CLAIM_PAGE = ORIGIN + "/"
 
 #: prepare 之后等多久重读流水（上游放行时到账记录晚几秒落库）。
-DAILY_GRANT_SETTLE_SECONDS = 3.0
+DAILY_GRANT_SETTLE_SECONDS = 5.0
+#: 自动签到最早几点（北京时间）。凌晨上游账单未同步，探测拿不到真实到账
+#: 状态；mickeu/raccoon-gateway d8efbef 实测同样结论，改为 08:00 后再跑。
+CHECKIN_EARLIEST_HOUR = 8
 BILLS_INCOME_QUERY = "paging.limit=100&type=income"
 BILLS_RECENT_QUERY = "paging.limit=%d&type=all&paging.offset=0"
 
@@ -309,6 +312,11 @@ def _positive_int(value, default, low, high):
 def _beijing_today(now=None):
     ts = time.time() if now is None else float(now)
     return datetime.datetime.fromtimestamp(ts, _BEIJING_TZ).strftime("%Y-%m-%d")
+
+
+def _beijing_hour(now=None):
+    ts = time.time() if now is None else float(now)
+    return datetime.datetime.fromtimestamp(ts, _BEIJING_TZ).hour
 
 
 def _beijing_iso(now=None):
@@ -4180,10 +4188,10 @@ def _checkin_account(acct, cfg=None, timeout=15.0):
                "message": "今日 %g 积分待人工领取（上游要求验证码）" % points,
                "checked_at": _beijing_iso()}
         acct.checkin = res
-        with acct._lock:
-            # 打上今日标记，避免自动签到每隔几分钟重复探测浪费风控额度
-            acct.auth["checked_in"] = _beijing_today()
-            acct.auth = save_auth(acct.pool.accounts_dir, acct.auth)
+        # 不打 auth["checked_in"]：manual 只代表「有领取槽」，不等于已处理。
+        # 打上标记会让白天不再重试，误判就再也自愈不了（2026-12-12 凌晨实测
+        # 过一次：00:10:32 判 manual，00:10:35 上游其实已到账）。当天重试次数
+        # 由 AUTO_CHECKIN_MAX_ATTEMPTS 限流，不会无限撞风控。
         acct.pool.save_state()
         return res
 
@@ -4310,6 +4318,10 @@ def _maybe_auto_checkin(pool):
         if getattr(_AUTO_CHECKIN_SUPPRESS, "depth", 0):
             return
         if not pool.config.get("credits_auto_claim", True):
+            return
+        # 凌晨上游账单未同步：此时探测必然判不出真实到账状态，跑一次就白烧
+        # 一次风控额度，还会把账号标成今日已处理、白天不再重试。
+        if _beijing_hour() < CHECKIN_EARLIEST_HOUR:
             return
         today = _beijing_today()
         now = time.time()

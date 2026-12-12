@@ -507,6 +507,64 @@ class CheckinLockTest(unittest.TestCase):
                       rc._checkin_lock("1", "/tmp/pool-c"))
 
 
+class CheckinTimeWindowTest(unittest.TestCase):
+    """凌晨上游账单未同步：自动签到不该在 08:00 前跑（mickeu d8efbef 同结论）。"""
+
+    def _pool(self):
+        class _Acct(object):
+            uid = "9001"
+            disabled = False
+            tasks_enabled = True
+            checkin = None
+            auth = {"uid": "9001"}
+
+            def checked_in_today(self, now=None):
+                return False
+
+        class _Pool(object):
+            accounts_dir = "/tmp/raccoon-window-test"
+            config = dict(rc.DEFAULTS)
+            accounts = [_Acct()]
+
+            def save_state(self):
+                pass
+
+        return _Pool()
+
+    def _run_at(self, hour):
+        """在指定的北京时间小时数上跑一次自动签到调度，返回起过的线程参数。"""
+        from unittest import mock
+
+        spawned = []
+
+        class _Thread(object):
+            def __init__(self, **kw):
+                self._kw = kw
+
+            def start(self):
+                spawned.append(self._kw)
+
+        pool = self._pool()
+        with mock.patch.object(rc, "_beijing_hour", lambda now=None: hour), \
+                mock.patch.object(rc.threading, "Thread", _Thread):
+            rc._AUTO_CHECKIN_STATE.clear()
+            rc._maybe_auto_checkin(pool)
+            attempts = dict(rc._AUTO_CHECKIN_STATE.get(
+                os.path.abspath(pool.accounts_dir)) or {})
+        return spawned, attempts
+
+    def test_before_eight_does_nothing_and_burns_no_attempt(self):
+        spawned, attempts = self._run_at(3)
+        self.assertEqual(spawned, [], "凌晨不该起签到线程")
+        self.assertEqual(attempts, {}, "凌晨也不该消耗当天重试次数")
+
+    def test_after_eight_runs(self):
+        spawned, attempts = self._run_at(9)
+        self.assertEqual(len(spawned), 1, "白天应正常起签到线程")
+        self.assertEqual(spawned[0].get("name"), "raccoon-auto-checkin")
+        self.assertEqual(attempts.get("9001", [None])[0], rc._beijing_today())
+
+
 class ManualDailyClaimTest(unittest.TestCase):
     """上游 2026-12-09 起每日积分改 prepare + daily-claim（要验证码），
     签到只能探测出「待人工领取」，不能再自动到账。"""
@@ -552,15 +610,19 @@ class ManualDailyClaimTest(unittest.TestCase):
 
     def test_pending_points_report_manual(self):
         payload = {"claim_token": "abc", "points": 300, "business_date": "2026-12-11"}
+        acct = self._acct()
         patcher, calls = self._patch(payload)
         with patcher:
-            res = rc._checkin_account(self._acct())
+            res = rc._checkin_account(acct)
         self.assertEqual(res["status"], "manual")
         self.assertFalse(res["ok"])
         self.assertEqual(res["pending_points"], 300)
         self.assertIn("待人工领取", res["message"])
         self.assertTrue(res["claim_url"].startswith("https://xiaohuanxiong.com"))
         self.assertEqual(len(calls), 1, "只该探一次 prepare，不再打旧 grant 接口")
+        # manual 不等于已处理：不打 checked_in，否则白天重试被跳过、误判无法自愈
+        self.assertNotEqual(acct.auth.get("checked_in"), rc._beijing_today())
+        self.assertFalse(acct.checked_in_today(), "manual 后应允许当天重试")
         self.assertTrue(calls[0].endswith("/api/web/points/v2/daily-claim/prepare"))
 
     def test_no_token_means_nothing_to_claim(self):
