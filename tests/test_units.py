@@ -524,24 +524,31 @@ class ManualDailyClaimTest(unittest.TestCase):
         acct.checkin = None
         return acct
 
-    def _patch(self, prepare_payload, balance=None, bills=None):
+    def _patch(self, prepare_payload, balance=None, bills=None, bills_seq=None):
         from unittest import mock
         bal = balance or {"remain": 5146.0, "daily": 0.0, "monthly": 0.0}
         calls = []
+        seq = [list(x) for x in (bills_seq or [])]
+        fixed = list(bills or [])
 
         def fake_json(method, url, **kw):
             calls.append(url)
             return prepare_payload
 
-        return mock.patch.multiple(
+        def fake_bills(*a, **k):
+            return seq.pop(0) if seq else list(fixed)
+
+        patches = mock.patch.multiple(
             rc,
             _json_http=fake_json,
             fetch_balance=lambda *a, **k: dict(bal),
-            fetch_income_bills=lambda *a, **k: list(bills or []),
+            fetch_income_bills=fake_bills,
             get_user_info=lambda *a, **k: (_ for _ in ()).throw(
                 rc.RaccoonError("skip")),
             save_auth=lambda d, a: a,
-        ), calls
+            DAILY_GRANT_SETTLE_SECONDS=0.0,
+        )
+        return patches, calls
 
     def test_pending_points_report_manual(self):
         payload = {"claim_token": "abc", "points": 300, "business_date": "2026-12-11"}
@@ -572,6 +579,20 @@ class ManualDailyClaimTest(unittest.TestCase):
             res = rc._checkin_account(self._acct())
         self.assertEqual(res["status"], "already")
         self.assertEqual(calls, [], "已到账就不该再探 prepare")
+
+    def test_grant_landing_after_probe_is_not_reported_as_manual(self):
+        """prepare 之后几秒才到账的放行场景，别误报「待人工领取」。"""
+        granted = [{"biz_type": "daily_grant",
+                    "grant_at": rc._beijing_today() + "T00:00:00+08:00",
+                    "created_at": rc._beijing_today() + "T00:10:35+08:00",
+                    "points": 300}]
+        patcher, _calls = self._patch({"claim_token": "abc", "points": 300},
+                                      bills_seq=[[], granted, granted])
+        with patcher:
+            res = rc._checkin_account(self._acct())
+        self.assertEqual(res["status"], "ok")
+        self.assertTrue(res["ok"])
+        self.assertNotIn("pending_points", res)
 
     def test_probe_swallows_upstream_errors(self):
         from unittest import mock

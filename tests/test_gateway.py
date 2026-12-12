@@ -414,6 +414,12 @@ class CheckinClaimTest(GatewayBase):
         super().setUp()
         gw.ADMIN_PASSWORD = "pw"
         self.auth = {"Authorization": "Bearer pw"}
+        self._settle = rc.DAILY_GRANT_SETTLE_SECONDS
+        rc.DAILY_GRANT_SETTLE_SECONDS = 0.0   # 别让结算等待拖慢用例
+
+    def tearDown(self):
+        rc.DAILY_GRANT_SETTLE_SECONDS = self._settle
+        super().tearDown()
 
     def _checkin(self):
         status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/checkin",

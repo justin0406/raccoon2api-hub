@@ -98,7 +98,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 |---|---|---|---|
 | 开关 | `enabled` | false | 网关总开关 |
 | 开关 | `images_enabled` | true | 生图/改图 |
-| 开关 | `credits_auto_claim` | **true** | 自动探活每日积分（跟随上游默认；号多怕撞风控就在面板关掉，手动「签到」仍可用）。**上游 2026-12-09 起每日赠送改为手动领取 + 阿里云验证码，网关只能探测出「待人工领取」并在面板给出领取入口，不再自动到账** |
+| 开关 | `credits_auto_claim` | **true** | 自动探活每日积分（跟随上游默认；号多怕撞风控就在面板关掉，手动「签到」仍可用）。**上游 2026-12-09 起每日赠送改为 prepare + daily-claim（带阿里云验证码），但 web 客户端常被无验证码放行：到账记录比探测晚几秒落库，网关探到槽位后等 3 秒重读流水，真正领不到时才在面板标「待人工领取」** |
 | 开关 | `refresh_desktop_imports` | false | 允许续期桌面端导入账号 |
 | 模型 | `strict_models` | true | 目录非空时拒绝未知模型（上游会静默回落默认模型并回 200） |
 | 模型 | `model_aliases` | `{}` | 别名映射，支持 `claude-*` 前缀通配 |

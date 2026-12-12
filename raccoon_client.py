@@ -77,6 +77,8 @@ EP_DAILY_CLAIM = "/daily-claim"
 #: 每日积分领取页（上游要求阿里云验证码，只能人工点）。
 CLAIM_PAGE = ORIGIN + "/"
 
+#: prepare 之后等多久重读流水（上游放行时到账记录晚几秒落库）。
+DAILY_GRANT_SETTLE_SECONDS = 3.0
 BILLS_INCOME_QUERY = "paging.limit=100&type=income"
 BILLS_RECENT_QUERY = "paging.limit=%d&type=all&paging.offset=0"
 
@@ -4151,6 +4153,27 @@ def _checkin_account(acct, cfg=None, timeout=15.0):
     # granted:false，不再重试它们；改为探测 v2 daily-claim 是否有待领额度。
     claim = probe_daily_claim(acct, cfg, timeout=timeout)
     if claim["claimable"]:
+        # prepare 只代表「今天有领取槽」，不代表没领到：实测上游在 web 客户端
+        # 无验证码放行时，到账记录会比 prepare 晚几秒落库（2026-12-12 00:10:32
+        # 探测 → 00:10:35 到账）。所以再等一拍重读流水，避免误报「待人工领取」。
+        time.sleep(DAILY_GRANT_SETTLE_SECONDS)
+        try:
+            income_items = fetch_income_bills(acct, cfg, timeout=timeout)
+            today_ok, ever_ok = _check_daily_grant(income_items)
+            bal = fetch_balance(acct, cfg, timeout=timeout)
+            credits = bal["remain"]
+        except RaccoonError:
+            pass
+        if today_ok:
+            res = {"ok": True, "status": "ok", "credits": credits,
+                   "message": "本次已到账（探测后自动放行）",
+                   "checked_at": _beijing_iso()}
+            acct.checkin = res
+            with acct._lock:
+                acct.auth["checked_in"] = _beijing_today()
+                acct.auth = save_auth(acct.pool.accounts_dir, acct.auth)
+            acct.pool.save_state()
+            return res
         points = claim["points"]
         res = {"ok": False, "status": "manual", "credits": credits,
                "pending_points": points, "claim_url": CLAIM_PAGE,
