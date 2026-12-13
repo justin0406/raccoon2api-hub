@@ -558,6 +558,25 @@ class CheckinTimeWindowTest(unittest.TestCase):
         self.assertEqual(spawned, [], "凌晨不该起签到线程")
         self.assertEqual(attempts, {}, "凌晨也不该消耗当天重试次数")
 
+    def test_batch_checkin_skips_before_eight(self):
+        """定时任务走批量路径，凌晨也必须被拦住；单账号人工签到不受限。"""
+        from unittest import mock
+        calls = []
+
+        class _Pool(object):
+            accounts_dir = "/tmp/raccoon-window-batch"
+            accounts = []
+
+        with mock.patch.object(rc, "_beijing_hour", lambda now=None: 4), \
+                mock.patch.object(rc, "pool_for", lambda *a, **k: (_Pool())), \
+                mock.patch.object(rc, "checkin_account",
+                                  lambda *a, **k: calls.append(a)):
+            res = rc._checkin({"accounts_dir": "/tmp/raccoon-window-batch"})
+        self.assertTrue(res.get("skipped"))
+        self.assertEqual(res["results"], [])
+        self.assertIn("08:00", res["message"])
+        self.assertEqual(calls, [], "凌晨不该真的去打上游")
+
     def test_after_eight_runs(self):
         spawned, attempts = self._run_at(9)
         self.assertEqual(len(spawned), 1, "白天应正常起签到线程")

@@ -187,7 +187,7 @@ tests/                测试套件与假上游
 | 目录是唯一事实源 | xxhhlk 的反例 | 兜底条目打 `fallback` / `unverified` |
 | 不假装成功 / 不编造金额 / 不误伤账号 | rsfree、XcodeFish、Buddy2api | 未知模型 400；积分只展示不换算百分比；风控只停放不封禁 |
 | 自动签到默认开启、账号间错峰 | niyou（默认 true，日上限 3 次/间隔 1h）、mickeu、xiuchuan666 | `credits_auto_claim` 默认 true，沿用 `checkin_delay_min/max` 账号间随机延时（niyou 原实现是裸循环连签） |
-| 签到只在 08:00 后跑、失败 3 分钟补一轮 | mickeu（`d8efbef`，凌晨上游账单未同步） | `CHECKIN_EARLIEST_HOUR=8`：凌晨不调度也不消耗当天重试额度；`manual` 不打 `checked_in` 标记，白天重试可自愈 |
+| 签到只在 08:00 后跑、失败 3 分钟补一轮 | mickeu（`d8efbef`，凌晨上游账单未同步） | `CHECKIN_EARLIEST_HOUR=8`：凌晨不调度也不消耗当天重试额度（**定时任务与自动签到两条路径都受约束**，面板单账号「签到」是人工操作不受限）；`manual` 不打 `checked_in` 标记，白天重试可自愈 |
 | 每日积分 v2 协议探测（`prepare` → `daily-claim`） | mickeu（`0fdcb4d`，Go + WebView 过验证码） | `probe_daily_claim`：只探第一步拿 `claim_token`，判「待人工领取」并在面板给领取入口；不猜验证码、不逐号硬撞 |
 | 出站 UA 去特征化 | ShourGG（v1.2.7） | 默认标准 Chrome UA，`WB_RACCOON_USER_AGENT` 可覆盖 |
 

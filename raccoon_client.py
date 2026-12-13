@@ -4261,6 +4261,15 @@ def _checkin(config, uid="", uids=None):
         res = checkin_account(acct, cfg=config)
         invalidate_overview()
         return res
+    # 批量/自动签到（不带 uid）才受时间窗约束；面板单账号「签到」是人工操作，
+    # 任何时刻都能跑。定时任务 raccoon_scheduler 走的正是这条批量路径。
+    if _beijing_hour() < CHECKIN_EARLIEST_HOUR:
+        return {
+            "ok": True, "checked": 0, "total": 0, "manual": 0,
+            "skipped": True,
+            "message": "北京时间 08:00 前不自动签到（凌晨上游账单未同步）",
+            "results": [],
+        }
     uid_set = _normalize_uids(uids)
     results = []
     pending = []
