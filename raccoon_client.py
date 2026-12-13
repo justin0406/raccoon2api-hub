@@ -31,6 +31,7 @@ import urllib.request
 import uuid
 
 import raccoon_settings
+import raccoon_socks5
 
 
 def log(message):
@@ -1590,9 +1591,9 @@ def _opener(proxy=""):
     with _OPENER_LOCK:
         opener = _OPENER_CACHE.get(proxy)
         if opener is None:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-            )
+            # 代理槽统一走 raccoon_socks5：http(s) 保持 ProxyHandler，socks5(h)
+            # 走纯标准库隧道（RFC 1928/1929），不再被 urllib 当成 HTTP 代理。
+            opener = raccoon_socks5.build_opener(proxy)
             _OPENER_CACHE[proxy] = opener
         return opener
 

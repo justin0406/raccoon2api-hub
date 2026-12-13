@@ -272,9 +272,10 @@ def sample_checkin_delay(accounts_dir_):
 # ---------------------------------------------------------------------------
 
 def normalize_proxy_url(url):
-    """把用户/供应商写的代理统一成 `http://[user:pass@]host:port`。
+    """把用户/供应商写的代理统一成 `scheme://[user:pass@]host:port`。
 
-    支持 `host:port:user:pass`（供应商格式）、`user:pass@host:port`、标准 URL。
+    支持 `host:port:user:pass`（供应商格式）、`user:pass@host:port`、标准 URL；
+    scheme 原样保留（`http` / `https` / `socks5` / `socks5h`，缺省 `http`）。
     """
     raw = str(url or "").strip()
     if not raw:

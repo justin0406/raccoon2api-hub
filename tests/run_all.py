@@ -14,7 +14,7 @@ for path in (ROOT, HERE):
 
 os.environ.setdefault("RACCOON_QUIET", "1")
 
-SUITES = ("test_units", "test_gateway")
+SUITES = ("test_units", "test_gateway", "test_socks5")
 
 
 def main(argv=None):
