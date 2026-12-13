@@ -43,6 +43,11 @@ textarea{width:100%;min-height:90px;resize:vertical;font-family:ui-monospace,SFM
 .tag.ok{color:var(--ok);border-color:#14532d}
 .tag.warn{color:var(--warn);border-color:#78350f}
 .tag.bad{color:var(--bad);border-color:#7f1d1d}
+#claimBar{display:none;align-items:center;gap:14px;padding:10px 20px;background:#2a1f0a;border-bottom:1px solid #78350f;color:var(--warn);font-size:13px}
+#claimBar.on{display:flex}
+#claimBar .grow{flex:1}
+#claimBar a.pri-link{color:#fbbf24;font-weight:600;text-decoration:none;border-bottom:1px dashed #fbbf24}
+#claimBar button{background:none;border:1px solid #78350f;color:var(--warn);padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px}
 .muted{color:var(--dim)}
 .toast{position:fixed;right:20px;bottom:20px;background:#1f2430;border:1px solid var(--line);border-radius:8px;padding:10px 14px;max-width:420px;display:none;z-index:9}
 .toast.on{display:block}
@@ -66,6 +71,13 @@ pre{background:#12151b;border:1px solid var(--line);border-radius:8px;padding:10
     <button id="logout" class="muted">退出</button>
   </nav>
 </header>
+
+<div id="claimBar">
+  <span id="claimText"></span>
+  <span class="grow"></span>
+  <a id="claimLink" class="pri-link" target="_blank" rel="noreferrer">去领取 →</a>
+  <button id="claimRecheck">已领，重检</button>
+</div>
 
 <div id="login" class="card">
   <h2>管理口令</h2>
@@ -295,6 +307,24 @@ async function loadAccounts() {
       <td class="act">${acts}</td>
     </tr>`;
   }).join('') || '<tr><td colspan="8" class="muted">还没有账号</td></tr>';
+  renderClaimBar(rows);
+}
+
+// 待人工领取横幅：上游每日积分要过验证码，服务端领不到，只能提示去点。
+let CLAIM_UIDS = [];
+function renderClaimBar(rows) {
+  const manual = (rows || []).filter((a) => (a.checkin || {}).status === 'manual');
+  CLAIM_UIDS = manual.map((a) => a.uid);
+  const bar = $('claimBar');
+  if (!manual.length) { bar.classList.remove('on'); return; }
+  const pts = manual.reduce((n, a) => n + (Number((a.checkin || {}).pending_points) || 0), 0);
+  const who = manual.length === 1
+    ? (manual[0].nickname || manual[0].uid)
+    : `${manual.length} 个账号`;
+  $('claimText').textContent = `${who} 今日 ${pts} 积分待领取（上游要求验证码）`;
+  const url = (manual[0].checkin || {}).claim_url || 'https://xiaohuanxiong.com/';
+  $('claimLink').href = url;
+  bar.classList.add('on');
 }
 
 $('acctBody').addEventListener('click', async (ev) => {
@@ -554,6 +584,14 @@ $('btnCredits').addEventListener('click', async () => {
 $('btnCheckin').addEventListener('click', async () => {
   try { const r = await api('POST', '/admin/accounts/checkin', {}); toast(r.message || '签到完成'); }
   catch (e) { toast(e.message, true); }
+});
+$('claimRecheck').addEventListener('click', async () => {
+  if (!CLAIM_UIDS.length) return;
+  try {
+    const r = await api('POST', '/admin/accounts/checkin', { uids: CLAIM_UIDS });
+    toast(r.message || '已重检');
+    await loadAccounts();
+  } catch (e) { toast(e.message, true); }
 });
 $('btnRefreshAcct').addEventListener('click', () => loadAccounts().catch(e => toast(e.message, true)));
 $('btnEnableAll').addEventListener('click', async () => {

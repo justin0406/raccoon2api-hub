@@ -577,6 +577,38 @@ class CheckinTimeWindowTest(unittest.TestCase):
         self.assertIn("08:00", res["message"])
         self.assertEqual(calls, [], "凌晨不该真的去打上游")
 
+    def test_explicit_uids_bypass_window(self):
+        """面板「已领，重检」带 uids 属人工操作，凌晨也不该被拦。"""
+        from unittest import mock
+        calls = []
+
+        class _Acct(object):
+            uid = "7001"
+            disabled = False
+            auth = {}
+
+            def checked_in_today(self, now=None):
+                return False
+
+        class _Pool(object):
+            accounts_dir = "/tmp/raccoon-window-uids"
+            accounts = [_Acct()]
+
+            def get(self, uid):
+                return _Acct() if uid == "7001" else None
+
+        with mock.patch.object(rc, "_beijing_hour", lambda now=None: 3), \
+                mock.patch.object(rc, "pool_for", lambda *a, **k: _Pool()), \
+                mock.patch.object(rc, "_ensure_token", lambda *a, **k: None), \
+                mock.patch.object(rc, "checkin_account",
+                                  lambda acct, **k: calls.append(acct.uid) or
+                                  {"ok": True, "status": "already"}), \
+                mock.patch.object(rc, "invalidate_overview", lambda: None):
+            res = rc._checkin({"accounts_dir": "/tmp/raccoon-window-uids"},
+                              uids=["7001"])
+        self.assertNotIn("skipped", res)
+        self.assertEqual(calls, ["7001"])
+
     def test_after_eight_runs(self):
         spawned, attempts = self._run_at(9)
         self.assertEqual(len(spawned), 1, "白天应正常起签到线程")
