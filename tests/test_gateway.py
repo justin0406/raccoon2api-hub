@@ -469,9 +469,17 @@ class CheckinClaimTest(GatewayBase):
         self.auth = {"Authorization": "Bearer pw"}
         self._settle = rc.DAILY_GRANT_SETTLE_SECONDS
         rc.DAILY_GRANT_SETTLE_SECONDS = 0.0   # 别让结算等待拖慢用例
+        # 空 body 的批量签到受 08:00 时间窗约束（凌晨上游账单未同步），落在窗口里
+        # 会直接 skipped 返回 results=[]，用例取 results[0] 就 IndexError。这两个
+        # 用例测的是 claim token → 「待人工领取」语义，与钟点无关，把窗口关掉。
+        # 时间窗本身由 test_units.CheckinTimeWindowTest 单独钉住。
+        # checkin() 包装器已先设 _AUTO_CHECKIN_SUPPRESS，这里置 0 不会触发后台自动签到。
+        self._earliest = rc.CHECKIN_EARLIEST_HOUR
+        rc.CHECKIN_EARLIEST_HOUR = 0
 
     def tearDown(self):
         rc.DAILY_GRANT_SETTLE_SECONDS = self._settle
+        rc.CHECKIN_EARLIEST_HOUR = self._earliest
         super().tearDown()
 
     def _checkin(self):
