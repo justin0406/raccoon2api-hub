@@ -50,7 +50,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 
 `GET /`（面板）、`POST /admin/login` `/admin/logout`、`GET /admin/state` `/admin/accounts` `/admin/desktop/scan` `/admin/usage`、
 `POST /admin/settings` `/admin/test` `/admin/keepalive` `/admin/credits/refresh` `/admin/models/refresh` `/admin/desktop/import`、
-`POST /admin/accounts/{import,oauth/start,oauth/poll,oauth/callback,enable,disable,delete,test,note,tasks,credits,checkin,set-all,proxy,clear-cooldown,bind-device}`、
+`POST /admin/accounts/{import,oauth/start,oauth/poll,oauth/callback,enable,disable,delete,test,note,tasks,credits,checkin,set-all,proxy,clear-cooldown,bind-device,group,weight,reserve-credits,disabled-models}`、
 `GET /auth/callback`（OAuth 浏览器环回）、`GET /health`。
 
 鉴权三种：面板会话 Cookie、`Authorization: Bearer <管理口令>`、未设口令时仅环回可访问。
@@ -194,6 +194,7 @@ tests/                测试套件与假上游
 | 每日积分 v2 协议探测（`prepare` → `daily-claim`） | mickeu（`0fdcb4d`，Go + WebView 过验证码） | `probe_daily_claim`：只探第一步拿 `claim_token`，判「待人工领取」并在面板给领取入口；不猜验证码、不逐号硬撞 |
 | 出站 UA 去特征化 | ShourGG（v1.2.7） | 默认标准 Chrome UA，`WB_RACCOON_USER_AGENT` 可覆盖 |
 | 代理槽支持 SOCKS5 / SOCKS5H | niyou（`574c901` / #99，纯标准库 RFC 1928/1929） | `raccoon_socks5.py` + `_opener`，`socks5://` / `socks5h://` 含账号密码与远端 DNS |
+| 账号级治理字段 | niyou（v2.5.3） | `group` / `weight`(1..100，乘进选号权重) / `reserve_credits`（触线停派） / `disabled_models`（模型级禁用），随 `state.json` 落盘，面板行内可改，导入 JSON 也认 |
 
 明确**没有**照搬的：
 
