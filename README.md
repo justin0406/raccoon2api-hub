@@ -124,7 +124,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 流式 | `stream_heartbeat_seconds` | 15 | 上游静默超过 N 秒补一条 SSE 注释保活帧 `: keep-alive`（0 = 关闭）；只在首帧之后发，不切断 JSON 行 |
 | 其他 | `client_version` / `callback_base` / `client_dirs` | — | 客户端版本号、OAuth 回调基址、桌面端额外扫描目录 |
 
-另有三组顶层键：`proxy_slots`（出口代理槽，每账号可绑一个）、`model_reasoning_efforts`（按模型配思考档位：`{"模型": {"effort": "high", "override": false}}`）、`checkin_delay_min/max`（批量签到的账号间随机延时）。示例见 `settings.example.json`。
+另有三组顶层键：`proxy_slots`（出口代理槽，每账号可绑一个；支持 `http://` / `https://` / `socks5://` / `socks5h://`）、`model_reasoning_efforts`（按模型配思考档位：`{"模型": {"effort": "high", "override": false}}`）、`checkin_delay_min/max`（批量签到的账号间随机延时）。示例见 `settings.example.json`。
 
 ---
 
@@ -193,6 +193,7 @@ tests/                测试套件与假上游
 | 签到只在 08:00 后跑、失败 3 分钟补一轮 | mickeu（`d8efbef`，凌晨上游账单未同步） | `CHECKIN_EARLIEST_HOUR=8`：凌晨不调度也不消耗当天重试额度（**定时任务与自动签到两条路径都受约束**，面板单账号「签到」是人工操作不受限）；`manual` 不打 `checked_in` 标记，白天重试可自愈 |
 | 每日积分 v2 协议探测（`prepare` → `daily-claim`） | mickeu（`0fdcb4d`，Go + WebView 过验证码） | `probe_daily_claim`：只探第一步拿 `claim_token`，判「待人工领取」并在面板给领取入口；不猜验证码、不逐号硬撞 |
 | 出站 UA 去特征化 | ShourGG（v1.2.7） | 默认标准 Chrome UA，`WB_RACCOON_USER_AGENT` 可覆盖 |
+| 代理槽支持 SOCKS5 / SOCKS5H | niyou（`574c901` / #99，纯标准库 RFC 1928/1929） | `raccoon_socks5.py` + `_opener`，`socks5://` / `socks5h://` 含账号密码与远端 DNS |
 
 明确**没有**照搬的：
 
