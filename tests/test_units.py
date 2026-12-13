@@ -718,3 +718,58 @@ class ManualDailyClaimTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class AccountGovernanceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-gov-")
+        H.seed_account(self.tmp.name)
+        H.enable(self.tmp.name)
+        self.pool = rc.pool_for(self.tmp.name, trigger_auto=False)
+        self.acct = self.pool.accounts[0]
+
+    def test_weight_clamped_and_persisted(self):
+        self.assertTrue(self.pool.set_weight(self.acct.uid, 0))
+        self.assertEqual(self.acct.weight, 1)
+        self.assertTrue(self.pool.set_weight(self.acct.uid, 500))
+        self.assertEqual(self.acct.weight, 100)
+        self.assertTrue(self.pool.set_weight(self.acct.uid, 7))
+        reloaded = rc.RaccoonPool(self.tmp.name, self.pool.config)
+        self.assertEqual(reloaded.get(self.acct.uid).weight, 7)
+        with self.assertRaises(rc.RaccoonBadRequest):
+            self.pool.set_weight(self.acct.uid, True)
+
+    def test_reserve_credits_blocks_selection(self):
+        self.acct.auth["credit"] = 5
+        self.assertTrue(self.pool.set_reserve_credits(self.acct.uid, 10))
+        self.assertTrue(self.acct.reserve_hit())
+        self.assertFalse(self.acct.healthy())
+        self.assertIsNone(self.pool.pick("raccoon-8c4485"))
+        view = self.acct.view()
+        self.assertTrue(view["reserve_hit"])
+        self.assertEqual(view["reserve_credits"], 10.0)
+        self.assertTrue(self.pool.set_reserve_credits(self.acct.uid, None))
+        self.assertFalse(self.acct.reserve_hit())
+
+    def test_disabled_models_block_only_that_model(self):
+        self.assertTrue(self.pool.set_disabled_models(self.acct.uid, ["Model-A", "model-a", ""]))
+        self.assertEqual(self.acct.disabled_models, ["model-a"])
+        self.assertFalse(self.acct.model_usable("MODEL-A"))
+        self.assertTrue(self.acct.model_usable("other"))
+        self.assertIsNone(self.pool.pick("model-a"))
+        self.assertIsNotNone(self.pool.pick("other"))
+        reloaded = rc.RaccoonPool(self.tmp.name, self.pool.config)
+        self.assertEqual(reloaded.get(self.acct.uid).disabled_models, ["model-a"])
+
+    def test_group_and_metadata_persisted(self):
+        self.assertTrue(self.pool.set_group(self.acct.uid, " 主力  "))
+        self.assertEqual(self.acct.group, "主力")
+        self.pool.save_state()
+        import json
+        with open(os.path.join(self.tmp.name, "raccoon", "state.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+        row = [x for x in state if x.get("name") == self.acct.uid][0]
+        self.assertEqual(row["group"], "主力")
+        self.assertEqual(row["weight"], self.acct.weight)
+        self.assertIn("reserve_credits", row)
+        self.assertIn("disabled_models", row)

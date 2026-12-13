@@ -1284,6 +1284,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, rc.set_proxy_slot(cfg, uid, payload.get("slot_id")))
         if path == "/admin/accounts/note":
             return self._json(200, rc.set_note(cfg, uid, str(payload.get("note") or "")))
+        if path == "/admin/accounts/group":
+            return self._json(200, rc.set_group(cfg, uid, str(payload.get("group") or "")))
+        if path == "/admin/accounts/weight":
+            return self._json(200, rc.set_weight(cfg, uid, payload.get("weight")))
+        if path == "/admin/accounts/reserve-credits":
+            return self._json(200, rc.set_reserve_credits(cfg, uid, payload.get("reserve_credits")))
+        if path == "/admin/accounts/disabled-models":
+            return self._json(200, rc.set_disabled_models(cfg, uid, payload.get("disabled_models")))
         if path == "/admin/accounts/tasks":
             return self._json(200, rc.set_tasks_enabled(
                 cfg, uid, bool(payload.get("enabled"))))

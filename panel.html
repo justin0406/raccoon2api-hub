@@ -21,6 +21,8 @@ main{padding:20px;max-width:1200px;margin:0 auto}
 section{display:none}
 section.on{display:block}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+#tab-accounts .card{overflow-x:auto}
+#tab-accounts table{min-width:1120px}
 .card h2{font-size:13px;margin:0 0 12px;color:var(--dim);font-weight:600;letter-spacing:.02em}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
 .stat{background:#12151b;border:1px solid var(--line);border-radius:8px;padding:12px}
@@ -114,7 +116,7 @@ pre{background:#12151b;border:1px solid var(--line);border-radius:8px;padding:10
       </div>
       <table>
         <thead><tr>
-          <th>账号</th><th>状态</th><th>积分</th><th>票据</th><th>模型</th><th>代理</th><th>备注</th><th>操作</th>
+          <th>账号</th><th>状态</th><th>积分</th><th>票据</th><th>模型</th><th>代理</th><th>分组</th><th>权重</th><th>保留</th><th>禁模</th><th>备注</th><th>操作</th>
         </tr></thead>
         <tbody id="acctBody"></tbody>
       </table>
@@ -274,6 +276,8 @@ function statusTags(a) {
   if (a.session_capped) out.push('<span class="tag warn">会话到顶</span>');
   if (a.is_iam) out.push('<span class="tag">IAM</span>');
   if (a.tasks_enabled === false) out.push('<span class="tag">任务关</span>');
+  if (a.reserve_hit) out.push('<span class="tag warn">保留积分</span>');
+  if ((a.disabled_models || []).length) out.push('<span class="tag warn">禁模 ' + a.disabled_models.length + '</span>');
   const ck = a.checkin || {};
   if (ck.status === 'manual') {
     const pts = ck.pending_points ? ' ' + esc(ck.pending_points) : '';
@@ -303,10 +307,14 @@ async function loadAccounts() {
       <td>${esc(a.token_remaining || '—')}<div class="muted">${esc(a.expires_at || '')}</div></td>
       <td>${esc(a.models ?? 0)}</td>
       <td>${esc(a.proxy_slot || '—')}</td>
+      <td><input class="group" data-uid="${esc(a.uid)}" value="${esc(a.group || '')}" style="width:80px" placeholder="组"></td>
+      <td><input class="weight" data-uid="${esc(a.uid)}" type="number" min="1" max="100" value="${esc(a.weight || 1)}" style="width:56px"></td>
+      <td><input class="reserve" data-uid="${esc(a.uid)}" type="number" min="0" step="0.1" value="${esc(a.reserve_credits ?? '')}" style="width:64px" placeholder="0"></td>
+      <td><input class="dmodels" data-uid="${esc(a.uid)}" value="${esc((a.disabled_models || []).join(','))}" style="width:110px" placeholder="逗号分隔"></td>
       <td><input class="note" data-uid="${esc(a.uid)}" value="${esc(a.note || '')}" style="width:120px"></td>
       <td class="act">${acts}</td>
     </tr>`;
-  }).join('') || '<tr><td colspan="8" class="muted">还没有账号</td></tr>';
+  }).join('') || '<tr><td colspan="12" class="muted">还没有账号</td></tr>';
   renderClaimBar(rows);
 }
 
@@ -340,11 +348,24 @@ $('acctBody').addEventListener('click', async (ev) => {
 });
 
 $('acctBody').addEventListener('change', async (ev) => {
-  const el = ev.target.closest('input.note');
+  const el = ev.target.closest('input.note, input.group, input.weight, input.reserve, input.dmodels');
   if (!el) return;
+  const uid = el.dataset.uid;
   try {
-    await api('POST', '/admin/accounts/note', { uid: el.dataset.uid, note: el.value });
-    toast('备注已保存');
+    if (el.classList.contains('note')) {
+      await api('POST', '/admin/accounts/note', { uid, note: el.value });
+    } else if (el.classList.contains('group')) {
+      await api('POST', '/admin/accounts/group', { uid, group: el.value });
+    } else if (el.classList.contains('weight')) {
+      await api('POST', '/admin/accounts/weight', { uid, weight: el.value });
+    } else if (el.classList.contains('reserve')) {
+      await api('POST', '/admin/accounts/reserve-credits', { uid, reserve_credits: el.value });
+    } else {
+      const models = el.value.split(',').map(x => x.trim()).filter(Boolean);
+      await api('POST', '/admin/accounts/disabled-models', { uid, disabled_models: models });
+    }
+    toast('已保存');
+    await loadAccounts();
   } catch (e) { toast(e.message, true); }
 });
 
