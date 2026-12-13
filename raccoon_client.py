@@ -169,6 +169,7 @@ DEFAULTS = {
     "stream_timeout_seconds": 600.0,
     "stream_heartbeat_seconds": 15.0,
     "image_timeout_seconds": 300.0,
+    "image_cost_points": 0.0,
     "models_ttl_seconds": CATALOG_TTL,
     "max_concurrent": 2,
     "busy_wait_seconds": BUSY_WAIT_SECONDS,
@@ -548,6 +549,9 @@ def _normalize_config(raw, accounts_dir):
         "image_timeout_seconds": _positive_float(
             raw.get("image_timeout_seconds"),
             DEFAULTS["image_timeout_seconds"], 5.0, 1200.0),
+        "image_cost_points": _positive_float(
+            raw.get("image_cost_points"),
+            DEFAULTS["image_cost_points"], 0.0, 100000.0),
         "models_ttl_seconds": _positive_float(
             raw.get("models_ttl_seconds"),
             DEFAULTS["models_ttl_seconds"], 60.0, 86400.0),
@@ -3743,6 +3747,49 @@ def _build_edit_multipart(prompt, image_bytes_list, size="", quality="", n=None,
     return b"".join(parts), "multipart/form-data; boundary=" + boundary
 
 
+def image_cost_points(config):
+    """单张图预估消耗的积分；0 表示尚未校准，不做拦截。"""
+    try:
+        value = float((config or {}).get("image_cost_points") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+def _image_cost_block(acct, config):
+    """派发前预算预检：余额还不够一张图就当场拒，别浪费一次上游调用。"""
+    cost = image_cost_points(config)
+    if not cost:
+        return None
+    remain = acct.available_credits()
+    if remain is None:
+        return None
+    if remain - cost < 0:
+        return ("积分余额 %g 不足以生图（单张预计 %g 分），"
+                "请先领取每日积分或充值后重试" % (remain, cost))
+    return None
+
+
+def _learn_image_cost(acct, before):
+    """生图成功后用余额差值校准单张成本；用户已显式配置时不覆盖。"""
+    if before is None:
+        return
+    cfg = getattr(acct.pool, "config", DEFAULTS)
+    if image_cost_points(cfg) > 0:
+        return
+    try:
+        after = fetch_balance(acct, cfg, timeout=15.0)
+    except (RaccoonError, OSError, ValueError):
+        return
+    spent = float(before) - float(after["remain"])
+    if not 0 < spent <= 100000:
+        return
+    try:
+        save_config(acct.pool.accounts_dir, {"image_cost_points": spent})
+    except (ValueError, OSError):
+        pass
+
+
 def _post_image(config, path, raw_body, content_type, turn_title="", allowed_accounts=None):
     pool = pool_for(config["accounts_dir"])
     exclude = set()
@@ -3757,6 +3804,10 @@ def _post_image(config, path, raw_body, content_type, turn_title="", allowed_acc
             continue
         try:
             _ensure_token(acct, config)
+            credit_before = acct.available_credits()
+            blocked = _image_cost_block(acct, config)
+            if blocked:
+                raise RaccoonBadRequest(blocked)
             headers = _auth_headers(acct, config)
             headers["Content-Type"] = content_type
             headers["Accept"] = "application/json"
@@ -3796,6 +3847,7 @@ def _post_image(config, path, raw_body, content_type, turn_title="", allowed_acc
                 raise RaccoonServerError("小浣熊生图返回非 JSON 对象", status=502)
             pool.note_success(acct, model=IMAGE_MODEL_ID)
             pool.release(acct)
+            _learn_image_cost(acct, credit_before)
             return parsed, acct
         except RaccoonBadRequest:
             pool.release(acct)

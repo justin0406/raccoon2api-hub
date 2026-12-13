@@ -322,6 +322,59 @@ class ImageTest(GatewayBase):
         self.assertEqual(status, 200)
         self.assertTrue(data["data"][0]["b64_json"])
 
+    # ---- 预算预检 / 成本学习 -------------------------------------------
+
+    def test_budget_guard_blocks_when_credit_short(self):
+        H.seed_account(self.data_dir, credit=100)
+        rc.save_config(self.data_dir, {"image_cost_points": 300})
+        rc.invalidate_pool()
+        before = len([r for r in self.state.requests if "/images/" in r[1]])
+        status, _h, data = H.call_json(self.base, "POST", "/v1/images/generations",
+                                       body={"prompt": "一只浣熊"})
+        self.assertEqual(status, 400)
+        self.assertIn("不足以生图", data["error"]["message"])
+        self.assertIn("300", data["error"]["message"])
+        # 关键：被拦下时不该真的打到上游生图接口
+        after = len([r for r in self.state.requests if "/images/" in r[1]])
+        self.assertEqual(after, before)
+
+    def test_budget_guard_passes_when_enough(self):
+        H.seed_account(self.data_dir, credit=1000)
+        rc.save_config(self.data_dir, {"image_cost_points": 300})
+        rc.invalidate_pool()
+        status, _h, data = H.call_json(self.base, "POST", "/v1/images/generations",
+                                       body={"prompt": "一只浣熊"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["data"])
+
+    def test_budget_guard_off_by_default(self):
+        H.seed_account(self.data_dir, credit=1)
+        rc.invalidate_pool()
+        status, _h, _data = H.call_json(self.base, "POST", "/v1/images/generations",
+                                        body={"prompt": "x"})
+        self.assertEqual(status, 200)
+
+    def test_image_cost_learned_from_balance_delta(self):
+        H.seed_account(self.data_dir, credit=500)
+        rc.invalidate_pool()
+        self.state.available_points = 500.0
+        self.state.image_spend_points = 120.0
+        status, _h, _data = H.call_json(self.base, "POST", "/v1/images/generations",
+                                        body={"prompt": "x"})
+        self.assertEqual(status, 200)
+        self.assertEqual(rc.load_config(self.data_dir)["image_cost_points"], 120.0)
+
+    def test_learned_cost_does_not_override_explicit_setting(self):
+        H.seed_account(self.data_dir, credit=500)
+        rc.save_config(self.data_dir, {"image_cost_points": 80})
+        rc.invalidate_pool()
+        self.state.available_points = 500.0
+        self.state.image_spend_points = 120.0
+        status, _h, _data = H.call_json(self.base, "POST", "/v1/images/generations",
+                                        body={"prompt": "x"})
+        self.assertEqual(status, 200)
+        self.assertEqual(rc.load_config(self.data_dir)["image_cost_points"], 80.0)
+
 
 class AuthTest(GatewayBase):
     def test_api_key_required(self):
@@ -462,6 +515,23 @@ class AdminTest(GatewayBase):
         super().setUp()
         gw.ADMIN_PASSWORD = "pw"
         self.auth = {"Authorization": "Bearer pw"}
+
+    def test_usage_exposes_live_metrics(self):
+        status, _h, data = H.call_json(self.base, "GET", "/admin/usage",
+                                       headers=self.auth)
+        self.assertEqual(status, 200)
+        live = data["live"]
+        self.assertEqual(live["active_chats"], 0)
+        self.assertEqual(live["chat_limit"], gw.MAX_CONCURRENT_CHAT)
+        base_rpm = live["rpm"]
+        # 一次对话后应计入近 60 秒
+        H.call_json(self.base, "POST", "/v1/chat/completions", body=CHAT)
+        status, _h, data = H.call_json(self.base, "GET", "/admin/usage",
+                                       headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["live"]["rpm"], base_rpm + 1)
+        self.assertGreaterEqual(data["live"]["tpm"], 1)
+        self.assertEqual(data["live"]["active_chats"], 0)
 
     def test_state_shape(self):
         status, _h, data = H.call_json(self.base, "GET", "/admin/state", headers=self.auth)

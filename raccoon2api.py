@@ -81,6 +81,61 @@ _USAGE_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
 
 
+class _LiveUsage(object):
+    """进程内 60 秒环形桶：RPM / TPM / 当前并发。不读日志、不带账号标识。"""
+
+    WINDOW = 60
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._slots = [None] * self.WINDOW
+        self._active = 0
+
+    def add_completed(self, tokens):
+        count = max(0, int(tokens or 0))
+        now = int(time.monotonic())
+        with self._lock:
+            slot = self._slots[now % self.WINDOW]
+            if not slot or slot[0] != now:
+                slot = self._slots[now % self.WINDOW] = [now, 0, 0]
+            slot[1] += 1
+            slot[2] += count
+
+    def chat_delta(self, delta):
+        with self._lock:
+            self._active = max(0, self._active + delta)
+
+    def snapshot(self):
+        now = int(time.monotonic())
+        with self._lock:
+            recent = [b for b in self._slots if b and 0 <= now - b[0] < self.WINDOW]
+            return {
+                "rpm": sum(b[1] for b in recent),
+                "tpm": sum(b[2] for b in recent),
+                "active_chats": self._active,
+                "chat_limit": MAX_CONCURRENT_CHAT,
+            }
+
+
+_LIVE = _LiveUsage()
+
+
+def _enter_chat():
+    """占一个对话名额；没占到返回 False，由调用方回 503。"""
+    if not _CHAT_SEM.acquire(timeout=30):
+        return False
+    _LIVE.chat_delta(1)
+    return True
+
+
+def _leave_chat():
+    _LIVE.chat_delta(-1)
+    try:
+        _CHAT_SEM.release()
+    except ValueError:
+        pass
+
+
 def log(message):
     if os.environ.get("RACCOON_QUIET", "").strip().lower() in ("1", "true", "yes", "on"):
         return
@@ -141,6 +196,13 @@ def record_usage(entry):
                 fh.write(line + "\n")
     except Exception as exc:
         log("usage 写入失败：%s" % exc)
+    if isinstance(entry, dict) and entry.get("kind") == "chat" and not entry.get("error"):
+        usage = entry.get("usage") if isinstance(entry.get("usage"), dict) else {}
+        try:
+            tokens = int(usage.get("total_tokens") or 0)
+        except (TypeError, ValueError):
+            tokens = 0
+        _LIVE.add_completed(tokens)
 
 
 def read_usage(limit=200):
@@ -749,7 +811,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload["model"] = model
         want_stream = bool(payload.get("stream"))
         started = time.time()
-        if not _CHAT_SEM.acquire(timeout=30):
+        if not _enter_chat():
             return self._error(503, "并发已满，请稍后重试", "server_error")
         session_key = session_key_for(payload, self.headers)
         try:
@@ -757,14 +819,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stream, account, served_model = rc.open_chat(
                 cfg, body, session_key, turn_title=turn_title)
         except rc.RaccoonError as exc:
-            _CHAT_SEM.release()
+            _leave_chat()
             record_usage({"ts": int(started), "kind": "chat", "model": model,
                           "status": getattr(exc, "status", 502) or 502,
                           "elapsed_ms": int((time.time() - started) * 1000),
                           "error": str(exc)[:200]})
             return self._raccoon_error(exc)
         except Exception:
-            _CHAT_SEM.release()
+            _leave_chat()
             raise
         ctx = {"cfg": cfg, "body": body, "payload": payload,
                "session_key": session_key, "turn_title": turn_title,
@@ -834,7 +896,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             error = str(exc)[:200]
             self._write_stream_error(exc)
         finally:
-            _CHAT_SEM.release()
+            _leave_chat()
             record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
                           "account": getattr(account, "uid", ""), "stream": True,
                           "status": status, "error": error,
@@ -919,7 +981,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                           "elapsed_ms": int((time.time() - ctx["started"]) * 1000)})
             return self._raccoon_error(exc)
         finally:
-            _CHAT_SEM.release()
+            _leave_chat()
         record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
                       "account": getattr(account, "uid", ""), "stream": False,
                       "status": 200, "escalated": escalated,
@@ -946,7 +1008,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         chat_payload["model"] = model
         want_stream = bool(chat_payload.get("stream"))
         started = time.time()
-        if not _CHAT_SEM.acquire(timeout=30):
+        if not _enter_chat():
             return self._error(503, "并发已满，请稍后重试", "server_error")
         session_key = session_key_for(chat_payload, self.headers)
         try:
@@ -954,14 +1016,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stream, account, served_model = rc.open_chat(
                 cfg, body, session_key, turn_title=turn_title)
         except rc.RaccoonError as exc:
-            _CHAT_SEM.release()
+            _leave_chat()
             record_usage({"ts": int(started), "kind": "messages", "model": model,
                           "status": getattr(exc, "status", 502) or 502,
                           "elapsed_ms": int((time.time() - started) * 1000),
                           "error": str(exc)[:200]})
             return self._raccoon_error(exc)
         except Exception:
-            _CHAT_SEM.release()
+            _leave_chat()
             raise
         ctx = {"cfg": cfg, "body": body, "payload": chat_payload,
                "session_key": session_key, "turn_title": turn_title,
@@ -1008,7 +1070,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 pass
         finally:
-            _CHAT_SEM.release()
+            _leave_chat()
             record_usage({"ts": int(ctx["started"]), "kind": "messages",
                           "model": model, "account": getattr(account, "uid", ""),
                           "stream": True, "status": status, "error": error,
@@ -1033,7 +1095,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                           "elapsed_ms": int((time.time() - ctx["started"]) * 1000)})
             return self._raccoon_error(exc)
         finally:
-            _CHAT_SEM.release()
+            _leave_chat()
         record_usage({"ts": int(ctx["started"]), "kind": "messages", "model": model,
                       "account": getattr(account, "uid", ""), "stream": False,
                       "status": 200,
@@ -1140,7 +1202,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 limit = 200
             rows = read_usage(limit)
-            return self._json(200, {"rows": rows, "summary": usage_summary(rows)})
+            return self._json(200, {"rows": rows, "summary": usage_summary(rows),
+                                    "live": _LIVE.snapshot()})
         return self._error(404, "unknown admin endpoint: %s" % path)
 
     # ---- 管理面 POST ------------------------------------------------------

@@ -112,6 +112,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 稳定性 | `restrict_ttl_seconds` / `restrict_jitter_seconds` | 7200 / 600 | 账号级风控停放时长与错峰 |
 | 生图 | `image_limiter_retries` / `image_limiter_wait_seconds` | 3 / 2 | 限流原地重试 |
 | 生图 | `image_timeout_retries` | 2 | 超时同号重试（不换号） |
+| 生图 | `image_cost_points` | 0 | 单张图预估积分；>0 时余额不够就**当场拒**（不发起上游调用）；留 0 则在首次生图成功后用余额差值自动校准 |
 | 池 | `max_concurrent` | 2 | 单账号并发 |
 | 池 | `busy_wait_seconds` | 10 | 并发满时等待 |
 | 池 | `soft_cooldown_seconds` / `soft_cooldown_max_seconds` | 60 / 600 | 软限流冷却（指数） |
@@ -177,6 +178,8 @@ tests/                测试套件与假上游
 | 风控限制只放内存 + 错峰重探 | flying-dragon-ai、ShourGG | `RaccoonRestricted` + `note_restriction`（不写 state.json） |
 | 设备绑定走 `/devices_current_bind` | flying-dragon-ai、BlackTor | `bind_device`（`100002` 已绑定算成功） |
 | 生图/改图完整实现 + 限流原地重试 | rsfree、niyou | `generate_image` / `edit_image` + `_post_image` 重试 |
+| 生图派发前预算预检（硬下限） | niyou（`9608508`，`remain - cost >= reserve`） | `_image_cost_block` + `_learn_image_cost` |
+| 进程内 60 秒环形桶 RPM/TPM/并发 | niyou（v2.6.0 `_LiveUsage`） | `_LiveUsage` + `/admin/usage` 的 `live` 字段 |
 | 协议层只做翻译 | ShourGG | `raccoon_anthropic.py`（纯函数，可单测） |
 | 思考复读守卫 | rsfree | `raccoon_loopguard.py` |
 | 请求体按实际读取限流 | ShourGG | `_read_body`（chunked / 伪造长度都拦） |

@@ -365,6 +365,7 @@ const CFG_FIELDS = [
   ['stream_timeout_seconds', '流式超时(s)', 'num'],
   ['stream_heartbeat_seconds', '流式保活帧(s,0=关)', 'num'],
   ['image_timeout_seconds', '生图超时(s)', 'num'],
+  ['image_cost_points', '单张图预估积分(0=不预检)', 'num'],
   ['models_ttl_seconds', '目录缓存(s)', 'num'],
   ['busy_wait_seconds', '并发满等待(s)', 'num'],
   ['soft_cooldown_seconds', '软冷却(s)', 'num'],
@@ -481,9 +482,12 @@ async function loadModels() {
 async function loadUsage() {
   const data = await api('GET', '/admin/usage?limit=200');
   const s = data.summary || {};
+  const live = data.live || {};
   const cards = [
     ['请求', s.total ?? 0], ['成功', s.ok ?? 0], ['失败', s.failed ?? 0],
     ['输入 tokens', s.prompt_tokens ?? 0], ['输出 tokens', s.completion_tokens ?? 0],
+    ['近 60s 请求', live.rpm ?? 0], ['近 60s tokens', live.tpm ?? 0],
+    ['并发', `${live.active_chats ?? 0}/${live.chat_limit ?? '-'}`],
   ];
   $('usageStats').innerHTML = cards.map(([k, v]) =>
     `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('');

@@ -36,7 +36,8 @@
     "client_version": "v1.1.0",
     "callback_base": "",
     "client_dirs": [],
-    "stream_heartbeat_seconds": 15
+    "stream_heartbeat_seconds": 15,
+    "image_cost_points": 0
   },
   "proxy_slots": [
     {

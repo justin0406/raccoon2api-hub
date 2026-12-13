@@ -83,6 +83,7 @@ class FakeRaccoonState(object):
         self.empty_length_once = False      # 第一次返回空正文 + finish_reason=length（测额度吃光重试）
         self.restricted_once = False        # 第一次返回 429 账号级风控（测限制停放）
         self.silence_after_first = 0.0      # >0 时首帧后静默 N 秒（测静默期保活帧）
+        self.image_spend_points = 0.0       # >0 时每次生图后余额减少该值（测成本学习）
         self.oauth_refresh_cap = False      # True 时返回 < 300s 短票触发会话到顶
         self.refresh_error = None           # (status, dict)
         self.iam_confirm_required = False   # True 时第一次 /user_info 返回 200901
@@ -364,6 +365,8 @@ def _make_handler(state):
                 return
 
             if path == "/api/web/llm/v2/images/gen":
+                if state.image_spend_points:
+                    state.available_points -= float(state.image_spend_points)
                 prompt = str((body or {}).get("prompt") or "")
                 fmt = str((body or {}).get("response_format") or "b64_json")
                 item = ({"url": "https://cdn.xiaohuanxiong.com/fake-gen.png"}
