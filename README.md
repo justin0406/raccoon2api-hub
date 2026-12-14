@@ -106,6 +106,8 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 模型 | `models_ttl_seconds` | 600 | 目录缓存 |
 | 出站 | `strip_temperature` | true | 不外发 temperature（上游思考模型只接受 1） |
 | 出站 | `min_output_tokens` | 2048 | `max_tokens` 下限（思考 token 计入额度） |
+| 出站 | `compact_min_max_tokens` | 32768 | 上下文压缩（compaction）请求的 `max_tokens` 下限，0 = 关闭；只调大不改 messages/tools，上游回范围错时按其上限压回 |
+| 稳定性 | `compact_hallucination_guard` | true | 伪压缩幻觉守卫：非压缩请求里模型自发吐出的 `<analysis>…<summary>…` 硬剥离（草稿归位 `reasoning_content`）、闭合 `<thinking>` 归位、历史 assistant 伪压缩块脱毒；压缩请求与显式要 `<analysis>` 的请求自动跳过。**不做重抽** |
 | 出站 | `chat_extra_fields` | `[]` | 白名单外额外放行的顶层字段 |
 | 稳定性 | `loop_guard` | true | 思考复读守卫 |
 | 稳定性 | `reasoning_escalation` | true | 正文空 + `finish=length` 时抬到 8192 重试一次 |
@@ -122,6 +124,10 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 池 | `refresh_skew_seconds` | 21600 | 提前续期窗口 |
 | 超时 | `timeout_seconds` / `stream_timeout_seconds` / `image_timeout_seconds` | 30 / 600 / 300 | 流式是 socket 超时，不设总超时 |
 | 流式 | `stream_heartbeat_seconds` | 15 | 上游静默超过 N 秒补一条 SSE 注释保活帧 `: keep-alive`（0 = 关闭）；只在首帧之后发，不切断 JSON 行 |
+| 流式 | `body_timeout_seconds` | 300 | 上游正文超时：流式是首帧后相邻数据空闲上限，非流式是读完正文的总预算（0 = 关闭，回落到 `stream_timeout_seconds`）；**无正文超时先同账号重试一次、再换账号一次**，usage 打 `auto_retry`，面板显示「自动重试」 |
+| 告警 | `alert_webhook_url` | 空 | 账号级风控/封禁（200108/200109）推送到 webhook，留空关闭 |
+| 告警 | `alert_webhook_kind` | `json` | 载荷格式：`json`（原文）/ `feishu` / `wecom` |
+| 告警 | `alert_dedup_seconds` | 1800 | 同一 uid 同一事件的去重窗口 |
 | 其他 | `client_version` / `callback_base` / `client_dirs` | — | 客户端版本号、OAuth 回调基址、桌面端额外扫描目录 |
 
 另有三组顶层键：`proxy_slots`（出口代理槽，每账号可绑一个；支持 `http://` / `https://` / `socks5://` / `socks5h://`）、`model_reasoning_efforts`（按模型配思考档位：`{"模型": {"effort": "high", "override": false}}`）、`checkin_delay_min/max`（批量签到的账号间随机延时）。示例见 `settings.example.json`。
@@ -165,6 +171,7 @@ tests/                测试套件与假上游
 | 做法 | 来源 | 本项目落点 |
 |---|---|---|
 | 错误分类 → 账号惩罚，「宁可漏判不可误伤」 | rsfree、misakano7545、JustCnc | `_classify_error` / `_classify_stream_text`，新增 `restricted` 类 |
+| 内容/策略拒答独立成类，不惩罚账号 | niyou（`918724a4`，81011 审核拒答） | `RaccoonRejected` + `rejected` 判定：403 带审核措辞（`content blocked` / `moderation` / `内容审核` / `敏感内容` / `81011` 等）且不像登录态失效时，不强刷 token、不重放、不换号、不冷却；回客户端 403，异常与用量只记固定诊断文案 + 上游 code。**未知 403 仍按原逻辑走 session_dead** |
 | 首帧 peek + 流内错误不换号 | niyou、rsfree、JustCnc | 客户端 SSE 首帧预读 |
 | 思考吃光额度 → 抬 `max_tokens` 重试 | rsfree、ShourGG、niyou | `min_output_tokens` + 网关重试（流式/非流式各一次） |
 | temperature 一律不外发 | rsfree（线上 57% 失败来自这一条）、niyou | `strip_temperature` |
@@ -195,6 +202,9 @@ tests/                测试套件与假上游
 | 出站 UA 去特征化 | ShourGG（v1.2.7） | 默认标准 Chrome UA，`WB_RACCOON_USER_AGENT` 可覆盖 |
 | 代理槽支持 SOCKS5 / SOCKS5H | niyou（`574c901` / #99，纯标准库 RFC 1928/1929） | `raccoon_socks5.py` + `_opener`，`socks5://` / `socks5h://` 含账号密码与远端 DNS |
 | 账号级治理字段 | niyou（v2.5.3） | `group` / `weight`(1..100，乘进选号权重) / `reserve_credits`（触线停派） / `disabled_models`（模型级禁用），随 `state.json` 落盘，面板行内可改，导入 JSON 也认 |
+| 正文超时两段重试 | niyou（`#103` / `1c9d57eb3`） | `body_timeout_seconds` + `_reopen_chat`（先同号再换号）+ usage `auto_retry`；流式只在「还没吐过正文」时重开 |
+| 封禁/风控 webhook 告警 | jushenzhidao（`f0b2eeaf`，封号长退避 + 告警） | `alert_webhook_url` / `_kind` / `_dedup_seconds`，按 uid+事件去重，异步发送不阻塞请求 |
+| 签到判据以流水为准 | xiuchuan666（`b10fc1a8` / E-041） | `_check_daily_grant` 改看 `created_at`（`grant_at` 是账期零点）；`granted:false` 双义，需回查 `type=income` 流水才定案 |
 
 明确**没有**照搬的：
 

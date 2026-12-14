@@ -83,6 +83,7 @@ class FakeRaccoonState(object):
         self.empty_length_once = False      # 第一次返回空正文 + finish_reason=length（测额度吃光重试）
         self.restricted_once = False        # 第一次返回 429 账号级风控（测限制停放）
         self.silence_after_first = 0.0      # >0 时首帧后静默 N 秒（测静默期保活帧）
+        self.stall_before_first = 0.0       # >0 时首帧前静默 N 秒（一次性，测正文超时重开）
         self.image_spend_points = 0.0       # >0 时每次生图后余额减少该值（测成本学习）
         self.oauth_refresh_cap = False      # True 时返回 < 300s 短票触发会话到顶
         self.refresh_error = None           # (status, dict)
@@ -175,7 +176,7 @@ def _make_handler(state):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_sse(self, events, silence_after_first=0.0):
+        def _send_sse(self, events, silence_after_first=0.0, stall_before_first=0.0):
             chunks = []
             for ev in events:
                 if ev == "[DONE]":
@@ -188,6 +189,17 @@ def _make_handler(state):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            if stall_before_first:
+                # 首帧前静默：连接先建好，网关在 body_timeout 后必须自己重开
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(float(stall_before_first))
+                try:
+                    self.wfile.write(b"".join(chunks))
+                except Exception:
+                    pass
+                return
             if silence_after_first:
                 # 分块写 + 首帧后静默，模拟深度思考的上游
                 self.send_header("Connection", "close")
@@ -448,7 +460,10 @@ def _make_handler(state):
                         "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
                     })
                     events.append("[DONE]")
-                    self._send_sse(events, silence_after_first=state.silence_after_first)
+                    stall = float(state.stall_before_first or 0.0)
+                    state.stall_before_first = 0.0
+                    self._send_sse(events, silence_after_first=state.silence_after_first,
+                                   stall_before_first=stall)
                 else:
                     self._send_json(200, {
                         "id": "chatcmpl-rac-sync",

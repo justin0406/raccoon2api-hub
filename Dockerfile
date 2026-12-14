@@ -12,9 +12,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-COPY raccoon2api.py raccoon_client.py raccoon_msg_norm.py raccoon_settings.py \
-     raccoon_sanitize.py raccoon_media.py raccoon_anthropic.py \
-     raccoon_loopguard.py raccoon_scheduler.py panel.html ./
+# 按通配拷全部模块：新增文件（如 raccoon_socks5.py）忘了加进白名单会让容器启动即崩
+COPY *.py panel.html ./
 
 # 源码在宿主上权限各异（0600 时非 root 读不到），统一放开只读位
 RUN chmod -R a+rX /app

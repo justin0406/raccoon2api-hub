@@ -4,6 +4,7 @@
 不联网、不起 HTTP 服务。
 """
 
+import json
 import os
 import sys
 import time
@@ -14,6 +15,7 @@ import _harness as H  # noqa: E402
 
 gw, rc, raccoon_settings = H.modules()
 import raccoon_anthropic as ra  # noqa: E402
+import raccoon_compact_guard as rcg  # noqa: E402
 import raccoon_loopguard  # noqa: E402
 
 
@@ -773,3 +775,397 @@ class AccountGovernanceTest(unittest.TestCase):
         self.assertEqual(row["weight"], self.acct.weight)
         self.assertIn("reserve_credits", row)
         self.assertIn("disabled_models", row)
+
+
+class BodyTimeoutAndAlertTest(unittest.TestCase):
+    """正文超时（#103 吸收）与 webhook 告警：配置默认值、超时语义、去重与载荷。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-timeout-")
+
+    def test_body_timeout_default_and_clamp(self):
+        cfg = rc.load_config(self.tmp.name)
+        self.assertEqual(cfg["body_timeout_seconds"], 300.0)
+        self.assertEqual(cfg["alert_webhook_kind"], "json")
+        self.assertEqual(cfg["alert_dedup_seconds"], 1800.0)
+        cfg = rc.save_config(self.tmp.name, {"body_timeout_seconds": 0})
+        self.assertEqual(cfg["body_timeout_seconds"], 0.0)
+        cfg = rc.save_config(self.tmp.name, {"body_timeout_seconds": 99999})
+        self.assertEqual(cfg["body_timeout_seconds"], 3600.0)
+        cfg = rc.save_config(self.tmp.name, {"alert_webhook_kind": "Feishu"})
+        self.assertEqual(cfg["alert_webhook_kind"], "feishu")
+        cfg = rc.save_config(self.tmp.name, {"alert_webhook_kind": "slack"})
+        self.assertEqual(cfg["alert_webhook_kind"], "json")
+
+    def test_aggregate_stream_deadline_raises_timeout(self):
+        cursor = iter([b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n"])
+
+        class _S(object):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def __iter__(self):
+                return cursor
+
+        with self.assertRaises(rc.RaccoonTimeout) as ctx:
+            gw.aggregate_stream(_S(), "m", deadline=time.time() - 1)
+        self.assertEqual(ctx.exception.status, 504)
+
+    def test_daily_grant_uses_created_at_not_grant_at(self):
+        today = rc._beijing_today()
+        rows = [{"biz_type": "daily_grant",
+                 "grant_at": today + "T00:00:00+08:00",
+                 "created_at": "2026-01-01T23:46:27+08:00"}]
+        self.assertEqual(rc._check_daily_grant(rows), (False, True))
+        rows[0]["created_at"] = today + "T08:46:07+08:00"
+        self.assertEqual(rc._check_daily_grant(rows), (True, True))
+
+    def test_alert_dedup_and_feishu_payload(self):
+        from unittest import mock
+        sent = []
+        done = []
+
+        class _Resp(object):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                return b"{}"
+
+        def _open(req, timeout=None):
+            sent.append(req.data)
+            done.append(1)
+            return _Resp()
+
+        cfg = rc.save_config(self.tmp.name, {
+            "alert_webhook_url": "https://example.invalid/hook",
+            "alert_webhook_kind": "feishu",
+            "alert_dedup_seconds": 600,
+        })
+        with mock.patch.object(rc.urllib.request, "urlopen", _open):
+            self.assertTrue(rc._alert_webhook(cfg, "restricted", "封禁", uid="42"))
+            self.assertFalse(rc._alert_webhook(cfg, "restricted", "封禁", uid="42"))
+            self.assertTrue(rc._alert_webhook(cfg, "restricted", "封禁", uid="43"))
+            for _ in range(50):
+                if len(done) >= 2:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(len(done), 2)
+        self.assertIn('"msg_type": "text"', sent[0].decode("utf-8"))
+        self.assertIn("uid=42", sent[0].decode("utf-8"))
+
+    def test_alert_disabled_without_url(self):
+        cfg = rc.load_config(self.tmp.name)
+        self.assertFalse(rc._alert_webhook(cfg, "restricted", "封禁", uid="1"))
+
+
+class CompactionFloorTest(unittest.TestCase):
+    """压缩请求的最小输出预算（ShourGG v1.2.13 口径）：只调大 max_tokens。"""
+
+    XML = "<analysis>a</analysis><summary>b</summary> wrap your analysis in <output>"
+    MD = "## Primary Request and Intent\nx\n## Key Technical Concepts\ny"
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-compact-")
+        self.cfg = rc.load_config(self.tmp.name)
+
+    def _build(self, messages, **extra):
+        payload = {"model": "raccoon-8c4485", "messages": messages}
+        payload.update(extra)
+        return rc.build_chat_body(payload, self.cfg)[0]
+
+    def test_default_floor_is_32768(self):
+        self.assertEqual(rc.COMPACT_MIN_MAX_TOKENS, 32768)
+        self.assertEqual(self.cfg["compact_min_max_tokens"], 32768)
+
+    def test_raises_small_max_tokens(self):
+        body = self._build([{"role": "user", "content": self.XML}], max_tokens=4096)
+        self.assertEqual(body["max_tokens"], 32768)
+
+    def test_sets_missing_max_tokens(self):
+        body = self._build([{"role": "user", "content": self.XML}])
+        self.assertEqual(body["max_tokens"], 32768)
+
+    def test_keeps_larger_max_tokens(self):
+        body = self._build([{"role": "user", "content": self.XML}], max_tokens=64000)
+        self.assertEqual(body["max_tokens"], 64000)
+
+    def test_markdown_template_and_trailing_reminder(self):
+        body = self._build([
+            {"role": "user", "content": self.MD},
+            {"role": "user", "content": "<system-reminder>2026-01-01</system-reminder>"},
+        ], max_tokens=2048)
+        self.assertEqual(body["max_tokens"], 32768)
+
+    def test_normal_request_untouched(self):
+        body = self._build([{"role": "user", "content": "帮我写段代码"}], max_tokens=4096)
+        self.assertEqual(body["max_tokens"], 4096)
+
+    def test_tool_loop_tail_not_compaction(self):
+        body = self._build([
+            {"role": "user", "content": self.XML},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "type": "function",
+                 "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": "ok"},
+        ], tools=[{"type": "function", "function": {"name": "f"}}], max_tokens=4096)
+        self.assertEqual(body["max_tokens"], 4096)
+
+    def test_history_only_is_not_compaction(self):
+        body = self._build([
+            {"role": "user", "content": "compact the conversation"},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "继续写代码"},
+        ], max_tokens=4096)
+        self.assertEqual(body["max_tokens"], 4096)
+
+    def test_messages_are_not_modified(self):
+        messages = [{"role": "user", "content": self.XML}]
+        body = self._build(messages, max_tokens=1024)
+        self.assertEqual(body["messages"][0]["content"], self.XML)
+
+    def test_disabled_by_zero(self):
+        cfg = dict(self.cfg)
+        cfg["compact_min_max_tokens"] = 0
+        body = rc.build_chat_body(
+            {"model": "raccoon-8c4485", "messages": [{"role": "user", "content": self.XML}],
+             "max_tokens": 4096}, cfg)[0]
+        self.assertEqual(body["max_tokens"], 4096)
+
+    def test_upstream_range_error_clamps_back(self):
+        # 上游回 max_tokens range [1, 4096] 时按 hi 压回，且不二次抬到压缩下限
+        body = {"messages": [{"role": "user", "content": self.XML}], "max_tokens": 32768}
+        self.assertEqual(rc._output_floor(body, self.cfg), 32768)
+        new_body, changed = rc._clamp_max_tokens(body, 1, 4096, rc._output_floor(body, self.cfg))
+        self.assertTrue(changed)
+        self.assertEqual(new_body["max_tokens"], 4096)
+
+
+class CompactGuardTest(unittest.TestCase):
+    """伪压缩幻觉守卫：纯函数 + 帧级守卫 + 请求侧历史脱毒。"""
+
+    HALL = ("<analysis>用户在写代码</analysis>\n"
+            "<summary>## Primary Request and Intent\n写代码\n"
+            "## Current Work: 修 bug\n</summary>")
+
+    @staticmethod
+    def _frame(delta, finish=None, usage=None):
+        payload = {"id": "chatcmpl-x", "object": "chat.completion.chunk",
+                   "created": 1, "model": "m",
+                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        if usage:
+            payload["usage"] = usage
+        return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+    def _run(self, frames):
+        return list(rcg.GuardedStream(iter(frames)))
+
+    def _text(self, frames):
+        content = reasoning = ""
+        for raw in frames:
+            c, r = rcg.frame_text(raw)
+            content += c
+            reasoning += r
+        return content, reasoning
+
+    # ---- 纯函数 ----
+    def test_detects_hallucination(self):
+        self.assertTrue(rcg.is_spontaneous_compaction_hallucination(self.HALL))
+        self.assertTrue(rcg.is_spontaneous_compaction_hallucination(
+            "<analysis>按时间顺序梳理这段对话</analysis>"))
+        self.assertFalse(rcg.is_spontaneous_compaction_hallucination("正常回答"))
+        self.assertFalse(rcg.is_spontaneous_compaction_hallucination(
+            "<analysis>只是分析</analysis>"))
+
+    def test_strip_keeps_summary_body(self):
+        cleaned, analysis = rcg.strip_compaction_hallucination(self.HALL)
+        self.assertNotIn("<analysis>", cleaned)
+        self.assertNotIn("<summary>", cleaned)
+        self.assertIn("Primary Request and Intent", cleaned)
+        self.assertEqual(analysis, "用户在写代码")
+
+    def test_strip_for_history_keeps_progress_only(self):
+        cleaned, _ = rcg.strip_compaction_hallucination(self.HALL, for_history=True)
+        self.assertEqual(cleaned, "Current Work: 修 bug")
+
+    def test_hoist_closed_thinking_only(self):
+        self.assertEqual(rcg.hoist_closed_thinking("<thinking>想</thinking>正文"),
+                         ("想", "正文"))
+        self.assertIsNone(rcg.hoist_closed_thinking("<thinking>没闭合"))
+        self.assertIsNone(rcg.hoist_closed_thinking("正文"))
+
+    def test_prefix_state(self):
+        self.assertEqual(rcg.prefix_state(""), "ambiguous")
+        self.assertEqual(rcg.prefix_state("  <ana"), "ambiguous")
+        self.assertEqual(rcg.prefix_state("<analysis>x"), "analysis")
+        self.assertEqual(rcg.prefix_state("<thinking>x"), "thinking")
+        self.assertEqual(rcg.prefix_state("你好"), "none")
+
+    # ---- 帧级守卫 ----
+    def test_normal_stream_untouched(self):
+        frames = [self._frame({"role": "assistant"}), self._frame({"content": "你好"}),
+                  self._frame({"content": "世界"}, finish="stop"), b"data: [DONE]\n\n"]
+        out = self._run(frames)
+        self.assertEqual(out, frames)
+
+    def test_hallucination_stripped_and_hoisted(self):
+        out = self._run([self._frame({"content": self.HALL}, finish="stop"),
+                         b"data: [DONE]\n\n"])
+        content, reasoning = self._text(out)
+        self.assertNotIn("<analysis>", content)
+        self.assertIn("Primary Request and Intent", content)
+        self.assertEqual(reasoning, "用户在写代码")
+        # 补的正文帧必须排在收尾帧之前
+        self.assertIn(b'"finish_reason": "stop"', out[-2])
+        self.assertIn(b'"content"', out[-3])
+
+    def test_existing_reasoning_not_duplicated(self):
+        out = self._run([self._frame({"reasoning_content": "已有"}),
+                         self._frame({"content": self.HALL}, finish="stop")])
+        content, reasoning = self._text(out)
+        self.assertNotIn("<analysis>", content)
+        self.assertEqual(reasoning, "已有")
+
+    def test_closed_thinking_hoisted(self):
+        out = self._run([self._frame({"content": "<thinking>想</thinking>正文"},
+                                     finish="stop")])
+        content, reasoning = self._text(out)
+        self.assertEqual(content, "正文")
+        self.assertEqual(reasoning, "想")
+
+    def test_unclosed_thinking_not_swallowed(self):
+        out = self._run([self._frame({"content": "<thinking>没闭合"}, finish="stop")])
+        content, _ = self._text(out)
+        self.assertEqual(content, "<thinking>没闭合")
+
+    def test_thinking_kept_when_upstream_has_reasoning(self):
+        out = self._run([self._frame({"reasoning_content": "已有"}),
+                         self._frame({"content": "<thinking>x</thinking>正文"},
+                                     finish="stop")])
+        content, reasoning = self._text(out)
+        self.assertEqual(content, "<thinking>x</thinking>正文")
+        self.assertEqual(reasoning, "已有")
+
+    def test_buffer_cap_passes_through(self):
+        guard = rcg.GuardedStream(
+            iter([self._frame({"content": "<analysis>"}),
+                  self._frame({"content": "x" * 4000}, finish="stop")]),
+            max_buffer=1024)
+        content, _ = self._text(list(guard))
+        self.assertTrue(content.startswith("<analysis>"))
+        self.assertEqual(len(content), len("<analysis>") + 4000)
+
+    def test_guarded_stream_delegates_context_and_attrs(self):
+        class Inner(object):
+            auto_retry = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def __iter__(self):
+                return iter([b"data: [DONE]\n\n"])
+
+        guard = rcg.GuardedStream(Inner())
+        self.assertTrue(guard.auto_retry)
+        with guard as g:
+            self.assertEqual(list(g), [b"data: [DONE]\n\n"])
+
+    # ---- 请求侧历史脱毒 ----
+    def test_history_detox(self):
+        msgs = [{"role": "user", "content": "hi"},
+                {"role": "assistant", "content": self.HALL},
+                {"role": "user", "content": "继续"}]
+        out = rcg.sanitize_history(msgs)
+        self.assertEqual(out[1]["content"], "Current Work: 修 bug")
+        self.assertEqual(out[1]["reasoning_content"], "用户在写代码")
+        self.assertEqual(msgs[1]["content"], self.HALL)  # 原入参不动
+
+    def test_clean_history_is_identical_object(self):
+        msgs = [{"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "正常回答"}]
+        self.assertIs(rcg.sanitize_history(msgs), msgs)
+
+    def test_build_chat_body_detoxes_history(self):
+        tmp = H.new_data_dir("raccoon-guard-")
+        cfg = rc.load_config(tmp.name)
+        body, _ = rc.build_chat_body({
+            "model": "raccoon-8c4485",
+            "messages": [{"role": "user", "content": "hi"},
+                         {"role": "assistant", "content": self.HALL},
+                         {"role": "user", "content": "继续"}],
+        }, cfg)
+        assistant = [m for m in body["messages"] if m.get("role") == "assistant"][0]
+        self.assertNotIn("<analysis>", assistant["content"])
+
+    def test_guard_skipped_for_compaction_request(self):
+        body = {"messages": [{"role": "user", "content": self.HALL}]}
+        self.assertFalse(rc.compact_guard_enabled(body, {"compact_hallucination_guard": True}))
+        self.assertFalse(rc.compact_guard_enabled(
+            {"messages": [{"role": "user", "content": "hi"}]},
+            {"compact_hallucination_guard": False}))
+        self.assertTrue(rc.compact_guard_enabled(
+            {"messages": [{"role": "user", "content": "hi"}]},
+            {"compact_hallucination_guard": True}))
+
+    def test_guard_skipped_when_prompt_asks_for_analysis(self):
+        body = {"messages": [{"role": "user", "content": "请用 <analysis> 标签输出"}]}
+        self.assertFalse(rc.compact_guard_enabled(body, {"compact_hallucination_guard": True}))
+
+    def test_config_default_and_switch(self):
+        tmp = H.new_data_dir("raccoon-guard-cfg-")
+        self.assertTrue(rc.load_config(tmp.name)["compact_hallucination_guard"])
+        self.assertFalse(rc._normalize_config(
+            {"compact_hallucination_guard": False}, tmp.name)["compact_hallucination_guard"])
+
+
+class RejectedClassificationTest(unittest.TestCase):
+    """内容/策略拒答：独立成类，不惩罚账号（niyou 81011 口径的本地版）。"""
+
+    def test_403_rejection_is_rejected(self):
+        for body in ('{"error":{"message":"content blocked by upstream moderation"}}',
+                     '{"error_code":"InferHub.ModelArts.81011.403"}',
+                     '{"message":"内容审核未通过"}',
+                     '{"message":"sensitive content"}'):
+            self.assertEqual(rc._classify_error(403, body), "rejected", body)
+
+    def test_403_without_rejection_stays_session_dead(self):
+        for body in ('{"message":"forbidden"}', '{"message":"token expired"}', ""):
+            self.assertEqual(rc._classify_error(403, body), "session_dead", body)
+
+    def test_401_and_restricted_unchanged(self):
+        self.assertEqual(rc._classify_error(401, '{"message":"unauthorized"}'), "session_dead")
+        self.assertEqual(rc._classify_error(429, '{"code":200109,"message":"临时限制使用"}'),
+                         "restricted")
+
+    def test_400_stays_client(self):
+        # 400 本来就不惩罚账号（release + raise），不改判定
+        self.assertEqual(rc._classify_error(400, '{"message":"content blocked"}'), "client")
+
+    def test_stream_text_rejection(self):
+        self.assertEqual(rc._classify_stream_text('{"code":81011,"message":"content blocked"}'),
+                         "rejected")
+        self.assertEqual(rc._classify_stream_text('{"message":"敏感内容"}'), "rejected")
+        self.assertEqual(rc._classify_stream_text('{"message":"rate limit"}'), "soft_rate")
+
+    def test_raise_uses_fixed_message(self):
+        try:
+            rc._raise_classified("rejected", 403, "SECRET_PROMPT 原文", code="81011")
+        except rc.RaccoonRejected as exc:
+            self.assertNotIn("SECRET_PROMPT", str(exc))
+            self.assertEqual(exc.status, 403)
+            self.assertEqual(exc.code, "81011")
+            self.assertFalse(exc.retryable)
+        else:
+            self.fail("应当抛 RaccoonRejected")
+
+    def test_rejected_is_raccoon_error(self):
+        self.assertTrue(issubclass(rc.RaccoonRejected, rc.RaccoonError))
