@@ -382,8 +382,11 @@ const CFG_FIELDS = [
   ['include_upstream_hidden', '列出上游隐藏模型', 'bool'],
   ['max_concurrent', '单账号并发', 'num'],
   ['min_output_tokens', 'max_tokens 下限', 'num'],
+  ['compact_min_max_tokens', '压缩请求 max_tokens 下限(0=关)', 'num'],
+  ['compact_hallucination_guard', '伪压缩幻觉守卫', 'bool'],
   ['timeout_seconds', '普通请求超时(s)', 'num'],
   ['stream_timeout_seconds', '流式超时(s)', 'num'],
+  ['body_timeout_seconds', '正文超时(s,0=关)', 'num'],
   ['stream_heartbeat_seconds', '流式保活帧(s,0=关)', 'num'],
   ['image_timeout_seconds', '生图超时(s)', 'num'],
   ['image_cost_points', '单张图预估积分(0=不预检)', 'num'],
@@ -402,6 +405,9 @@ const CFG_FIELDS = [
   ['image_limiter_retries', '生图限流重试', 'num'],
   ['image_limiter_wait_seconds', '生图限流等待(s)', 'num'],
   ['image_timeout_retries', '生图超时重试', 'num'],
+  ['alert_webhook_url', '告警 Webhook URL', 'text'],
+  ['alert_webhook_kind', '告警格式(json/feishu/wecom)', 'text'],
+  ['alert_dedup_seconds', '告警去重(s)', 'num'],
   ['client_version', '客户端版本号', 'text'],
   ['callback_base', '回调基址', 'text'],
 ];
@@ -516,7 +522,7 @@ async function loadUsage() {
     const u = r.usage || {};
     return `<tr>
       <td>${esc(fmtTs(r.ts))}</td>
-      <td>${esc(r.kind || '')}${r.stream ? ' · stream' : ''}</td>
+      <td>${esc(r.kind || '')}${r.stream ? ' · stream' : ''}${r.auto_retry ? ' · 自动重试' : ''}</td>
       <td>${esc(r.model || '')}</td>
       <td>${esc(r.account || '')}</td>
       <td>${esc(r.status || '')}</td>

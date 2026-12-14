@@ -155,12 +155,19 @@ CHAT_OPTIONAL_FIELDS = (
 MAX_TOKENS_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 #: 思考吃光额度时把 max_tokens 抬到这个值重试一次。
 ESCALATED_MAX_TOKENS = 8192
+#: 上下文压缩（compaction）请求的最小输出预算（ShourGG v1.2.13 同口径）。
+#: 摘要在客户端给的默认上限处截断会漏出未闭合 <analysis>；配 0 关闭。
+COMPACT_MIN_MAX_TOKENS = 32768
 #: 账号级风控限制（200108/200109）实测 2h33m 仍被拦、3h21m 已恢复。
 RESTRICT_TTL = 7200.0
 RESTRICT_JITTER = 600.0
 #: 生图遇到上游排队限流（200103）时原地等待重试的次数与间隔。
 IMAGE_LIMITER_RETRIES = 3
 IMAGE_LIMITER_WAIT = 2.0
+#: 上游正文超时：流式为首帧后相邻数据空闲上限，非流式是读完正文的总预算。
+BODY_TIMEOUT = 300.0
+#: 封禁/风控告警：同类事件同一账号的去重窗口。
+ALERT_DEDUP = 1800.0
 
 _BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 
@@ -168,6 +175,7 @@ DEFAULTS = {
     "enabled": False,
     "timeout_seconds": 30.0,
     "stream_timeout_seconds": 600.0,
+    "body_timeout_seconds": BODY_TIMEOUT,
     "stream_heartbeat_seconds": 15.0,
     "image_timeout_seconds": 300.0,
     "image_cost_points": 0.0,
@@ -176,6 +184,10 @@ DEFAULTS = {
     "busy_wait_seconds": BUSY_WAIT_SECONDS,
     "client_version": DEFAULT_CLIENT_VERSION,
     "min_output_tokens": 2048,
+    #: 压缩请求的最小输出预算；0 = 关闭。
+    "compact_min_max_tokens": COMPACT_MIN_MAX_TOKENS,
+    #: 伪压缩幻觉守卫（响应侧硬剥离 + 历史脱毒）；默认开。
+    "compact_hallucination_guard": True,
     "strip_temperature": True,
     "include_upstream_hidden": True,
     "images_enabled": True,
@@ -207,6 +219,10 @@ DEFAULTS = {
     "image_limiter_retries": IMAGE_LIMITER_RETRIES,
     "image_limiter_wait_seconds": IMAGE_LIMITER_WAIT,
     "image_timeout_retries": 2,
+    #: 账号级风控/封禁的 webhook 告警（留空关闭）。
+    "alert_webhook_url": "",
+    "alert_webhook_kind": "json",
+    "alert_dedup_seconds": ALERT_DEDUP,
 }
 
 _LOCK = threading.RLock()
@@ -274,12 +290,28 @@ class RaccoonRestricted(RaccoonError):
     """账号级风控限制（200108/200109）：换模型无效，窗口内重试只会加深标记。"""
 
 
+class RaccoonRejected(RaccoonError):
+    """内容 / 策略拒答：请求本身被否，账号完全无辜。
+
+    不惩罚账号（不计 auth_err_count、不冷却）、不重放 prompt、不换号重试；
+    用量行只记固定诊断文案 + 上游 code，避免把被拒内容写进流水。
+    """
+    retryable = False
+
+
 class RaccoonServerError(RaccoonError):
     """上游 5xx 或网关超时。"""
     def __init__(self, message, status=502, account_uid=None, retryable=True):
         super(RaccoonServerError, self).__init__(message, status=status)
         self.account_uid = account_uid
         self.retryable = bool(retryable)
+
+
+class RaccoonTimeout(RaccoonServerError):
+    """上游正文超时：流式首帧后相邻数据空闲、非流式读完正文的总预算。"""
+    def __init__(self, message, status=504, account_uid=None):
+        super(RaccoonTimeout, self).__init__(message, status=status,
+                                             account_uid=account_uid)
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +341,56 @@ def _positive_int(value, default, low, high):
     except (TypeError, ValueError):
         return int(default)
     return min(max(out, int(low)), int(high))
+
+
+def _alert_kind(value):
+    kind = str(value or "").strip().lower()
+    return kind if kind in ("json", "feishu", "wecom") else "json"
+
+
+_ALERT_LOCK = threading.Lock()
+_ALERT_SENT = {}
+
+
+def _alert_webhook(config, event, message, uid=""):
+    """账号级风控/封禁告警：同一事件同一账号在去重窗口内只发一次，异步入队发送。"""
+    cfg = config or {}
+    url = str(cfg.get("alert_webhook_url") or "").strip()
+    if not url:
+        return False
+    key = "%s|%s" % (event, uid or "-")
+    dedup = float(cfg.get("alert_dedup_seconds", ALERT_DEDUP) or 0.0)
+    now = time.time()
+    with _ALERT_LOCK:
+        if dedup > 0.0 and now - float(_ALERT_SENT.get(key, 0.0)) < dedup:
+            return False
+        _ALERT_SENT[key] = now
+        if len(_ALERT_SENT) > 512:
+            for old in list(_ALERT_SENT)[:256]:
+                _ALERT_SENT.pop(old, None)
+    text = "[raccoon2api] %s%s\n%s" % (
+        event, (" uid=" + str(uid)) if uid else "", str(message or "")[:500])
+    if _alert_kind(cfg.get("alert_webhook_kind")) == "feishu":
+        payload = {"msg_type": "text", "content": {"text": text}}
+    elif _alert_kind(cfg.get("alert_webhook_kind")) == "wecom":
+        payload = {"msgtype": "text", "text": {"content": text}}
+    else:
+        payload = {"text": text, "event": event, "uid": str(uid or ""),
+                   "message": str(message or "")[:500]}
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def _post():
+        try:
+            req = urllib.request.Request(
+                url, data=body, method="POST",
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read(4096)
+        except Exception as exc:  # noqa: BLE001
+            log("webhook 告警发送失败：%r" % exc)
+
+    threading.Thread(target=_post, daemon=True).start()
+    return True
 
 
 def _beijing_today(now=None):
@@ -537,6 +619,15 @@ def _normalize_config(raw, accounts_dir):
         min_out_i = 131072
     if min_out_i < -1:
         min_out_i = -1
+    compact_min = raw.get("compact_min_max_tokens", DEFAULTS["compact_min_max_tokens"])
+    try:
+        compact_min_i = int(compact_min)
+    except (TypeError, ValueError):
+        compact_min_i = DEFAULTS["compact_min_max_tokens"]
+    if compact_min_i > 131072:
+        compact_min_i = 131072
+    if compact_min_i < 0:
+        compact_min_i = 0
     return {
         "enabled": raw.get("enabled") is True,
         "timeout_seconds": _positive_float(
@@ -544,6 +635,9 @@ def _normalize_config(raw, accounts_dir):
         "stream_timeout_seconds": _positive_float(
             raw.get("stream_timeout_seconds"),
             DEFAULTS["stream_timeout_seconds"], 1.0, 3600.0),
+        "body_timeout_seconds": _positive_float(
+            raw.get("body_timeout_seconds"),
+            DEFAULTS["body_timeout_seconds"], 0.0, 3600.0),
         "stream_heartbeat_seconds": _positive_float(
             raw.get("stream_heartbeat_seconds"),
             DEFAULTS["stream_heartbeat_seconds"], 0.0, 300.0),
@@ -563,6 +657,9 @@ def _normalize_config(raw, accounts_dir):
             DEFAULTS["busy_wait_seconds"], 0.0, 120.0),
         "client_version": _norm_version(raw.get("client_version")),
         "min_output_tokens": min_out_i,
+        "compact_min_max_tokens": compact_min_i,
+        "compact_hallucination_guard":
+            raw.get("compact_hallucination_guard", True) is not False,
         "strip_temperature": raw.get("strip_temperature", True) is not False,
         "include_upstream_hidden": raw.get("include_upstream_hidden", True) is not False,
         "images_enabled": raw.get("images_enabled", True) is not False,
@@ -611,6 +708,11 @@ def _normalize_config(raw, accounts_dir):
             DEFAULTS["image_limiter_wait_seconds"], 0.0, 30.0),
         "image_timeout_retries": _positive_int(
             raw.get("image_timeout_retries"), DEFAULTS["image_timeout_retries"], 0, 5),
+        "alert_webhook_url": str(raw.get("alert_webhook_url") or "").strip()[:500],
+        "alert_webhook_kind": _alert_kind(raw.get("alert_webhook_kind")),
+        "alert_dedup_seconds": _positive_float(
+            raw.get("alert_dedup_seconds"), DEFAULTS["alert_dedup_seconds"],
+            0.0, 86400.0),
         "accounts_dir": accounts_dir,
     }
 
@@ -1648,6 +1750,8 @@ class RaccoonPool(object):
         acct.last_error = str(message or "")[:200]
         if delay > 0.0:
             acct.restricted_until = max(acct.restricted_until, now + delay)
+        _alert_webhook(self.config, "restricted",
+                       message or "账号级风控限制", uid=acct.uid)
         return delay
 
 
@@ -1737,6 +1841,19 @@ def _session_dead_signal(lower):
     return False
 
 
+def _rejection_signal(lower):
+    """内容 / 策略拒答的措辞：只认明确的审核说法，避免误伤未知 403。"""
+    for sig in ("content blocked", "content moderation", "moderation",
+                "sensitive content", "unsafe content", "prohibited content",
+                "policy violation", "violates policy", "safety policy",
+                "not allowed to generate",
+                "内容审核", "审核未通过", "内容违规", "违规内容", "敏感内容",
+                "涉及敏感", "81011"):
+        if sig in lower:
+            return True
+    return False
+
+
 def _param_error_signal(lower):
     for sig in ("unexpected keyword argument", "unexpected keyword",
                 "invalid parameter", "unsupported parameter",
@@ -1757,6 +1874,9 @@ def _classify_error(status, body_text):
         return "client"
     if _restricted_signal(lower):
         return "restricted"
+    if status == 403 and _rejection_signal(lower) and not _session_dead_signal(lower):
+        # 内容/策略拒答：账号无辜，不能按 session_dead 走「强刷 token + 重放 + 冷却」
+        return "rejected"
     if status in (401, 403):
         return "session_dead"
     if status == 429:
@@ -1786,6 +1906,8 @@ def _classify_stream_text(raw):
         return "busy"
     if _restricted_signal(lower):
         return "restricted"
+    if _rejection_signal(lower) and not _session_dead_signal(lower):
+        return "rejected"
     if _quota_signal(lower):
         return "plan_limit"
     if (_limiter_signal(lower) or "rate limit" in lower
@@ -1824,6 +1946,10 @@ def _error_text(raw):
 
 
 def _raise_classified(kind, status, message, code=None):
+    if kind == "rejected":
+        # 固定诊断文案：不把上游正文（可能含被拒内容）写进异常与用量流水
+        raise RaccoonRejected("上游内容审核拒答（账号未受影响，未重试）",
+                              status=status or 403, code=code)
     if kind == "session_dead":
         raise RaccoonAuthError(message, status=status or 401, code=code)
     if kind == "restricted":
@@ -1893,7 +2019,9 @@ def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="",
         kind = _classify_stream_text(text)
         if kind == "none":
             kind = "client"
-        _raise_classified(kind, 400 if kind == "client" else 502, msg, code=str(biz_code))
+        _raise_classified(
+            kind, {"client": 400, "rejected": 403}.get(kind, 502), msg,
+            code=str(biz_code))
     data = parsed.get("data")
     return data if isinstance(data, dict) else parsed
 
@@ -3080,6 +3208,177 @@ def _fold_max_tokens(body):
     return folded
 
 
+#: 独立压缩指令（无工具时才算）与「<analysis>/<summary> 模板」的判定锚点。
+_COMPACT_PHRASES = (
+    "performing a compaction",
+    "compact the conversation",
+    "compact this conversation",
+    "detailed summary of the conversation so far",
+    "summarize the conversation so far",
+)
+_COMPACT_ANCHORS = (
+    "conversation so far",
+    "chronologically",
+    "compaction",
+    "detailed summary",
+    "wrap your analysis",
+)
+
+
+def _msg_text(msg):
+    """提取单条消息里的纯文本（content 字符串或 text / input_text 分块）。"""
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("type") in ("text", "input_text"):
+                txt = part.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "\n".join(parts)
+    return ""
+
+
+def _has_md_compact_headers(low):
+    return ("## primary request and intent" in low
+            and "## key technical concepts" in low)
+
+
+def _is_compaction_request(body):
+    """识别客户端上下文压缩（compaction）请求。
+
+    只看 system/developer 提示词与最后一条 agent 消息之后的尾部连续 user 消息，
+    不扫早期历史与 tool 消息，避免压缩完成后的正常轮次、以及末尾是 tool 的
+    正常工具循环被误判。
+    """
+    body = body or {}
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    has_tools = bool(body.get("tools"))
+    sys_parts = []
+    last_user_idx = -1
+    last_agent_idx = -1
+    for idx, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role in ("system", "developer"):
+            sys_parts.append(_msg_text(m))
+        elif role == "user":
+            last_user_idx = idx
+        elif role in ("assistant", "tool", "function"):
+            last_agent_idx = idx
+    sys_low = "\n".join(sys_parts).lower()
+    trailing_low = "\n".join(
+        _msg_text(m) for idx, m in enumerate(msgs)
+        if idx > last_agent_idx and isinstance(m, dict) and m.get("role") == "user"
+    ).lower()
+
+    # 1) system / developer 提示词里的压缩指令
+    if not has_tools and (
+        ("<analysis>" in sys_low and "<summary>" in sys_low)
+        or _has_md_compact_headers(sys_low)
+        or any(p in sys_low for p in _COMPACT_PHRASES)
+    ):
+        return True
+    if has_tools and last_user_idx > last_agent_idx and (
+        ("<analysis>" in sys_low and "<summary>" in sys_low
+         and any(a in sys_low for a in _COMPACT_ANCHORS))
+        or _has_md_compact_headers(sys_low)
+    ):
+        return True
+
+    # 2) 尾部连续 user 消息（兼容压缩指令后紧跟 <system-reminder> 附言）
+    if trailing_low:
+        if ("<analysis>" in trailing_low and "<summary>" in trailing_low
+                and any(a in trailing_low for a in _COMPACT_ANCHORS)):
+            return True
+        if _has_md_compact_headers(trailing_low):
+            return True
+        if not has_tools and any(p in trailing_low for p in _COMPACT_PHRASES):
+            return True
+    return False
+
+
+def _compaction_floor(body, cfg):
+    """压缩请求的最小输出预算；非压缩请求或开关关闭时返回 0。"""
+    raw = (cfg or {}).get("compact_min_max_tokens", COMPACT_MIN_MAX_TOKENS)
+    try:
+        floor = int(raw)
+    except (TypeError, ValueError):
+        floor = COMPACT_MIN_MAX_TOKENS
+    if isinstance(raw, bool) or floor <= 0:
+        return 0
+    return floor if _is_compaction_request(body) else 0
+
+
+def _request_mentions_analysis_tag(body):
+    """system/developer 或尾部 user 显式要求 <analysis> 标签时，幻觉守卫要跳过。"""
+    body = body or {}
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    last_agent_idx = -1
+    for idx, m in enumerate(msgs):
+        if isinstance(m, dict) and m.get("role") in ("assistant", "tool", "function"):
+            last_agent_idx = idx
+    sys_low = "\n".join(
+        _msg_text(m) for m in msgs
+        if isinstance(m, dict) and m.get("role") in ("system", "developer")
+    ).lower()
+    trailing_low = "\n".join(
+        _msg_text(m) for idx, m in enumerate(msgs)
+        if idx > last_agent_idx and isinstance(m, dict) and m.get("role") == "user"
+    ).lower()
+    return ("<analysis>" in sys_low or "</analysis>" in sys_low
+            or "<analysis>" in trailing_low or "</analysis>" in trailing_low)
+
+
+def compact_guard_enabled(body, cfg):
+    """伪压缩幻觉守卫是否对该请求生效（压缩请求 / 显式要 <analysis> 的一律跳过）。"""
+    if not (cfg or {}).get("compact_hallucination_guard", True):
+        return False
+    return not (_is_compaction_request(body) or _request_mentions_analysis_tag(body))
+
+
+def _output_floor(body, cfg):
+    """max_tokens 的下限：压缩请求用压缩预算，其余回落常规下限。"""
+    compact = _compaction_floor(body, cfg)
+    if compact:
+        return compact
+    try:
+        return int((cfg or {}).get("min_output_tokens", 2048))
+    except (TypeError, ValueError):
+        return 2048
+
+
+def _apply_compaction_floor(body, cfg):
+    """压缩请求只调大输出上限；绝不修改 messages / system / tools。"""
+    target = _compaction_floor(body, cfg)
+    if not target:
+        return False
+    changed = False
+    for key in MAX_TOKENS_KEYS:
+        if key not in body:
+            continue
+        cur = body.get(key)
+        if (isinstance(cur, (int, float)) and not isinstance(cur, bool)
+                and 0 < cur < target):
+            body[key] = target
+            changed = True
+    if not any(k in body for k in MAX_TOKENS_KEYS):
+        body["max_tokens"] = target
+        changed = True
+    return changed
+
+
 def _apply_field_allowlist(body, cfg=None):
     """丢弃白名单外的顶层字段（上游对未知字段回 500 而不是 400）。"""
     extra = ()
@@ -3171,6 +3470,9 @@ def build_chat_body(payload, config=None):
         msgs, _ = repack_tool_result_blocks(msgs)
         msgs, _ = cleanup_orphan_tool_calls(msgs)
         body["messages"] = strip_replay_boundaries(msgs)
+        if compact_guard_enabled(body, cfg):
+            from raccoon_compact_guard import sanitize_history
+            body["messages"] = sanitize_history(body["messages"])
     normalize_tools(body)
     _normalize_tool_choice(body)
     normalize_stop(body)
@@ -3180,6 +3482,7 @@ def build_chat_body(payload, config=None):
             if key in body and isinstance(body[key], (int, float)) and not isinstance(body[key], bool):
                 if float(body[key]) < floor:
                     body[key] = floor
+    _apply_compaction_floor(body, cfg)
     _apply_field_allowlist(body, cfg)
     return body, turn_title
 
@@ -3430,9 +3733,17 @@ class RaccoonStream(object):
             if isinstance(payload.get("error"), dict):
                 err = payload["error"]
                 msg = str(err.get("message") or text)[:300]
+                if _rejection_signal(msg.lower()) and not _session_dead_signal(msg.lower()):
+                    raise RaccoonRejected(
+                        "上游内容审核拒答（账号未受影响，未重试）", status=403,
+                        code=str(err.get("code") or err.get("type") or "") or None)
                 raise RaccoonUpstreamError(msg, status=502)
             if payload.get("code") not in (None, "", 0, "0"):
                 msg = str(payload.get("message") or payload.get("msg") or text)[:300]
+                if _rejection_signal(msg.lower()) and not _session_dead_signal(msg.lower()):
+                    raise RaccoonRejected(
+                        "上游内容审核拒答（账号未受影响，未重试）", status=403,
+                        code=str(payload.get("code")))
                 raise RaccoonUpstreamError(msg, status=502, code=str(payload.get("code")))
             usage = payload.get("usage")
             if isinstance(usage, dict):
@@ -3567,7 +3878,10 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
         if safe_title:
             headers["X-RACCOON-Title"] = safe_title
     raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    timeout = float(cfg.get("stream_timeout_seconds", 600.0))
+    #: 正文超时优先（流式=首帧后的相邻数据空闲）；配 0 时回落到流式总超时。
+    body_timeout = float(cfg.get("body_timeout_seconds", BODY_TIMEOUT) or 0.0)
+    timeout = body_timeout if body_timeout > 0.0 else float(
+        cfg.get("stream_timeout_seconds", 600.0))
     req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
     try:
         resp = _opener(getattr(acct, "proxy", "")).open(req, timeout=timeout)
@@ -3600,13 +3914,23 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
             kind = _classify_stream_text(raw_str)
             if kind == "none":
                 kind = "server"
-            _raise_classified(kind, 429 if kind in ("plan_limit", "soft_rate") else 502,
-                              _error_text(raw_str.encode("utf-8")))
+            _raise_classified(
+                kind,
+                403 if kind == "rejected" else (
+                    429 if kind in ("plan_limit", "soft_rate") else 502),
+                _error_text(raw_str.encode("utf-8")))
         if wrapped is None:
             raise RaccoonServerError("上游非流式响应无法解析", status=502)
         return RaccoonStream(wrapped, requested_model, acct, acct.pool)
 
-    peeked, first_obj, is_done = _peek_first_sse_frame(resp)
+    try:
+        peeked, first_obj, is_done = _peek_first_sse_frame(resp)
+    except (socket.timeout, TimeoutError) as exc:
+        try:
+            resp.close()
+        except Exception:
+            pass
+        raise RaccoonTimeout("上游首帧超时：%s" % exc)
     if not peeked and not first_obj and not is_done:
         try:
             resp.close()
@@ -3623,8 +3947,9 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
             kind = _classify_stream_text(raw_str)
             if kind == "none":
                 kind = "server"
-            status = 429 if kind in ("plan_limit", "soft_rate") else (
-                401 if kind == "session_dead" else 502)
+            status = 403 if kind == "rejected" else (
+                429 if kind in ("plan_limit", "soft_rate") else (
+                    401 if kind == "session_dead" else 502))
             _raise_classified(kind, status, _error_text(raw_str.encode("utf-8")))
     raw = _HeartbeatRaw(
         _ReplayRaw(peeked, resp),
@@ -3641,11 +3966,12 @@ def _rate_retry_backoff(attempt):
     return delay
 
 
-def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=""):
+def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title="",
+              exclude_accounts=None):
     pool = pool_for(config["accounts_dir"])
     requested_model = str(body.get("model") or DEFAULT_MODEL)
     session_id, turn_id = _session_identity(session_key)
-    exclude = set()
+    exclude = set(exclude_accounts or ())
     last_error = None
     wait_budget = float(config.get("busy_wait_seconds", BUSY_WAIT_SECONDS))
     wait_deadline = time.time() + wait_budget
@@ -3673,6 +3999,7 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             _ensure_token(acct, config)
             clamped_once = False
             auth_retried = False
+            timeout_retried = False
             while True:
                 try:
                     stream = _client_chat_once(
@@ -3682,12 +4009,18 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
                     acct.mark_model_usable(requested_model)
                     if session_key:
                         pool.bind_session(session_key, acct.uid)
+                    if timeout_retried:
+                        # 让用量记录能标出「上游中断自动重试」（niyou #103）
+                        try:
+                            stream.auto_retry = True
+                        except Exception:  # noqa: BLE001
+                            pass
                     return stream, acct, requested_model
                 except RaccoonBadRequest as exc:
                     lo, hi = _max_tokens_range_from_error(str(exc))
                     if (not clamped_once) and (lo or hi):
                         new_body, changed = _clamp_max_tokens(
-                            req_body, lo, hi, config.get("min_output_tokens", 2048))
+                            req_body, lo, hi, _output_floor(req_body, config))
                         if changed:
                             req_body = new_body
                             clamped_once = True
@@ -3699,7 +4032,17 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
                         _ensure_token(acct, config, force=True)
                         continue
                     raise
+                except RaccoonTimeout:
+                    # 无正文超时：同账号同模型先重开一次，仍超时再交给外层换号
+                    if not timeout_retried:
+                        timeout_retried = True
+                        continue
+                    raise
         except RaccoonBadRequest:
+            pool.release(acct)
+            raise
+        except RaccoonRejected:
+            # 内容/策略拒答：账号无辜，直接回客户端，不冷却、不换号、不重放
             pool.release(acct)
             raise
         except RaccoonAuthError as exc:
@@ -3978,6 +4321,9 @@ def _post_image(config, path, raw_body, content_type, turn_title="", allowed_acc
         except RaccoonBadRequest:
             pool.release(acct)
             raise
+        except RaccoonRejected:
+            pool.release(acct)
+            raise
         except RaccoonAuthError as exc:
             pool.note_auth_failure(acct, str(exc))
             pool.release(acct)
@@ -4163,8 +4509,9 @@ def _check_daily_grant(items):
         if not isinstance(row, dict) or row.get("biz_type") != "daily_grant":
             continue
         ever_ok = True
-        grant_at = str(row.get("grant_at") or row.get("created_at") or "")
-        if len(grant_at) >= 10 and grant_at[:10] == today:
+        # created_at 才是发放时刻；grant_at 是账期零点（另一项目的 E-041 实测）。
+        stamp = str(row.get("created_at") or row.get("grant_at") or "")
+        if len(stamp) >= 10 and stamp[:10] == today:
             today_ok = True
     return today_ok, ever_ok
 

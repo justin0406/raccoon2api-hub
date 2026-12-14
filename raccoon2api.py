@@ -45,6 +45,7 @@ import http.server
 import json
 import os
 import secrets
+import socket
 import socketserver
 import sys
 import threading
@@ -53,11 +54,19 @@ import urllib.parse
 
 import raccoon_anthropic as ra
 import raccoon_client as rc
+import raccoon_compact_guard as rcg
 import raccoon_loopguard
 import raccoon_media
 import raccoon_settings
 
 VERSION = "1.0.0"
+
+
+def guard_stream(stream, body, cfg):
+    """伪压缩幻觉守卫：只对非压缩请求包一层帧级守卫，其余原样返回。"""
+    if not rc.compact_guard_enabled(body, cfg):
+        return stream
+    return rcg.GuardedStream(stream)
 
 # ---------------------------------------------------------------------------
 # 运行时配置
@@ -281,7 +290,7 @@ def session_key_for(payload, headers):
 # 非流式聚合
 # ---------------------------------------------------------------------------
 
-def aggregate_stream(stream, model):
+def aggregate_stream(stream, model, deadline=None):
     """把 RaccoonStream 的 OpenAI chunk 帧聚合成一条 chat.completion。"""
     content, reasoning = [], []
     tool_calls = {}
@@ -290,6 +299,8 @@ def aggregate_stream(stream, model):
     created = int(time.time())
     chunk_id = "chatcmpl-raccoon"
     for raw in stream:
+        if deadline is not None and time.time() > deadline:
+            raise rc.RaccoonTimeout("上游正文超时（读完正文的总预算已用尽）")
         for line in (raw or b"").split(b"\n"):
             line = line.strip()
             if not line.startswith(b"data:"):
@@ -718,6 +729,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _raccoon_error(self, exc):
         if isinstance(exc, rc.RaccoonBadRequest):
             status, err_type = 400, "invalid_request_error"
+        elif isinstance(exc, rc.RaccoonRejected):
+            # 内容/策略拒答：账号无辜，透传 403，别让客户端当成网关故障重试
+            status, err_type = 403, "invalid_request_error"
+        elif isinstance(exc, rc.RaccoonTimeout):
+            status, err_type = 504, "server_error"
         elif isinstance(exc, rc.RaccoonRestricted):
             # 账号级风控：换模型无效、窗口内重试只会加深标记，不透传 Retry-After
             status, err_type = 429, "rate_limit_error"
@@ -818,6 +834,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body, turn_title = rc.build_chat_body(payload, cfg)
             stream, account, served_model = rc.open_chat(
                 cfg, body, session_key, turn_title=turn_title)
+            stream = guard_stream(stream, body, cfg)
         except rc.RaccoonError as exc:
             _leave_chat()
             record_usage({"ts": int(started), "kind": "chat", "model": model,
@@ -863,27 +880,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
         saw_content = False
         finish = ""
         escalated = False
+        auto_retry = bool(getattr(stream, "auto_retry", False))
+        attempts = 0
         try:
-            with stream:
-                for frame in stream:
-                    if frame.startswith(b":"):
-                        # 保活注释帧（_HeartbeatRaw 补的），原样转发给下游
-                        self.wfile.write(frame)
-                        self.wfile.flush()
-                        continue
-                    content, reasoning, fin, usage = scan_frame(frame)
-                    if usage:
-                        usage_box.update(usage)
-                    if fin:
-                        finish = fin
-                    if content:
-                        saw_content = True
-                    if guard is not None and (content or reasoning):
-                        if guard.feed(content) or guard.feed(reasoning):
-                            raise rc.RaccoonServerError(
-                                "上游输出出现复读，已中止（loop guard）", status=502)
-                    self.wfile.write(frame)
-                    self.wfile.flush()
+            while True:
+                try:
+                    with stream:
+                        for frame in stream:
+                            if frame.startswith(b":"):
+                                # 保活注释帧（_HeartbeatRaw 补的），原样转发给下游
+                                self.wfile.write(frame)
+                                self.wfile.flush()
+                                continue
+                            content, reasoning, fin, usage = scan_frame(frame)
+                            if usage:
+                                usage_box.update(usage)
+                            if fin:
+                                finish = fin
+                            if content:
+                                saw_content = True
+                            if guard is not None and (content or reasoning):
+                                if guard.feed(content) or guard.feed(reasoning):
+                                    raise rc.RaccoonServerError(
+                                        "上游输出出现复读，已中止（loop guard）",
+                                        status=502)
+                            self.wfile.write(frame)
+                            self.wfile.flush()
+                    break
+                except (socket.timeout, TimeoutError) as exc:
+                    # 无正文超时才重开：已经给客户端吐过内容就没法原地重来
+                    if saw_content or attempts >= 2:
+                        raise rc.RaccoonTimeout(
+                            "上游正文超时（已重试 %d 次）：%s" % (attempts, exc),
+                            account_uid=getattr(account, "uid", None))
+                    attempts += 1
+                    auto_retry = True
+                    stream, account, model = self._reopen_chat(ctx, account, attempts)
+                    guard = new_guard(cfg)
             if (not saw_content and finish == "length" and not escalated
                     and cfg.get("reasoning_escalation", True)):
                 # 思考吃光额度：正文空 + finish=length，抬额度重试一次
@@ -900,9 +933,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
                           "account": getattr(account, "uid", ""), "stream": True,
                           "status": status, "error": error,
-                          "escalated": escalated,
+                          "escalated": escalated, "auto_retry": auto_retry,
                           "elapsed_ms": int((time.time() - ctx["started"]) * 1000),
                           "usage": usage_box})
+
+    def _reopen_chat(self, ctx, account, attempt):
+        """正文超时重开：第 1 次同账号同模型，第 2 次换账号同模型。"""
+        cfg = ctx["cfg"]
+        uid = getattr(account, "uid", "")
+        if attempt == 1 and uid:
+            try:
+                stream, acct, model = rc.open_chat(
+                    cfg, ctx["body"], ctx["session_key"],
+                    allowed_accounts=[uid], turn_title=ctx["turn_title"])
+                return guard_stream(stream, ctx["body"], cfg), acct, model
+            except rc.RaccoonError:
+                pass
+        stream, acct, model = rc.open_chat(
+            cfg, ctx["body"], ctx["session_key"],
+            exclude_accounts=[uid] if uid else None,
+            turn_title=ctx["turn_title"])
+        return guard_stream(stream, ctx["body"], cfg), acct, model
 
     def _retry_stream(self, ctx, model, guard):
         """抬额度重试：丢弃重试流里的 reasoning（客户端已经看过第一轮思考）。"""
@@ -911,6 +962,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stream2, _acct2, _model2 = rc.open_chat(
                 cfg, escalated_body(ctx["body"]), ctx["session_key"],
                 turn_title=ctx["turn_title"])
+            stream2 = guard_stream(stream2, ctx["body"], cfg)
         except rc.RaccoonError as exc:
             self._write_stream_error(exc)
             return
@@ -942,9 +994,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cfg = ctx["cfg"]
         guard = new_guard(cfg)
         escalated = False
+        auto_retry = bool(getattr(stream, "auto_retry", False))
+        attempts = 0
+        budget = float(cfg.get("body_timeout_seconds") or 0.0)
         try:
-            with stream:
-                result = aggregate_stream(stream, model)
+            while True:
+                try:
+                    deadline = (time.time() + budget) if budget > 0.0 else None
+                    with stream:
+                        result = aggregate_stream(stream, model, deadline=deadline)
+                    break
+                except (socket.timeout, TimeoutError) as exc:
+                    if attempts >= 2:
+                        raise rc.RaccoonTimeout(
+                            "上游正文超时（已重试 %d 次）：%s" % (attempts, exc),
+                            account_uid=getattr(account, "uid", None))
+                    attempts += 1
+                    auto_retry = True
+                    stream, account, model = self._reopen_chat(ctx, account, attempts)
+                    guard = new_guard(cfg)
             choice = result["choices"][0]
             message = choice.get("message") or {}
             text = message.get("content") or ""
@@ -958,6 +1026,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 stream2, account, _model2 = rc.open_chat(
                     cfg, escalated_body(ctx["body"]), ctx["session_key"],
                     turn_title=ctx["turn_title"])
+                stream2 = guard_stream(stream2, ctx["body"], cfg)
                 with stream2:
                     result = aggregate_stream(stream2, model)
                 choice = result["choices"][0]
@@ -977,14 +1046,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                           "account": getattr(account, "uid", ""), "stream": False,
                           "status": getattr(exc, "status", 502) or 502,
                           "error": str(exc)[:200],
-                          "escalated": escalated,
+                          "escalated": escalated, "auto_retry": auto_retry,
                           "elapsed_ms": int((time.time() - ctx["started"]) * 1000)})
             return self._raccoon_error(exc)
         finally:
             _leave_chat()
         record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
                       "account": getattr(account, "uid", ""), "stream": False,
-                      "status": 200, "escalated": escalated,
+                      "status": 200, "escalated": escalated, "auto_retry": auto_retry,
                       "elapsed_ms": int((time.time() - ctx["started"]) * 1000),
                       "usage": result.get("usage") or {}})
         return self._json(200, result, self._cors_headers())
@@ -1015,6 +1084,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body, turn_title = rc.build_chat_body(chat_payload, cfg)
             stream, account, served_model = rc.open_chat(
                 cfg, body, session_key, turn_title=turn_title)
+            stream = guard_stream(stream, body, cfg)
         except rc.RaccoonError as exc:
             _leave_chat()
             record_usage({"ts": int(started), "kind": "messages", "model": model,

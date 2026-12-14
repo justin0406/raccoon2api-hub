@@ -677,3 +677,109 @@ class DesktopImportGateTest(GatewayBase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class BodyTimeoutRetryTest(GatewayBase):
+    """正文超时（niyou #103）：首帧前静默先同账号重开一次，仍失败才换号。"""
+
+    def test_stream_reopens_when_no_content_before_body_timeout(self):
+        H.enable(self.data_dir, body_timeout_seconds=0.4, stream_heartbeat_seconds=0)
+        rc.invalidate_pool()
+        self.state.stall_before_first = 1.0
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        self.assertEqual(H.stream_text(H.sse_frames(raw)), self.state.chat_text)
+        self.assertEqual(len(self.chat_requests()), 2,
+                         "首帧超时后应同账号重开一次（第二次上游请求）")
+        rows = []
+        usage_path = os.path.join(self.data_dir, "usage.jsonl")
+        if os.path.exists(usage_path):
+            with open(usage_path, encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertTrue(rows and rows[-1].get("auto_retry"), rows[-1] if rows else None)
+
+    def test_nonstream_retries_within_body_budget(self):
+        H.enable(self.data_dir, body_timeout_seconds=0.4)
+        rc.invalidate_pool()
+        self.state.stall_before_first = 1.0
+        status, _h, data = H.call_json(self.base, "POST", "/v1/chat/completions",
+                                       body=dict(CHAT, stream=False))
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], self.state.chat_text)
+
+
+class CompactGuardGatewayTest(GatewayBase):
+    """伪压缩幻觉守卫端到端：OpenAI 流式/非流式 + Anthropic。"""
+
+    HALL = ("<analysis>用户在写代码</analysis>\n"
+            "<summary>## Primary Request and Intent\n写代码\n"
+            "## Current Work: 修 bug\n</summary>")
+
+    def setUp(self):
+        super().setUp()
+        self.state.chat_text = self.HALL
+
+    def test_nonstream_strips_analysis(self):
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        message = data["choices"][0]["message"]
+        self.assertNotIn("<analysis>", message["content"])
+        self.assertNotIn("<summary>", message["content"])
+        self.assertIn("Primary Request and Intent", message["content"])
+
+    def test_stream_strips_analysis(self):
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        text = H.stream_text(H.sse_frames(raw))
+        self.assertNotIn("<analysis>", text)
+        self.assertIn("Primary Request and Intent", text)
+
+    def test_anthropic_nonstream_strips_analysis(self):
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body={
+            "model": "raccoon-8c4485", "max_tokens": 128,
+            "messages": [{"role": "user", "content": "你好"}]})
+        self.assertEqual(status, 200)
+        texts = "".join(b["text"] for b in data["content"] if b["type"] == "text")
+        self.assertNotIn("<analysis>", texts)
+        self.assertIn("Primary Request and Intent", texts)
+
+    def test_normal_answer_untouched(self):
+        self.state.chat_text = "你好，我是小浣熊。"
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], "你好，我是小浣熊。")
+
+    def test_guard_off_keeps_raw(self):
+        rc.save_config(self.data_dir, {"compact_hallucination_guard": False})
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        self.assertIn("<analysis>", data["choices"][0]["message"]["content"])
+
+
+class RejectedGatewayTest(GatewayBase):
+    """内容/策略拒答：403 回客户端，账号不受任何惩罚，不重放。"""
+
+    BODY = {"error": {"message": "content blocked by upstream moderation",
+                      "code": "81011"}}
+
+    def test_rejection_does_not_penalize_account(self):
+        self.state.chat_http_error = (403, self.BODY)
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 403)
+        self.assertNotIn("你好", json.dumps(data, ensure_ascii=False))
+        acct = self.pool().accounts[0]
+        self.assertEqual(acct.auth_err_count, 0)
+        self.assertEqual(acct.err_count, 0)
+        self.assertEqual(acct.cool_until, 0.0)
+        self.assertFalse(acct.needs_relogin)
+        self.assertEqual(len(self.chat_requests()), 1)
+
+    def test_rejection_on_anthropic_face(self):
+        self.state.chat_http_error = (403, self.BODY)
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body={
+            "model": "raccoon-8c4485", "max_tokens": 128,
+            "messages": [{"role": "user", "content": "你好"}]})
+        self.assertEqual(status, 403)
+        self.assertEqual(len(self.chat_requests()), 1)
