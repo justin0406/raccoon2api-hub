@@ -107,12 +107,15 @@ DEFAULT_CLIENT_VERSION = "v1.1.0"
 CLIENT_NAME = "@raccoon/office-desktop"
 CLIENT_PLATFORM = "desktop-windows-x64"
 CLIENT_CHANNEL = "official"
-#: 出站 UA 不带身份特征——上游按 UA 反查反代已是常规手段（ShourGG v1.2.7 同策略）。
+#: 出站 UA 与请求头自称的桌面端人设保持一致（`x-client-platform: desktop-windows-x64`）。
+#: niyou 64d5d2a（#122/#111）同款：自报网关家门、或与人设矛盾的 UA，是 200109
+#: 「非官方客户端」排查里最可疑的自识别信号（作者声明不等于唯一成因）。
 #: 需要自报家门时用 WB_RACCOON_USER_AGENT 覆盖。
 USER_AGENT = (os.environ.get("WB_RACCOON_USER_AGENT")
-              or "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+              or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                  "AppleWebKit/537.36 (KHTML, like Gecko) "
-                 "Chrome/131.0.0.0 Safari/537.36")
+                 "RaccoonDesktop/1.1.0 Chrome/130.0.6723.118 "
+                 "Electron/33.2.0 Safari/537.36")
 
 #: 续期返回的票短于 5 分钟即判定为 30 天 IAM 会话到顶（防止续期风暴）。
 SESSION_CAP_WINDOW = 300.0
@@ -145,7 +148,13 @@ IMAGE_BODY_LIMIT = 64 * 1024 * 1024
 CHAT_FIELD_ALLOWLIST = (
     "model", "messages", "stream", "stream_options", "max_tokens",
     "tools", "tool_choice", "stop", "extra_body", "top_p",
+    "raccoon_thinking_level",
 )
+#: 上游原生思考档位（rsfree 70ec873 实测：顶层 `raccoon_thinking_level` 才生效，
+#: `raccoon_thinking` 无效；目录 `params.raccoon_thinking` 声明 supported /
+#: display_levels / default_level）。只在客户端显式传时放行，不做默认注入；
+#: v1 非流式实测无效，只对流式（v2）有意义。
+RACCOON_THINKING_LEVELS = ("off", "level_1", "level_2", "level_3", "level_4", "level_5")
 #: 客户端常带、但上游是否接受未实测的字段；默认不发，可在配置 chat_extra_fields 里放行。
 CHAT_OPTIONAL_FIELDS = (
     "top_k", "presence_penalty", "frequency_penalty", "n", "seed",
@@ -158,8 +167,9 @@ ESCALATED_MAX_TOKENS = 8192
 #: 上下文压缩（compaction）请求的最小输出预算（ShourGG v1.2.13 同口径）。
 #: 摘要在客户端给的默认上限处截断会漏出未闭合 <analysis>；配 0 关闭。
 COMPACT_MIN_MAX_TOKENS = 32768
-#: 账号级风控限制（200108/200109）实测 2h33m 仍被拦、3h21m 已恢复。
-RESTRICT_TTL = 7200.0
+#: 账号级风控限制（200108/200109）：本地实测 2h33m 仍被拦、3h21m 已恢复；
+#: rsfree 2026-12-15 实测约 7h 才自动解、锁期内重试可能加重标记 → 停放 4h。
+RESTRICT_TTL = 14400.0
 RESTRICT_JITTER = 600.0
 #: 生图遇到上游排队限流（200103）时原地等待重试的次数与间隔。
 IMAGE_LIMITER_RETRIES = 3
@@ -3392,6 +3402,14 @@ def _apply_field_allowlist(body, cfg=None):
     dropped = [key for key in list(body) if key not in allowed]
     for key in dropped:
         body.pop(key, None)
+    if "raccoon_thinking_level" in body:
+        level = body.get("raccoon_thinking_level")
+        if isinstance(level, str) and level.strip() in RACCOON_THINKING_LEVELS:
+            body["raccoon_thinking_level"] = level.strip()
+        else:
+            # 档位值不在上游集合里：本地丢字段，不把 400 甩给上游。
+            body.pop("raccoon_thinking_level", None)
+            dropped.append("raccoon_thinking_level")
     if dropped:
         log("出站字段已按白名单丢弃：%s" % ", ".join(sorted(dropped)))
     return dropped
