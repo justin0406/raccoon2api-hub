@@ -202,6 +202,7 @@ tests/                测试套件与假上游
 | 出站 UA 去特征化 | ShourGG（v1.2.7） | 默认标准 Chrome UA，`WB_RACCOON_USER_AGENT` 可覆盖 |
 | 代理槽支持 SOCKS5 / SOCKS5H | niyou（`574c901` / #99，纯标准库 RFC 1928/1929） | `raccoon_socks5.py` + `_opener`，`socks5://` / `socks5h://` 含账号密码与远端 DNS |
 | 账号级治理字段 | niyou（v2.5.3） | `group` / `weight`(1..100，乘进选号权重) / `reserve_credits`（触线停派） / `disabled_models`（模型级禁用），随 `state.json` 落盘，面板行内可改，导入 JSON 也认 |
+| 非流式走同源 `/llm/v1` | rsfree（`41afa37`，2026-12-15 实测；本机复验） | `_chat_url`：请求体 `stream != true` 且基址以 `/v2` 结尾时改打 `/llm/v1/chat/completions`（绕开 v2 的 200109 锁、不扣积分）；v1 的 SSE 是坏的，流式仍走 v2；非 `/v2` 基址不猜路径 |
 | 正文超时两段重试 | niyou（`#103` / `1c9d57eb3`） | `body_timeout_seconds` + `_reopen_chat`（先同号再换号）+ usage `auto_retry`；流式只在「还没吐过正文」时重开 |
 | 封禁/风控 webhook 告警 | jushenzhidao（`f0b2eeaf`，封号长退避 + 告警） | `alert_webhook_url` / `_kind` / `_dedup_seconds`，按 uid+事件去重，异步发送不阻塞请求 |
 | 签到判据以流水为准 | xiuchuan666（`b10fc1a8` / E-041） | `_check_daily_grant` 改看 `created_at`（`grant_at` 是账期零点）；`granted:false` 双义，需回查 `type=income` 流水才定案 |
@@ -209,7 +210,7 @@ tests/                测试套件与假上游
 明确**没有**照搬的：
 
 - 共享官方客户端的 refresh_token（refresh 是单次语义，会互相顶掉）→ 桌面端导入账号默认不续期。
-- 把 v1 当主通道（BlackTor 与 ShourGG 结论相反，风控随时间变化）→ 走 v2，不写死降级。
+- 把 v1 当主通道（BlackTor 与 ShourGG 结论相反，风控随时间变化）→ 只对非流式切 v1，流式仍走 v2。
 - 硬编码 vision 黑名单（三份实测互相矛盾）→ 不写死任何一边。
 - 内容审核误报恢复阶梯（ShourGG）→ 破坏性层级会改语义，暂不做。
 - 进程内 httpx transport（ShourGG）→ 坚持零依赖标准库。

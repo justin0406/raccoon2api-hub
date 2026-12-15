@@ -54,10 +54,27 @@ class GatewayBase(unittest.TestCase):
 
     def chat_requests(self):
         return [r for r in self.state.requests
-                if r[0] == "POST" and r[1].startswith("/api/web/llm/v2/chat/completions")]
+                if r[0] == "POST" and (
+                    r[1].startswith("/api/web/llm/v2/chat/completions")
+                    or r[1].startswith("/api/web/llm/v1/chat/completions"))]
 
 
 class BasicTest(GatewayBase):
+    def test_nonstream_chat_routes_to_v1(self):
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.state.last_chat_path,
+                         "/api/web/llm/v1/chat/completions")
+        self.assertEqual(data["choices"][0]["message"]["content"], self.state.chat_text)
+
+    def test_stream_chat_stays_on_v2(self):
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.state.last_chat_path,
+                         "/api/web/llm/v2/chat/completions")
+        self.assertEqual(H.stream_text(H.sse_frames(raw)), self.state.chat_text)
+
     def test_health(self):
         status, _h, data = H.call_json(self.base, "GET", "/health")
         self.assertEqual(status, 200)

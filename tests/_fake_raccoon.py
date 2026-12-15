@@ -69,6 +69,7 @@ class FakeRaccoonState(object):
         self.requests = []
         self.last_headers = None
         self.last_chat_headers = None
+        self.last_chat_path = ""
         self.last_body = None
         self.last_raw_body = b""
 
@@ -398,8 +399,10 @@ def _make_handler(state):
                 })
                 return
 
-            if path == "/api/web/llm/v2/chat/completions":
+            if path in ("/api/web/llm/v2/chat/completions",
+                        "/api/web/llm/v1/chat/completions"):
                 state.last_chat_headers = dict(state.last_headers or {})
+                state.last_chat_path = path
                 if state.restricted_once:
                     state.restricted_once = False
                     self._send_json(429, {"code": 200109, "message": "临时限制使用"})

@@ -832,6 +832,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         session_key = session_key_for(payload, self.headers)
         try:
             body, turn_title = rc.build_chat_body(payload, cfg)
+            if not want_stream:
+                # 非流式客户端改走同源 /llm/v1 的非流式（见 rc._chat_url）
+                body["stream"] = False
             stream, account, served_model = rc.open_chat(
                 cfg, body, session_key, turn_title=turn_title)
             stream = guard_stream(stream, body, cfg)
@@ -1082,6 +1085,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         session_key = session_key_for(chat_payload, self.headers)
         try:
             body, turn_title = rc.build_chat_body(chat_payload, cfg)
+            if not want_stream:
+                # 非流式客户端改走同源 /llm/v1 的非流式（见 rc._chat_url）
+                body["stream"] = False
             stream, account, served_model = rc.open_chat(
                 cfg, body, session_key, turn_title=turn_title)
             stream = guard_stream(stream, body, cfg)
