@@ -75,6 +75,16 @@ class BasicTest(GatewayBase):
                          "/api/web/llm/v2/chat/completions")
         self.assertEqual(H.stream_text(H.sse_frames(raw)), self.state.chat_text)
 
+    def test_thinking_level_reaches_upstream(self):
+        status, _h, _data = self.chat(stream=False, raccoon_thinking_level="level_3")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.state.last_body.get("raccoon_thinking_level"), "level_3")
+        status, _h, _raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                  body=dict(CHAT, stream=True,
+                                            raccoon_thinking_level="level_5"))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.state.last_body.get("raccoon_thinking_level"), "level_5")
+
     def test_health(self):
         status, _h, data = H.call_json(self.base, "GET", "/health")
         self.assertEqual(status, 200)

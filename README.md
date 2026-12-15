@@ -76,7 +76,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | `RACCOON_ACCESS_LOG` | `0` | 访问日志 |
 | `RACCOON_QUIET` | `0` | 关闭网关自身日志 |
 | `WB_RACCOON_ORIGIN` / `_LLM_BASE` / `_AUTH_BASE` / `_POINTS_BASE` / `_POINTS_V2_BASE` | 官方基址 | 上游地址覆盖（测试用） |
-| `WB_RACCOON_USER_AGENT` | 标准 Chrome UA | 出站 UA 默认不带身份特征，需要自报家门时才覆盖 |
+| `WB_RACCOON_USER_AGENT` | 桌面端 Electron UA | 出站 UA 默认与请求头自称的桌面端人设一致（Windows Electron），需要自报家门时才覆盖 |
 
 数据目录内容：`settings.json`（设置）、`raccoon/<uid>.json`（账号凭据，0600）、`raccoon/state.json`（池状态）、`usage.jsonl`（请求流水）。
 
@@ -111,7 +111,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 出站 | `chat_extra_fields` | `[]` | 白名单外额外放行的顶层字段 |
 | 稳定性 | `loop_guard` | true | 思考复读守卫 |
 | 稳定性 | `reasoning_escalation` | true | 正文空 + `finish=length` 时抬到 8192 重试一次 |
-| 稳定性 | `restrict_ttl_seconds` / `restrict_jitter_seconds` | 7200 / 600 | 账号级风控停放时长与错峰 |
+| 稳定性 | `restrict_ttl_seconds` / `restrict_jitter_seconds` | 14400 / 600 | 账号级风控（200108/200109）停放时长与错峰；上游实测约 7h 自动解，锁期内重试可能加重 |
 | 生图 | `image_limiter_retries` / `image_limiter_wait_seconds` | 3 / 2 | 限流原地重试 |
 | 生图 | `image_timeout_retries` | 2 | 超时同号重试（不换号） |
 | 生图 | `image_cost_points` | 0 | 单张图预估积分；>0 时余额不够就**当场拒**（不发起上游调用）；留 0 则在首次生图成功后用余额差值自动校准 |
@@ -199,7 +199,8 @@ tests/                测试套件与假上游
 | 自动签到默认开启、账号间错峰 | niyou（默认 true，日上限 3 次/间隔 1h）、mickeu、xiuchuan666 | `credits_auto_claim` 默认 true，沿用 `checkin_delay_min/max` 账号间随机延时（niyou 原实现是裸循环连签） |
 | 签到只在 08:00 后跑、失败 3 分钟补一轮 | mickeu（`d8efbef`，凌晨上游账单未同步） | `CHECKIN_EARLIEST_HOUR=8`：凌晨不调度也不消耗当天重试额度（**定时任务与自动签到两条路径都受约束**，面板单账号「签到」是人工操作不受限）；`manual` 不打 `checked_in` 标记，白天重试可自愈 |
 | 每日积分 v2 协议探测（`prepare` → `daily-claim`） | mickeu（`0fdcb4d`，Go + WebView 过验证码） | `probe_daily_claim`：只探第一步拿 `claim_token`，判「待人工领取」并在面板给领取入口；不猜验证码、不逐号硬撞 |
-| 出站 UA 去特征化 | ShourGG（v1.2.7） | 默认标准 Chrome UA，`WB_RACCOON_USER_AGENT` 可覆盖 |
+| 出站 UA 去特征化 + 与人设对齐 | ShourGG（v1.2.7）、niyou（`64d5d2a`，#122/#111） | 默认桌面端 Electron UA（`RaccoonDesktop/1.1.0 Chrome/130.0.6723.118 Electron/33.2.0`），与 `x-client-platform: desktop-windows-x64` 一致；`WB_RACCOON_USER_AGENT` 可覆盖 |
+| 思考档位 `raccoon_thinking_level` 透传 | rsfree（`70ec873`，2026-12-15 实测） | 白名单放行该顶层字段（`off` / `level_1`…`level_5`，其余值本地丢弃）；只在客户端显式传时发，**不做默认注入最高档**；v1 非流式实测无效，只对流式（v2）有效；Anthropic 面不带此字段 |
 | 代理槽支持 SOCKS5 / SOCKS5H | niyou（`574c901` / #99，纯标准库 RFC 1928/1929） | `raccoon_socks5.py` + `_opener`，`socks5://` / `socks5h://` 含账号密码与远端 DNS |
 | 账号级治理字段 | niyou（v2.5.3） | `group` / `weight`(1..100，乘进选号权重) / `reserve_credits`（触线停派） / `disabled_models`（模型级禁用），随 `state.json` 落盘，面板行内可改，导入 JSON 也认 |
 | 非流式走同源 `/llm/v1` | rsfree（`41afa37`，2026-12-15 实测；本机复验） | `_chat_url`：请求体 `stream != true` 且基址以 `/v2` 结尾时改打 `/llm/v1/chat/completions`（绕开 v2 的 200109 锁、不扣积分）；v1 的 SSE 是坏的，流式仍走 v2；非 `/v2` 基址不猜路径 |

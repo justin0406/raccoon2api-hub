@@ -382,6 +382,10 @@ class RestrictionTest(unittest.TestCase):
         self.assertTrue(view["restricted"])
         self.assertTrue(view["restricted_until"])
 
+    def test_default_restrict_ttl_is_four_hours(self):
+        # 上游实测约 7h 自动解、锁期内重试可能加重（rsfree 5136133），停放从 2h 调到 4h。
+        self.assertEqual(rc.DEFAULTS["restrict_ttl_seconds"], 14400.0)
+
     def test_restriction_is_memory_only(self):
         self.pool.note_restriction(self.acct, "临时限制使用")
         self.pool.save_state()
@@ -1191,3 +1195,44 @@ class ChatUrlRouteTest(unittest.TestCase):
         self.assertEqual(
             rc._chat_url({"stream": False}, "http://127.0.0.1:9999/custom"),
             "http://127.0.0.1:9999/custom/chat/completions")
+
+
+class ThinkingLevelTest(unittest.TestCase):
+    """顶层 raccoon_thinking_level：只在客户端显式传且值合法时放行（rsfree 70ec873）。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-thinking-")
+        self.cfg = rc.load_config(self.tmp.name)
+
+    def _body(self, **over):
+        payload = {"model": "raccoon-8c4485",
+                   "messages": [{"role": "user", "content": "hi"}]}
+        payload.update(over)
+        body, _title = rc.build_chat_body(payload, self.cfg)
+        return body
+
+    def test_explicit_level_passes_through(self):
+        self.assertEqual(self._body(raccoon_thinking_level="level_5")
+                         ["raccoon_thinking_level"], "level_5")
+        self.assertEqual(self._body(raccoon_thinking_level="off")
+                         ["raccoon_thinking_level"], "off")
+
+    def test_not_injected_when_absent(self):
+        self.assertNotIn("raccoon_thinking_level", self._body())
+
+    def test_invalid_value_dropped(self):
+        for bad in ("level_9", "", 5, None, ["level_1"], True):
+            self.assertNotIn("raccoon_thinking_level",
+                             self._body(raccoon_thinking_level=bad))
+
+
+class UserAgentTest(unittest.TestCase):
+    """默认 UA 必须与请求头自称的桌面端人设一致（niyou 64d5d2a / #122）。"""
+
+    def test_default_ua_matches_desktop_persona(self):
+        if os.environ.get("WB_RACCOON_USER_AGENT"):
+            self.skipTest("WB_RACCOON_USER_AGENT 已覆盖")
+        self.assertIn("Windows NT", rc.USER_AGENT)
+        self.assertIn("RaccoonDesktop/", rc.USER_AGENT)
+        self.assertIn("Electron/", rc.USER_AGENT)
+        self.assertNotIn("workbuddy2api-hub", rc.USER_AGENT)
