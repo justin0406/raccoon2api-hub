@@ -1814,7 +1814,10 @@ def _opener(proxy=""):
 
 
 def _quota_signal(lower):
-    if "14018" in lower or "credits exhausted" in lower or "point_exhausted" in lower:
+    # 14018 / 1000007 是实测的余额不足业务码；1000007 来自 rsfree 12-15 线上
+    # （HTTP 400 + code 1000007「积分余额不足」）。只认业务码，消息被转译/省略时也不漏判。
+    if ("14018" in lower or "1000007" in lower
+            or "credits exhausted" in lower or "point_exhausted" in lower):
         return True
     if "insufficient" in lower:
         for word in ("point", "credit", "balance", "quota", "余额", "积分", "额度"):
@@ -4542,6 +4545,9 @@ def _check_daily_grant(items):
     ever_ok = False
     for row in items or ():
         if not isinstance(row, dict) or row.get("biz_type") != "daily_grant":
+            continue
+        # 实到账才计数：points 缺失或 0 的 daily_grant 行不算到账（对齐 bridge v0.1.3）。
+        if (_as_float(row.get("points")) or 0.0) <= 0:
             continue
         ever_ok = True
         # created_at 才是发放时刻；grant_at 是账期零点（另一项目的 E-041 实测）。

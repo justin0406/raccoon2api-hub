@@ -107,6 +107,12 @@ class ClassifyErrorTest(unittest.TestCase):
             rc._classify_stream_text('{"code":200108,"message":"非官方客户端"}'),
             "restricted")
 
+    def test_credit_exhausted_business_code_1000007(self):
+        # 400 + code 1000007 是账号池余额不足（消息被转译时也要认业务码）
+        body = '{"error":{"code":1000007,"message":"account balance error","type":"invalid_request_error"}}'
+        self.assertEqual(rc._classify_error(400, body), "plan_limit")
+        self.assertEqual(rc._classify_stream_text(body), "plan_limit")
+
 
 class ResolveModelTest(unittest.TestCase):
     def setUp(self):
@@ -821,11 +827,24 @@ class BodyTimeoutAndAlertTest(unittest.TestCase):
     def test_daily_grant_uses_created_at_not_grant_at(self):
         today = rc._beijing_today()
         rows = [{"biz_type": "daily_grant",
+                 "points": 300,
                  "grant_at": today + "T00:00:00+08:00",
                  "created_at": "2026-01-01T23:46:27+08:00"}]
         self.assertEqual(rc._check_daily_grant(rows), (False, True))
         rows[0]["created_at"] = today + "T08:46:07+08:00"
         self.assertEqual(rc._check_daily_grant(rows), (True, True))
+
+    def test_daily_grant_requires_positive_points(self):
+        today = rc._beijing_today()
+        for extra in ({}, {"points": 0}, {"points": None}, {"points": "0"}):
+            row = {"biz_type": "daily_grant",
+                   "created_at": today + "T08:46:07+08:00"}
+            row.update(extra)
+            self.assertEqual(rc._check_daily_grant([row]), (False, False), extra)
+        self.assertEqual(
+            rc._check_daily_grant([{"biz_type": "daily_grant", "points": 300,
+                                    "created_at": today + "T08:46:07+08:00"}]),
+            (True, True))
 
     def test_alert_dedup_and_feishu_payload(self):
         from unittest import mock
