@@ -206,7 +206,8 @@ tests/                测试套件与假上游
 | 非流式走同源 `/llm/v1` | rsfree（`41afa37`，2026-12-15 实测；本机复验） | `_chat_url`：请求体 `stream != true` 且基址以 `/v2` 结尾时改打 `/llm/v1/chat/completions`（绕开 v2 的 200109 锁、不扣积分）；v1 的 SSE 是坏的，流式仍走 v2；非 `/v2` 基址不猜路径 |
 | 正文超时两段重试 | niyou（`#103` / `1c9d57eb3`） | `body_timeout_seconds` + `_reopen_chat`（先同号再换号）+ usage `auto_retry`；流式只在「还没吐过正文」时重开 |
 | 封禁/风控 webhook 告警 | jushenzhidao（`f0b2eeaf`，封号长退避 + 告警） | `alert_webhook_url` / `_kind` / `_dedup_seconds`，按 uid+事件去重，异步发送不阻塞请求 |
-| 签到判据以流水为准 | xiuchuan666（`b10fc1a8` / E-041） | `_check_daily_grant` 改看 `created_at`（`grant_at` 是账期零点）；`granted:false` 双义，需回查 `type=income` 流水才定案 |
+| 签到判据以流水为准 | xiuchuan666（`b10fc1a8` / E-041）、DaBinBinah（`d7cbd36` / v0.1.3） | `_check_daily_grant` 改看 `created_at`（`grant_at` 是账期零点）；`granted:false` 双义，需回查 `type=income` 流水才定案；`points > 0` 才算实到账（0/缺失的 `daily_grant` 行不计） |
+| 余额不足认业务码 | rsfree（`14c8547` / v0.1.58） | `_quota_signal` 认业务码 `1000007`（HTTP 400「积分余额不足」），消息被转译/省略时也不漏判 `plan_limit` |
 
 明确**没有**照搬的：
 
