@@ -1169,3 +1169,25 @@ class RejectedClassificationTest(unittest.TestCase):
 
     def test_rejected_is_raccoon_error(self):
         self.assertTrue(issubclass(rc.RaccoonRejected, rc.RaccoonError))
+
+
+class ChatUrlRouteTest(unittest.TestCase):
+    """非流式走同源 /llm/v1，流式留配置基址（rsfree 41afa37）。"""
+
+    def test_nonstream_v2_base_switches_to_v1(self):
+        self.assertEqual(
+            rc._chat_url({"stream": False}, "https://xiaohuanxiong.com/api/web/llm/v2"),
+            "https://xiaohuanxiong.com/api/web/llm/v1/chat/completions")
+        self.assertEqual(
+            rc._chat_url({}, "https://xiaohuanxiong.com/api/web/llm/v2"),
+            "https://xiaohuanxiong.com/api/web/llm/v1/chat/completions")
+
+    def test_stream_stays_on_v2(self):
+        self.assertEqual(
+            rc._chat_url({"stream": True}, "https://xiaohuanxiong.com/api/web/llm/v2"),
+            "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions")
+
+    def test_non_v2_base_untouched(self):
+        self.assertEqual(
+            rc._chat_url({"stream": False}, "http://127.0.0.1:9999/custom"),
+            "http://127.0.0.1:9999/custom/chat/completions")

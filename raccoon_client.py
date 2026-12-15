@@ -3858,9 +3858,22 @@ def _session_identity(session_key):
     return session_id, "%s-turn-%d" % (session_id, turn)
 
 
+def _chat_url(body, base=None):
+    """非流式走同源 /llm/v1，流式留在配置基址（默认 /llm/v2）。
+
+    2026-12-15 实测（rsfree/xhx2api 41afa37，本机复验）：v2 被 200109 锁住期间，
+    同源 v1 的非流式仍可用且不扣积分，OpenAI 形状（usage / reasoning / tools）齐全；
+    但 v1 的 SSE 是坏的，所以只有 stream!=true 才切。基址不以 /v2 结尾时不猜路径。
+    """
+    base = (base or LLM_BASE).rstrip("/")
+    if not (body or {}).get("stream") and base.endswith("/v2"):
+        base = base[:-3] + "/v1"
+    return base + EP_CHAT
+
+
 def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
                       session_id="", turn_id=""):
-    url = LLM_BASE + EP_CHAT
+    url = _chat_url(body)
     headers = _auth_headers(acct, cfg)
     headers.update({
         "Content-Type": "application/json",
@@ -3903,6 +3916,10 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
     if "event-stream" not in ct:
         try:
             full = resp.read(8 * 1024 * 1024)
+        except (socket.timeout, TimeoutError) as exc:
+            raise RaccoonTimeout("上游非流式响应超时：%s" % exc)
+        except (ConnectionError, OSError) as exc:
+            raise RaccoonUnavailable("小浣熊连接中断：%s" % exc)
         finally:
             try:
                 resp.close()
