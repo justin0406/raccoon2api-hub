@@ -199,7 +199,10 @@ tests/                测试套件与假上游
 | 自动签到默认开启、账号间错峰 | niyou（默认 true，日上限 3 次/间隔 1h）、mickeu、xiuchuan666 | `credits_auto_claim` 默认 true，沿用 `checkin_delay_min/max` 账号间随机延时（niyou 原实现是裸循环连签） |
 | 签到只在 08:00 后跑、失败 3 分钟补一轮 | mickeu（`d8efbef`，凌晨上游账单未同步） | `CHECKIN_EARLIEST_HOUR=8`：凌晨不调度也不消耗当天重试额度（**定时任务与自动签到两条路径都受约束**，面板单账号「签到」是人工操作不受限）；`manual` 不打 `checked_in` 标记，白天重试可自愈 |
 | 每日积分 v2 协议探测（`prepare` → `daily-claim`） | mickeu（`0fdcb4d`，Go + WebView 过验证码） | `probe_daily_claim`：只探第一步拿 `claim_token`，判「待人工领取」并在面板给领取入口；不猜验证码、不逐号硬撞 |
-| 出站 UA 去特征化 + 与人设对齐 | ShourGG（v1.2.7）、niyou（`64d5d2a`，#122/#111） | 默认桌面端 Electron UA（`RaccoonDesktop/1.1.0 Chrome/130.0.6723.118 Electron/33.2.0`），与 `x-client-platform: desktop-windows-x64` 一致；`WB_RACCOON_USER_AGENT` 可覆盖 |
+| 出站 UA 去特征化 + 与人设对齐 | ShourGG（v1.2.7）、niyou（`64d5d2a`，#122/#111） | 默认桌面端 Electron UA（`RaccoonDesktop/1.3.2 Chrome/130.0.6723.118 Electron/33.2.0`），与 `x-client-platform: desktop-windows-x64` 一致；UA 版本跟随 `client_version`；`WB_RACCOON_USER_AGENT` 可覆盖 |
+| 客户端版本对齐 v1.3.2 + 绑号带设备 ID | niyou（`c729e368` / #160）、rsfree（`46b6c3e1`） | `DEFAULT_CLIENT_VERSION = v1.3.2`；`_bound_device_id`：只有 `device_bound=bound` 且有 `client_device_id` 的号，对话请求才带 `X-Client-Device-ID`（与绑定/心跳同一份 id），未绑号不硬塞；Chrome/Electron 段沿用本仓取值，未抓包实测不混拼 |
+| 上下文超限单列 | rsfree（`b2bd67bb` / v0.1.91） | `_context_limit_signal` + `RaccoonContextLimit`：HTTP 与流内错误帧都识别，固定文案回 400 `context_length_exceeded`，不换号、不冷却、不回显上游阈值/请求 id；不做选号前的窗口预检（本地无可靠模型窗口） |
+| 明确审核码归内容拦截 | rsfree（`4043e17b` / `b3e5ac22`） | `_content_filter_signal`：敏感词（`COMMON_SENSITIVE_WORDS` / `100041`）与图片审核（`new_sensitive`、`1026`+审核措辞）与状态码无关地按拒答处理，账号不罚、不重放、不回显被拒正文；没有审核码的 400 仍是 `client` |
 | 思考档位 `raccoon_thinking_level` 透传 | rsfree（`70ec873`，2026-12-15 实测） | 白名单放行该顶层字段（`off` / `level_1`…`level_5`，其余值本地丢弃）；只在客户端显式传时发，**不做默认注入最高档**；v1 非流式实测无效，只对流式（v2）有效；Anthropic 面不带此字段 |
 | 代理槽支持 SOCKS5 / SOCKS5H | niyou（`574c901` / #99，纯标准库 RFC 1928/1929） | `raccoon_socks5.py` + `_opener`，`socks5://` / `socks5h://` 含账号密码与远端 DNS |
 | 账号级治理字段 | niyou（v2.5.3） | `group` / `weight`(1..100，乘进选号权重) / `reserve_credits`（触线停派） / `disabled_models`（模型级禁用），随 `state.json` 落盘，面板行内可改，导入 JSON 也认 |
