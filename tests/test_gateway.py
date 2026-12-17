@@ -810,3 +810,82 @@ class RejectedGatewayTest(GatewayBase):
             "messages": [{"role": "user", "content": "你好"}]})
         self.assertEqual(status, 403)
         self.assertEqual(len(self.chat_requests()), 1)
+
+
+class ContextLimitGatewayTest(GatewayBase):
+    """上下文超限：400 + context_length_exceeded，不换号、不罚号、不回显上游阈值。"""
+
+    BODY = {"error": {"code": "400", "type": "invalid_request_error",
+                      "message": "Input exceeds the context limit (1048568 tokens). "
+                                 "Request id: 021797425498429b4e0bc"}}
+
+    def _assert_untouched(self):
+        acct = self.pool().accounts[0]
+        self.assertEqual(acct.err_count, 0)
+        self.assertEqual(acct.auth_err_count, 0)
+        self.assertEqual(acct.cool_until, 0.0)
+        self.assertFalse(acct.needs_relogin)
+        self.assertEqual(len(self.chat_requests()), 1)
+
+    def test_openai_face(self):
+        self.state.chat_http_error = (400, self.BODY)
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 400)
+        err = data.get("error") or {}
+        self.assertEqual(err.get("code"), "context_length_exceeded")
+        dumped = json.dumps(data, ensure_ascii=False)
+        self.assertNotIn("1048568", dumped)
+        self.assertNotIn("021797425498429b4e0bc", dumped)
+        self._assert_untouched()
+
+    def test_anthropic_face(self):
+        self.state.chat_http_error = (400, self.BODY)
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body={
+            "model": "raccoon-8c4485", "max_tokens": 128,
+            "messages": [{"role": "user", "content": "你好"}]})
+        self.assertEqual(status, 400)
+        self.assertNotIn("1048568", json.dumps(data, ensure_ascii=False))
+        self._assert_untouched()
+
+
+class ContentFilterGatewayTest(GatewayBase):
+    """明确审核码（400）：按内容拒答回 403，账号不受罚、不重放、不回显被拒正文。"""
+
+    BODY = {"biz_code": "COMMON_SENSITIVE_WORDS", "code": 100041,
+            "message": "sensitive_words_error",
+            "details": "content has sensitive words SECRET_PROMPT"}
+
+    def test_audit_code_is_rejected_without_penalty(self):
+        self.state.chat_http_error = (400, self.BODY)
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 403)
+        self.assertNotIn("SECRET_PROMPT", json.dumps(data, ensure_ascii=False))
+        acct = self.pool().accounts[0]
+        self.assertEqual(acct.auth_err_count, 0)
+        self.assertEqual(acct.err_count, 0)
+        self.assertEqual(acct.cool_until, 0.0)
+        self.assertEqual(len(self.chat_requests()), 1)
+
+
+class DesktopIdentityGatewayTest(GatewayBase):
+    """对话请求的身份：v1.3.2 + 桌面端 UA，绑过设备的号带 X-Client-Device-ID。"""
+
+    def _chat_headers(self):
+        status, _h, _d = self.chat(stream=True)
+        self.assertEqual(status, 200)
+        return {k.lower(): v for k, v in (self.state.last_chat_headers or {}).items()}
+
+    def test_bound_account_sends_device_id(self):
+        acct = self.pool().accounts[0]
+        acct.auth["device_bound"] = "bound"
+        acct.auth["client_device_id"] = "dev-rac-001"
+        hdrs = self._chat_headers()
+        self.assertEqual(hdrs.get("x-client-device-id"), "dev-rac-001")
+        self.assertEqual(hdrs.get("x-client-version"), "v1.3.2")
+        if not os.environ.get("WB_RACCOON_USER_AGENT"):
+            self.assertIn("RaccoonDesktop/1.3.2", hdrs.get("user-agent", ""))
+
+    def test_unbound_account_omits_device_id(self):
+        hdrs = self._chat_headers()
+        self.assertNotIn("x-client-device-id", hdrs)
+        self.assertEqual(hdrs.get("x-client-version"), "v1.3.2")

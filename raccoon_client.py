@@ -103,19 +103,31 @@ MAX_IMAGE_PIXELS = 3840 * 2160
 MAX_IMAGE_EDIT_COUNT = 16
 MAX_TOKEN_LENGTH = 8192
 
-DEFAULT_CLIENT_VERSION = "v1.1.0"
+DEFAULT_CLIENT_VERSION = "v1.3.2"
 CLIENT_NAME = "@raccoon/office-desktop"
 CLIENT_PLATFORM = "desktop-windows-x64"
 CLIENT_CHANNEL = "official"
 #: 出站 UA 与请求头自称的桌面端人设保持一致（`x-client-platform: desktop-windows-x64`）。
 #: niyou 64d5d2a（#122/#111）同款：自报网关家门、或与人设矛盾的 UA，是 200109
 #: 「非官方客户端」排查里最可疑的自识别信号（作者声明不等于唯一成因）。
+#: 版本号对齐桌面端 v1.3.2（niyou c729e368 / rsfree 46b6c3e1）；Chrome/Electron 段沿用
+#: 本仓既有取值（与 niyou 默认 UA 一致，rsfree 记的是 146/41，本地未抓包实测，不混拼）。
 #: 需要自报家门时用 WB_RACCOON_USER_AGENT 覆盖。
-USER_AGENT = (os.environ.get("WB_RACCOON_USER_AGENT")
-              or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                 "RaccoonDesktop/1.1.0 Chrome/130.0.6723.118 "
-                 "Electron/33.2.0 Safari/537.36")
+_UA_OVERRIDE = os.environ.get("WB_RACCOON_USER_AGENT")
+
+
+def _desktop_ua(version):
+    """按 x-client-version 生成桌面端 UA：版本号与请求头必须是同一个身份。"""
+    ver = str(version or DEFAULT_CLIENT_VERSION).strip().lstrip("vV")
+    if not ver:
+        ver = DEFAULT_CLIENT_VERSION.lstrip("v")
+    return ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "RaccoonDesktop/%s Chrome/130.0.6723.118 "
+            "Electron/33.2.0 Safari/537.36" % ver)
+
+
+USER_AGENT = _UA_OVERRIDE or _desktop_ua(DEFAULT_CLIENT_VERSION)
 
 #: 续期返回的票短于 5 分钟即判定为 30 天 IAM 会话到顶（防止续期风暴）。
 SESSION_CAP_WINDOW = 300.0
@@ -282,6 +294,17 @@ class RaccoonAuthError(RaccoonError):
 
 class RaccoonBadRequest(RaccoonError):
     pass
+
+
+class RaccoonContextLimit(RaccoonBadRequest):
+    """输入超过模型上下文上限：请求本身的问题，不换号、不冷却、不重试。
+
+    对外固定文案 + code=context_length_exceeded，不回显上游阈值与请求 id
+    （rsfree b2bd67bb）。继承 BadRequest 以复用既有的「release + raise」路径。
+    """
+
+
+CONTEXT_LIMIT_MESSAGE = "请求输入超过模型的上下文上限，请缩短输入或减少对话历史后重试"
 
 
 class RaccoonNotFound(RaccoonError):
@@ -563,6 +586,26 @@ def _client_headers(config=None):
         "x-client-version": ver,
         "x-client-channel": CLIENT_CHANNEL,
     }
+
+
+def _user_agent_for(config=None):
+    """对话请求的 UA：版本跟随配置里的 client_version，环境变量覆盖优先。"""
+    if _UA_OVERRIDE:
+        return _UA_OVERRIDE
+    return _desktop_ua(_norm_version((config or {}).get("client_version")))
+
+
+def _bound_device_id(acct):
+    """已绑定设备的账号才带 X-Client-Device-ID（与绑定/心跳同一份持久化 id）。
+
+    未绑定或没有 id 的号不带：绑了设备却不带设备身份才是风控眼里的矛盾信号
+    （rsfree 46b6c3e1），反过来给未绑号硬塞一个 id 属于自造身份。
+    """
+    if not isinstance(acct, RaccoonAccount):
+        return ""
+    if str(acct.auth.get("device_bound") or "") != "bound":
+        return ""
+    return str(acct.auth.get("client_device_id") or "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -1867,6 +1910,37 @@ def _rejection_signal(lower):
     return False
 
 
+def _content_filter_signal(lower):
+    """上游明确的内容审核业务码：与状态码无关（rsfree 4043e17b / b3e5ac22）。
+
+    只认业务码/字段名，不认泛化措辞：400 + 「content blocked」这类没有审核码的
+    正文仍按 client 处理，保持既有判定不变。1026 必须与审核措辞同现才算数。
+    """
+    for sig in ("common_sensitive_words", "sensitive_words_error",
+                "content has sensitive words", "new_sensitive", "100041"):
+        if sig in lower:
+            return True
+    if "1026" in lower:
+        for word in ("sensitive", "audit", "审核", "敏感", "内容"):
+            if word in lower:
+                return True
+    return False
+
+
+def _context_limit_signal(lower):
+    """输入超过模型上下文上限（rsfree b2bd67bb 记录的多套上游文案）。"""
+    for sig in ("exceeds the context limit", "range of input length",
+                "windowexceedederror", "maximum context length",
+                "context length exceeded", "context length exceeds",
+                "reduce the length of the messages",
+                "exceeds the context window", "context window exceeded",
+                "prompt is too long", "input is too long",
+                "超出上下文", "上下文长度超", "上下文超限", "上下文窗口超", "输入过长"):
+        if sig in lower:
+            return True
+    return False
+
+
 def _param_error_signal(lower):
     for sig in ("unexpected keyword argument", "unexpected keyword",
                 "invalid parameter", "unsupported parameter",
@@ -1887,6 +1961,12 @@ def _classify_error(status, body_text):
         return "client"
     if _restricted_signal(lower):
         return "restricted"
+    if status >= 400 and _content_filter_signal(lower):
+        # 明确审核码：账号无辜，不回显被拒正文（与 403 拒答同一出口）
+        return "rejected"
+    if status >= 400 and _context_limit_signal(lower):
+        # 输入超上下文：请求本身的问题，不换号、不冷却
+        return "context_limit"
     if status == 403 and _rejection_signal(lower) and not _session_dead_signal(lower):
         # 内容/策略拒答：账号无辜，不能按 session_dead 走「强刷 token + 重放 + 冷却」
         return "rejected"
@@ -1919,6 +1999,10 @@ def _classify_stream_text(raw):
         return "busy"
     if _restricted_signal(lower):
         return "restricted"
+    if _content_filter_signal(lower) and not _session_dead_signal(lower):
+        return "rejected"
+    if _context_limit_signal(lower):
+        return "context_limit"
     if _rejection_signal(lower) and not _session_dead_signal(lower):
         return "rejected"
     if _quota_signal(lower):
@@ -1959,6 +2043,10 @@ def _error_text(raw):
 
 
 def _raise_classified(kind, status, message, code=None):
+    if kind == "context_limit":
+        # 固定文案：不回显上游阈值/请求 id；走 BadRequest 分支（release + raise）
+        raise RaccoonContextLimit(CONTEXT_LIMIT_MESSAGE, status=400,
+                                  code="context_length_exceeded")
     if kind == "rejected":
         # 固定诊断文案：不把上游正文（可能含被拒内容）写进异常与用量流水
         raise RaccoonRejected("上游内容审核拒答（账号未受影响，未重试）",
@@ -3754,17 +3842,29 @@ class RaccoonStream(object):
             if isinstance(payload.get("error"), dict):
                 err = payload["error"]
                 msg = str(err.get("message") or text)[:300]
-                if _rejection_signal(msg.lower()) and not _session_dead_signal(msg.lower()):
+                frame_low = text.lower()
+                msg_low = msg.lower()
+                if ((_content_filter_signal(frame_low) or _rejection_signal(msg_low))
+                        and not _session_dead_signal(msg_low)):
                     raise RaccoonRejected(
                         "上游内容审核拒答（账号未受影响，未重试）", status=403,
                         code=str(err.get("code") or err.get("type") or "") or None)
+                if _context_limit_signal(frame_low):
+                    raise RaccoonContextLimit(CONTEXT_LIMIT_MESSAGE, status=400,
+                                              code="context_length_exceeded")
                 raise RaccoonUpstreamError(msg, status=502)
             if payload.get("code") not in (None, "", 0, "0"):
                 msg = str(payload.get("message") or payload.get("msg") or text)[:300]
-                if _rejection_signal(msg.lower()) and not _session_dead_signal(msg.lower()):
+                frame_low = text.lower()
+                msg_low = msg.lower()
+                if ((_content_filter_signal(frame_low) or _rejection_signal(msg_low))
+                        and not _session_dead_signal(msg_low)):
                     raise RaccoonRejected(
                         "上游内容审核拒答（账号未受影响，未重试）", status=403,
                         code=str(payload.get("code")))
+                if _context_limit_signal(frame_low):
+                    raise RaccoonContextLimit(CONTEXT_LIMIT_MESSAGE, status=400,
+                                              code="context_length_exceeded")
                 raise RaccoonUpstreamError(msg, status=502, code=str(payload.get("code")))
             usage = payload.get("usage")
             if isinstance(usage, dict):
@@ -3901,8 +4001,12 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
         "Accept": "*/*",
         "Cache-Control": "no-cache",
         "Accept-Encoding": "identity",
-        "User-Agent": USER_AGENT,
+        "User-Agent": _user_agent_for(cfg),
     })
+    dev_id = _bound_device_id(acct)
+    if dev_id:
+        # 对话请求带上与绑定/心跳同一份设备 id（rsfree 46b6c3e1 / niyou c729e368）
+        headers["X-Client-Device-ID"] = dev_id
     if session_id:
         headers["X-RACCOON-Session-ID"] = session_id
     if turn_id:

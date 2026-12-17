@@ -1255,3 +1255,101 @@ class UserAgentTest(unittest.TestCase):
         self.assertIn("RaccoonDesktop/", rc.USER_AGENT)
         self.assertIn("Electron/", rc.USER_AGENT)
         self.assertNotIn("workbuddy2api-hub", rc.USER_AGENT)
+
+
+class DesktopIdentityTest(unittest.TestCase):
+    """出站身份对齐桌面端 v1.3.2（niyou c729e368 / rsfree 46b6c3e1）。"""
+
+    class _Pool(object):
+        config = {}
+
+    def _acct(self, **auth):
+        auth.setdefault("uid", "10086")
+        auth.setdefault("access_token", "tok")
+        return rc.RaccoonAccount(auth, self._Pool())
+
+    def test_default_version_is_1_3_2(self):
+        self.assertEqual(rc.DEFAULT_CLIENT_VERSION, "v1.3.2")
+        self.assertEqual(rc._client_headers({})["x-client-version"], "v1.3.2")
+
+    def test_ua_follows_configured_version(self):
+        if os.environ.get("WB_RACCOON_USER_AGENT"):
+            self.skipTest("WB_RACCOON_USER_AGENT 已覆盖")
+        self.assertIn("RaccoonDesktop/1.3.2", rc.USER_AGENT)
+        self.assertIn("RaccoonDesktop/1.3.2", rc._user_agent_for({}))
+        self.assertIn("RaccoonDesktop/1.2.0", rc._user_agent_for({"client_version": "1.2.0"}))
+        self.assertIn("Electron/", rc._user_agent_for({}))
+
+    def test_device_id_only_for_bound_accounts(self):
+        bound = self._acct(device_bound="bound", client_device_id="dev-1")
+        self.assertEqual(rc._bound_device_id(bound), "dev-1")
+        self.assertEqual(rc._bound_device_id(self._acct(client_device_id="dev-1")), "")
+        self.assertEqual(rc._bound_device_id(self._acct(device_bound="bound")), "")
+        self.assertEqual(rc._bound_device_id("raw-token"), "")
+
+
+class ContextLimitClassificationTest(unittest.TestCase):
+    """上下文超限单列：400 + context_length_exceeded，不换号不冷却（rsfree b2bd67bb）。"""
+
+    BODIES = (
+        '{"error":{"code":"400","message":"Input exceeds the context limit (1048568 tokens)."}}',
+        '{"message":"Range of input length should be [1, 1048576]"}',
+        '{"message":"litellm.ContextWindowExceededError: maximum context length is 1048576 tokens"}',
+        '{"message":"prompt is too long"}',
+        '{"message":"上下文长度超出上限"}',
+    )
+
+    def test_http_classification(self):
+        for body in self.BODIES:
+            for status in (400, 413):
+                self.assertEqual(rc._classify_error(status, body), "context_limit", body)
+
+    def test_stream_text_classification(self):
+        for body in self.BODIES:
+            self.assertEqual(rc._classify_stream_text(body), "context_limit", body)
+
+    def test_raise_uses_fixed_message(self):
+        try:
+            rc._raise_classified("context_limit", 502,
+                                 "1048568 tokens request 021797425498429b4e0bc")
+        except rc.RaccoonContextLimit as exc:
+            self.assertNotIn("1048568", str(exc))
+            self.assertNotIn("021797425498429b4e0bc", str(exc))
+            self.assertEqual(exc.status, 400)
+            self.assertEqual(exc.code, "context_length_exceeded")
+            self.assertIsInstance(exc, rc.RaccoonBadRequest)
+        else:
+            self.fail("应当抛 RaccoonContextLimit")
+
+    def test_unrelated_errors_unchanged(self):
+        self.assertEqual(
+            rc._classify_error(400, '{"error":{"message":"max_tokens range must be [1, 4096]"}}'),
+            "client")
+        self.assertEqual(rc._classify_error(401, '{"message":"unauthorized"}'), "session_dead")
+        self.assertEqual(rc._classify_error(429, '{"code":200109,"message":"临时限制使用"}'),
+                         "restricted")
+
+
+class ContentFilterClassificationTest(unittest.TestCase):
+    """明确审核码归内容拦截，与状态码无关（rsfree 4043e17b / b3e5ac22）。"""
+
+    SENSITIVE = (
+        '{"biz_code":"COMMON_SENSITIVE_WORDS","code":100041,"message":"sensitive_words_error",'
+        '"details":"content has sensitive words"}',
+        '{"error":{"code":1026,"message":"new_sensitive: image audit rejected"}}',
+    )
+
+    def test_explicit_codes_are_rejected_any_status(self):
+        for body in self.SENSITIVE:
+            for status in (400, 403, 422, 500):
+                self.assertEqual(rc._classify_error(status, body), "rejected", (status, body))
+            self.assertEqual(rc._classify_stream_text(body), "rejected", body)
+
+    def test_generic_wording_unchanged(self):
+        # 既有判定不变：没有审核码的 400 仍是 client，403 才按拒答处理
+        self.assertEqual(rc._classify_error(400, '{"message":"content blocked"}'), "client")
+        self.assertEqual(rc._classify_error(403, '{"message":"content blocked"}'), "rejected")
+
+    def test_bare_1026_is_not_content_filter(self):
+        self.assertEqual(rc._classify_error(400, '{"code":1026,"message":"bad request"}'),
+                         "client")
