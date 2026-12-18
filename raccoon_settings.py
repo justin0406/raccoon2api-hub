@@ -20,7 +20,7 @@ import shutil
 import threading
 
 _LOCK = threading.RLock()
-_LOAD_CACHE = {"key": None, "value": {}}
+_LOAD_CACHE = {}
 _LOAD_ERRORS = {}
 
 MODEL_REASONING_EFFORTS_KEY = "model_reasoning_efforts"
@@ -69,13 +69,14 @@ def settings_load_error(accounts_dir_):
 def load(accounts_dir_):
     """返回持久化的设置；全新安装返回空 dict。
 
-    以文件 stat 为键缓存；返回的是顶层副本，调用方可以随意改。
+    按数据目录的文件 stat 缓存；返回的是顶层副本，调用方可以随意改。
     """
     path = settings_path(accounts_dir_)
     key = _stat_key(path)
+    cache = _LOAD_CACHE.get(path)
     with _LOCK:
-        if _LOAD_CACHE["key"] == key:
-            return dict(_LOAD_CACHE["value"])
+        if key is not None and cache is not None and cache[0] == key:
+            return dict(cache[1])
     data = {}
     err_msg = None
     missing = False
@@ -96,7 +97,10 @@ def load(accounts_dir_):
             _LOAD_ERRORS.pop(path, None)
         else:
             _LOAD_ERRORS[path] = {"path": path, "error": err_msg, "backup": ""}
-        _LOAD_CACHE.update({"key": key, "value": data})
+        if err_msg is None:
+            _LOAD_CACHE[path] = (key, data)
+        else:
+            _LOAD_CACHE.pop(path, None)
     return dict(data)
 
 
@@ -120,7 +124,7 @@ def save(accounts_dir_, data):
             json.dump(data, fh, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
         # 写完主动失效：不依赖 mtime 精度（FAT 只有 2s）
-        _LOAD_CACHE["key"] = None
+        _LOAD_CACHE.pop(path, None)
         _LOAD_ERRORS.pop(path, None)
         return path
 
@@ -183,29 +187,52 @@ def set_model_reasoning_efforts(accounts_dir_, raw):
 
 
 def has_explicit_reasoning(payload):
+    # 原生思考档位优先于普通推理参数，不能被默认规则降成只有开关。
+    if str(payload.get("raccoon_thinking_level") or "").strip():
+        return True
     thinking = payload.get("thinking")
-    return (any(key in payload for key in
-                ("reasoning_effort", "reasoningEffort", "enable_thinking"))
-            or (isinstance(thinking, dict) and "type" in thinking))
+    return (any(key in payload for key in ("reasoning_effort", "reasoningEffort", "reasoning"))
+                or isinstance(payload.get("enable_thinking"), (bool, int, str))
+                or bool(payload.get("thinking")))
+
+
+def has_standard_reasoning(payload):
+    return any(payload.get(key) is not None for key in ("reasoning_effort", "reasoningEffort", "reasoning")
+               if payload.get(key) not in ("", {}, []))
 
 
 def apply_model_reasoning_effort(payload, model, *, accounts_dir=None):
-    """按模型规则注入/覆盖 `reasoning_effort`；返回生效的档位或 None。"""
+    """按模型规则注入/覆盖标准档位；返回生效的档位或 None。"""
     if not accounts_dir or not model:
         return None
     rule = model_reasoning_efforts(accounts_dir).get(str(model).strip().lower())
     if not rule:
         return None
-    if not rule["override"] and (
-            has_explicit_reasoning(payload) or payload.get("_explicit_reasoning")):
+    native_thinking = (
+        isinstance(payload.get("extra_body"), dict)
+        and isinstance(payload["extra_body"].get("thinking"), dict)
+    )
+    if not rule["override"] and has_explicit_reasoning(payload):
         return None
     effort = rule["effort"]
-    if rule["override"]:
-        for key in ("reasoningEffort", "thinking", "enable_thinking"):
-            payload.pop(key, None)
+    if rule["override"] and payload.get("raccoon_thinking_level"):
+        return None
+    if not rule["override"] and payload.get("raccoon_thinking_level"):
+        return None
+    if not rule["override"] and native_thinking and not has_standard_reasoning(payload):
+        if payload["extra_body"]["thinking"].get("type") == "enabled":
+            return None
+        # 只有原生开关没有标准档位：规则替换禁用值，保留调用者主动开启的直通开关。
+        payload["raccoon_thinking_level"] = "off" if effort == "none" else {
+            "minimal": "level_1", "low": "level_1", "medium": "level_3",
+            "high": "level_5", "xhigh": "level_5", "max": "level_5",
+        }[effort]
+        return effort
     payload["reasoning_effort"] = effort
-    if effort == "none":
-        payload["thinking"] = {"type": "disabled"}
+    if rule["override"]:
+        # 只清标准开关别名，保留 extra_body 的内容。
+        for key in ("raccoon_thinking_level", "reasoningEffort", "reasoning", "thinking", "enable_thinking"):
+            payload.pop(key, None)
     return effort
 
 

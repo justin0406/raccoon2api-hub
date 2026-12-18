@@ -52,7 +52,7 @@ class BuildChatBodyTest(unittest.TestCase):
             "reasoning_effort": "none",
         }, self.cfg)
         self.assertNotIn("reasoning_effort", body)
-        self.assertEqual(body["extra_body"]["thinking"], {"type": "disabled"})
+        self.assertEqual(body["raccoon_thinking_level"], "off")
 
     def test_top_level_thinking_dict_is_moved_and_extra_body_kept(self):
         body, _ = rc.build_chat_body({
@@ -62,8 +62,8 @@ class BuildChatBodyTest(unittest.TestCase):
             "extra_body": {"foo": "bar"},
         }, self.cfg)
         self.assertNotIn("thinking", body)
-        self.assertEqual(body["extra_body"]["thinking"], {"type": "enabled"})
-        self.assertEqual(body["extra_body"]["foo"], "bar")
+        self.assertEqual(body["raccoon_thinking_level"], "level_3")
+        self.assertEqual(body["extra_body"], {"foo": "bar"})
 
     def test_enable_thinking_false_disables(self):
         body, _ = rc.build_chat_body({
@@ -72,7 +72,7 @@ class BuildChatBodyTest(unittest.TestCase):
             "enable_thinking": False,
         }, self.cfg)
         self.assertNotIn("enable_thinking", body)
-        self.assertEqual(body["extra_body"]["thinking"], {"type": "disabled"})
+        self.assertEqual(body["raccoon_thinking_level"], "off")
 
     def test_extra_fields_are_forwarded_when_whitelisted(self):
         cfg = rc.load_config(self.tmp.name)
@@ -1243,6 +1243,146 @@ class ThinkingLevelTest(unittest.TestCase):
         for bad in ("level_9", "", 5, None, ["level_1"], True):
             self.assertNotIn("raccoon_thinking_level",
                              self._body(raccoon_thinking_level=bad))
+
+    def test_standard_effort_and_thinking_map_to_native_level(self):
+        raccoon_settings.set_model_reasoning_efforts(self.tmp.name, {
+            "raccoon-8c4485": {"effort": "low", "override": False},
+        })
+        self.assertEqual(self._body()["raccoon_thinking_level"], "level_1")
+        self.assertEqual(self._body(reasoning_effort="high")["raccoon_thinking_level"], "level_5")
+        self.assertEqual(self._body(thinking={"type": "enabled"})["raccoon_thinking_level"], "level_3")
+        self.assertEqual(self._body(enable_thinking=True)["raccoon_thinking_level"], "level_3")
+        self.assertEqual(self._body(enable_thinking=False, reasoning_effort="high")
+                         ["raccoon_thinking_level"], "level_5")
+        self.assertEqual(self._body(raccoon_thinking_level="level_4")["raccoon_thinking_level"], "level_4")
+        raccoon_settings.set_model_reasoning_efforts(self.tmp.name, {
+            "raccoon-8c4485": {"effort": "high", "override": True},
+        })
+        self.assertEqual(self._body()["raccoon_thinking_level"], "level_5")
+        self.assertEqual(self._body(reasoning_effort="low", thinking={"type": "disabled"})
+                         ["raccoon_thinking_level"], "level_5")
+        self.assertEqual(self._body(reasoning_effort="low", extra_body={"thinking": {"type": "disabled"}, "keep": 1}),
+                         {"model": "raccoon-8c4485", "messages": [{"role": "user", "content": "hi"}],
+                          "stream": True, "raccoon_thinking_level": "level_5", "extra_body": {"keep": 1}})
+        raccoon_settings.set_model_reasoning_efforts(self.tmp.name, {"raccoon-8c4485": {"effort": ""}})
+        for key in ("reasoning_effort", "reasoningEffort", "reasoning", "thinking", "enable_thinking"):
+            self.assertNotIn(key, self._body())
+        cases = [
+            ({"reasoning_effort": "low"}, "level_1"),
+            ({"reasoning_effort": "medium"}, "level_3"),
+            ({"reasoning_effort": "high"}, "level_5"),
+            ({"reasoning_effort": "level_2"}, "level_2"),
+            ({"reasoning_effort": "level_4"}, "level_4"),
+            ({"reasoningEffort": "HIGH"}, "level_5"),
+            ({"reasoning": {"effort": "low"}}, "level_1"),
+            ({"thinking": {"type": "enabled"}}, "level_3"),
+            ({"thinking": {"type": "disabled"}}, "off"),
+            ({"thinking": {"type": "adaptive"}}, "level_3"),
+            ({"thinking": "enabled"}, "level_3"),
+            ({"enable_thinking": True}, "level_3"),
+            ({"enable_thinking": "true"}, "level_3"),
+            ({"enable_thinking": 1}, "level_3"),
+            ({"enable_thinking": False}, "off"),
+            ({"enable_thinking": "false"}, "off"),
+            ({"enable_thinking": 0}, "off"),
+            ({"reasoning_effort": "none"}, "off"),
+            ({"reasoning_effort": "minimal"}, "level_1"),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                body = self._body(**extra)
+                self.assertEqual(body.get("raccoon_thinking_level"), expected)
+                self.assertEqual(set(body), {"model", "messages", "stream", "raccoon_thinking_level"})
+                self.assertFalse(set(extra) & set(body))
+        self.assertNotIn("raccoon_thinking_level", self._body(reasoning_effort="unrecognized"))
+        body = self._body(extra_body={"thinking": {"type": "disabled"}, "foo": 1}, reasoning_effort="high")
+        self.assertEqual(body["extra_body"], {"thinking": {"type": "disabled"}, "foo": 1})
+        self.assertNotIn("raccoon_thinking_level", body)
+        self.assertNotIn("reasoning_effort", body)
+
+    def test_native_explicit_level_wins_and_invalid_native_does_not_force_thinking(self):
+        for override in (False, True):
+            raccoon_settings.set_model_reasoning_efforts(self.tmp.name, {
+                "raccoon-8c4485": {"effort": "high", "override": override},
+            })
+            body = self._body(raccoon_thinking_level="level_2", reasoning_effort="low",
+                              extra_body={"thinking": {"type": "disabled"}, "keep": 1})
+            self.assertEqual(body["raccoon_thinking_level"], "level_2")
+            self.assertEqual(body["extra_body"], {"thinking": {"type": "disabled"}, "keep": 1})
+            self.assertEqual(set(body) - {"max_tokens"}, {"model", "messages", "stream", "raccoon_thinking_level", "extra_body"})
+            body = self._body(raccoon_thinking_level="level_9")
+            self.assertEqual(set(body) - {"max_tokens"}, {"model", "messages", "stream"})
+
+    def test_model_rule_none_keeps_disable_and_explicit_none_beats_default(self):
+        raccoon_settings.set_model_reasoning_efforts(self.tmp.name, {
+            "raccoon-8c4485": {"effort": "none", "override": False},
+        })
+        self.assertEqual(self._body()["raccoon_thinking_level"], "off")
+        self.assertEqual(self._body(reasoning_effort="high")["raccoon_thinking_level"], "level_5")
+        self.assertEqual(self._body(reasoning_effort="none")["raccoon_thinking_level"], "off")
+
+
+class ThinkingCatalogTest(unittest.TestCase):
+    def test_settings_cache_is_isolated_by_data_directory(self):
+        first = H.new_data_dir("raccoon-settings-one-")
+        second = H.new_data_dir("raccoon-settings-two-")
+        try:
+            raccoon_settings.set_model_reasoning_efforts(first.name, {"raccoon-8c4485": {"effort": "high"}})
+            self.assertTrue(raccoon_settings.model_reasoning_efforts(first.name))
+            self.assertFalse(raccoon_settings.model_reasoning_efforts(second.name))
+            raccoon_settings.set_model_reasoning_efforts(second.name, {"raccoon-8c4485": {"effort": "low"}})
+            self.assertEqual(raccoon_settings.model_reasoning_efforts(first.name)["raccoon-8c4485"]["effort"], "high")
+            self.assertEqual(raccoon_settings.model_reasoning_efforts(second.name)["raccoon-8c4485"]["effort"], "low")
+        finally:
+            H.new_data_dir("raccoon-settings-clean-")
+
+    def model(self, params):
+        return rc._format_model_entry(rc._normalize_catalog_entry(
+            {"name": "declared", "params": {"raccoon_thinking": params}}), 0)
+
+    def test_declared_levels_and_defaults(self):
+        model = self.model({"supported": True, "can_disable": True, "default_level": "level_3",
+                            "display_levels": [{"value": "level_1"}, {"value": "level_2"},
+                                               {"value": "level_3"}, "level_5", {"value": "unknown"}]})
+        self.assertEqual(model["reasoning_efforts"], ["low", "medium", "max"])
+        self.assertTrue(model["reasoning"])
+        self.assertTrue(model["reasoning_can_disable"])
+        self.assertEqual(model["reasoning_default_effort"], "medium")
+        self.assertEqual(model["reasoning"], {"supported": True, "supportedEfforts": ["low", "medium", "max"],
+                                              "canDisableThinking": True, "defaultEffort": "medium"})
+
+    def test_absent_or_unsupported_capability_stays_unknown(self):
+        for params in ({}, {"raccoon_thinking": {"supported": False}}, {"raccoon_thinking": {}},
+                       {"raccoon_thinking": {"supported": True}}, {"raccoon_thinking": {"supported": 1}},
+                       {"raccoon_thinking": {"supported": True, "display_levels": "level_1"}}):
+            with self.subTest(params=params):
+                model = self.model(params)
+                for key in ("reasoning_efforts", "reasoning_can_disable", "reasoning_default_effort", "reasoning"):
+                    self.assertNotIn(key, model)
+
+    def test_levels_without_false_assumptions(self):
+        for levels, efforts, can_disable in (([], [], True), (["level_4"], ["high"], False),
+                                              (["level_5"], ["max"], False), (["level_4", "level_4"], ["high"], False)):
+            with self.subTest(levels=levels):
+                model = self.model({"supported": True, "display_levels": levels})
+                if not efforts:
+                    self.assertNotIn("reasoning_efforts", model)
+                    self.assertNotIn("reasoning", model)
+                    continue
+                self.assertEqual(model["reasoning_efforts"], efforts)
+                self.assertEqual(model["reasoning_can_disable"], can_disable)
+                self.assertEqual(model["reasoning"]["supportedEfforts"], efforts)
+                self.assertEqual(model["reasoning"]["canDisableThinking"], can_disable)
+        for params in ({"supported": False, "display_levels": ["off"]},
+                       {"supported": True, "display_levels": ["off"], "can_disable": False}):
+            with self.subTest(params=params):
+                model = self.model(params)
+                for key in ("reasoning", "reasoning_efforts", "reasoning_can_disable", "reasoning_default_effort"):
+                    self.assertNotIn(key, model)
+        model = self.model({"supported": True, "display_levels": ["level_3"], "default_level": "level_9"})
+        self.assertEqual(model["reasoning_efforts"], ["medium"])
+        self.assertNotIn("reasoning_default_effort", model)
+        self.assertNotIn("defaultEffort", model["reasoning"])
 
 
 class UserAgentTest(unittest.TestCase):

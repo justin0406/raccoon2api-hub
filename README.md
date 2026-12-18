@@ -204,6 +204,7 @@ tests/                测试套件与假上游
 | 上下文超限单列 | rsfree（`b2bd67bb` / v0.1.91） | `_context_limit_signal` + `RaccoonContextLimit`：HTTP 与流内错误帧都识别，固定文案回 400 `context_length_exceeded`，不换号、不冷却、不回显上游阈值/请求 id；不做选号前的窗口预检（本地无可靠模型窗口） |
 | 明确审核码归内容拦截 | rsfree（`4043e17b` / `b3e5ac22`） | `_content_filter_signal`：敏感词（`COMMON_SENSITIVE_WORDS` / `100041`）与图片审核（`new_sensitive`、`1026`+审核措辞）与状态码无关地按拒答处理，账号不罚、不重放、不回显被拒正文；没有审核码的 400 仍是 `client` |
 | 思考档位 `raccoon_thinking_level` 透传 | rsfree（`70ec873`，2026-12-15 实测） | 白名单放行该顶层字段（`off` / `level_1`…`level_5`，其余值本地丢弃）；只在客户端显式传时发，**不做默认注入最高档**；v1 非流式实测无效，只对流式（v2）有效；Anthropic 面不带此字段 |
+| 标准思考档位映射与模型能力声明 | niyou（`eb33938` / #179，v2.7.9） | `_standard_effort` / `_normalize_thinking` 将 `reasoning_effort`、`reasoningEffort`、`reasoning.effort` 和标准 `thinking` / `enable_thinking` 映射为 `raccoon_thinking_level`（`low→level_1`、`medium→level_3`、`high→level_5`，保留显式 `level_2/level_4`，关闭→`off`）。显式原生档位优先；模型规则可用 `override` 覆盖标准参数；保留已有 `extra_body` 直通。`/v1/models` 只声明上游的 `params.raccoon_thinking`，缺省不补默认档位。不改变默认请求或 v1/v2 路由；档位实际生效仍取决于上游模型，映射成功不等于线上效果实测。 |
 | 代理槽支持 SOCKS5 / SOCKS5H | niyou（`574c901` / #99，纯标准库 RFC 1928/1929） | `raccoon_socks5.py` + `_opener`，`socks5://` / `socks5h://` 含账号密码与远端 DNS |
 | 账号级治理字段 | niyou（v2.5.3） | `group` / `weight`(1..100，乘进选号权重) / `reserve_credits`（触线停派） / `disabled_models`（模型级禁用），随 `state.json` 落盘，面板行内可改，导入 JSON 也认 |
 | 非流式走同源 `/llm/v1` | rsfree（`41afa37`，2026-12-15 实测；本机复验） | `_chat_url`：请求体 `stream != true` 且基址以 `/v2` 结尾时改打 `/llm/v1/chat/completions`（绕开 v2 的 200109 锁、不扣积分）；v1 的 SSE 是坏的，流式仍走 v2；非 `/v2` 基址不猜路径 |

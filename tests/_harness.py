@@ -37,7 +37,7 @@ def new_data_dir(prefix="raccoon-test-"):
     os.environ["RACCOON_DATA_DIR"] = tmp.name
     os.environ.pop("ACCOUNTS_DIR", None)
     gw, rc, raccoon_settings = modules()
-    raccoon_settings._LOAD_CACHE.update({"key": None, "value": {}})
+    raccoon_settings._LOAD_CACHE.clear()
     raccoon_settings._LOAD_ERRORS.clear()
     gw.DATA_DIR = tmp.name
     rc.invalidate_pool()

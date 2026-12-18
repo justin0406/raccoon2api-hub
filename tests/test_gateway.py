@@ -85,6 +85,53 @@ class BasicTest(GatewayBase):
         self.assertEqual(status, 200)
         self.assertEqual(self.state.last_body.get("raccoon_thinking_level"), "level_5")
 
+    def test_standard_thinking_effort_reaches_routes_and_survives_retry(self):
+        status, _h, _data = self.chat(stream=False, reasoning_effort="low", max_tokens=16)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.state.last_body["raccoon_thinking_level"], "level_1")
+        self.assertEqual(self.state.last_chat_path, "/api/web/llm/v1/chat/completions")
+        self.assertEqual(self.state.last_body["max_tokens"], 2048)
+        self.state.empty_length_once = True
+        status, _h, _raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                  body=dict(CHAT, stream=True, reasoning_effort="high", max_tokens=16))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.state.last_body["raccoon_thinking_level"], "level_5")
+        self.assertEqual(self.state.last_chat_path, "/api/web/llm/v2/chat/completions")
+        self.assertEqual(self.state.last_body["max_tokens"], rc.ESCALATED_MAX_TOKENS)
+        self.assertNotIn("reasoning_effort", self.state.last_body)
+
+    def test_disabled_thinking_maps_to_off_on_v1(self):
+        status, _h, data = self.chat(stream=False, thinking={"type": "disabled"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], self.state.chat_text)
+        self.assertEqual(self.state.last_body["raccoon_thinking_level"], "off")
+        self.assertNotIn("extra_body", self.state.last_body)
+
+    def test_model_thinking_capability_list_and_chat(self):
+        model = self.state.catalog_categories[0]["models"][0]
+        model["params"] = {"raccoon_thinking": {
+            "supported": True, "can_disable": True, "default_level": "level_1",
+            "display_levels": [{"value": "level_1"}, {"value": "level_3"}, {"value": "level_5"}],
+        }}
+        rc.invalidate_models()
+        status, _h, models = H.call_json(self.base, "GET", "/v1/models")
+        self.assertEqual(status, 200)
+        entry = next(x for x in models["data"] if x["id"] == "raccoon-8c4485")
+        self.assertEqual(entry["reasoning_efforts"], ["low", "medium", "max"])
+        self.assertTrue(entry["reasoning_can_disable"])
+        self.assertEqual(entry["reasoning_default_effort"], "low")
+        self.assertEqual(entry["reasoning"]["supportedEfforts"], entry["reasoning_efforts"])
+        for other in ("sn-kimi-k3", rc.IMAGE_MODEL_ID):
+            missing = next(x for x in models["data"] if x["id"] == other)
+            self.assertNotIn("reasoning_efforts", missing)
+            self.assertNotIn("reasoning", missing)
+            self.assertNotIn("reasoning_can_disable", missing)
+            self.assertNotIn("reasoning_default_effort", missing)
+        status, _h, _raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                  body=dict(CHAT, stream=True, reasoning_effort="medium"))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.state.last_body["raccoon_thinking_level"], "level_3")
+
     def test_health(self):
         status, _h, data = H.call_json(self.base, "GET", "/health")
         self.assertEqual(status, 200)
@@ -567,6 +614,29 @@ class AdminTest(GatewayBase):
         self.assertEqual(data["live"]["rpm"], base_rpm + 1)
         self.assertGreaterEqual(data["live"]["tpm"], 1)
         self.assertEqual(data["live"]["active_chats"], 0)
+
+    def test_thinking_rule_precedence_via_settings_api(self):
+        self.assertIs(self.httpd.RequestHandlerClass, gw.Handler)
+        status, _h, _data = H.call_json(self.base, "POST", "/admin/settings", body={
+            "model_reasoning_efforts": {"raccoon-8c4485": {"effort": "low", "override": False}},
+        }, headers=self.auth)
+        self.assertEqual(status, 200)
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True, reasoning_effort="high"))
+        self.assertEqual(status, 200)
+        self.assertEqual(H.stream_text(H.sse_frames(raw)), self.state.chat_text)
+        self.assertEqual(self.state.last_body["raccoon_thinking_level"], "level_5")
+        status, _h, _data = H.call_json(self.base, "POST", "/admin/settings", body={
+            "model_reasoning_efforts": {"raccoon-8c4485": {"effort": "high", "override": True}},
+        }, headers=self.auth)
+        self.assertEqual(status, 200)
+        status, _h, _data = self.chat(stream=False, reasoning_effort="low",
+                                      extra_body={"thinking": {"type": "disabled"}, "keep": 1})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.state.last_body["raccoon_thinking_level"], "level_5")
+        self.assertEqual(self.state.last_body["extra_body"], {"keep": 1})
+        self.assertEqual(self.state.last_chat_path, "/api/web/llm/v1/chat/completions")
+        self.assertEqual(len(self.chat_requests()), 2)
 
     def test_state_shape(self):
         status, _h, data = H.call_json(self.base, "GET", "/admin/state", headers=self.auth)
