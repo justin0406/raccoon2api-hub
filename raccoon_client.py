@@ -167,6 +167,19 @@ CHAT_FIELD_ALLOWLIST = (
 #: display_levels / default_level）。只在客户端显式传时放行，不做默认注入；
 #: v1 非流式实测无效，只对流式（v2）有意义。
 RACCOON_THINKING_LEVELS = ("off", "level_1", "level_2", "level_3", "level_4", "level_5")
+#: 标准 effort 与原生档位（niyou #179）；未列出的标准值不猜原生档位。
+_RACCOON_EFFORT_TO_LEVEL = {
+    "off": "off", "none": "off", "disabled": "off", "false": "off",
+    "minimal": "level_1", "low": "level_1",
+    "medium": "level_3", "med": "level_3", "normal": "level_3", "auto": "level_3",
+    "high": "level_5", "xhigh": "level_5", "very_high": "level_5", "max": "level_5",
+    "level_1": "level_1", "level_2": "level_2", "level_3": "level_3",
+    "level_4": "level_4", "level_5": "level_5",
+}
+_RACCOON_LEVEL_TO_EFFORT = {
+    "level_1": "low", "level_2": "low", "level_3": "medium",
+    "level_4": "high", "level_5": "max",
+}
 #: 客户端常带、但上游是否接受未实测的字段；默认不发，可在配置 chat_extra_fields 里放行。
 CHAT_OPTIONAL_FIELDS = (
     "top_k", "presence_penalty", "frequency_penalty", "n", "seed",
@@ -2990,6 +3003,38 @@ def _as_int(val):
         return 0
 
 
+def _raccoon_thinking_capability(params):
+    """仅回传目录明确声明的原生档位；无声明不为模型编造能力。"""
+    if not isinstance(params, dict) or not isinstance(params.get("raccoon_thinking"), dict):
+        return None
+    raw = params["raccoon_thinking"]
+    supported = raw.get("supported")
+    levels = raw.get("display_levels")
+    if type(supported) is not bool or isinstance(levels, (str, bytes, dict)):
+        return None
+    if levels is not None and not isinstance(levels, (list, tuple)):
+        return None
+    efforts = []
+    for item in levels or ():
+        value = item.get("value") if isinstance(item, dict) else item
+        effort = _RACCOON_LEVEL_TO_EFFORT.get(str(value or "").strip().lower())
+        if effort and effort not in efforts:
+            efforts.append(effort)
+    if not supported and not efforts:
+        return None
+    can_disable = raw.get("can_disable")
+    if type(can_disable) is not bool:
+        # 目录未声明是否可关闭时，有 off 才说明能关闭。
+        can_disable = any(
+            isinstance(item, dict)
+            and str(item.get("value") or "").strip().lower() == "off"
+            for item in levels or ()
+        )
+    default_effort = _RACCOON_LEVEL_TO_EFFORT.get(
+        str(raw.get("default_level") or "").strip().lower()) if supported else None
+    return {"efforts": efforts, "can_disable": can_disable, "default_effort": default_effort}
+
+
 def _normalize_catalog_entry(entry, category="", default_id=""):
     if not isinstance(entry, dict):
         return None
@@ -3016,6 +3061,7 @@ def _normalize_catalog_entry(entry, category="", default_id=""):
 
     tags = [str(t).strip().lower() for t in (entry.get("tags") or []) if isinstance(t, str)]
     visible = entry.get("visible", True) is not False
+    thinking = _raccoon_thinking_capability(params)
     credits = ""
     mult = _as_float(entry.get("billing_multiplier"))
     if mult is not None and mult > 0:
@@ -3038,14 +3084,14 @@ def _normalize_catalog_entry(entry, category="", default_id=""):
             free_note = free_note or "限时免费"
     else:
         b_status = ""
-    return {
+    item = {
         "id": mid,
         "name": name,
         "description": desc,
         "is_default": is_default,
         "context_window": pick_num("context_window", "contextWindow"),
         "max_tokens": pick_num("max_tokens", "maxTokens", "max_output_tokens"),
-        "reasoning": any(t in ("thinking", "reasoning") for t in tags),
+        "reasoning": bool(thinking and thinking["efforts"]) or any(t in ("thinking", "reasoning") for t in tags),
         "vision": any(t in ("vision", "image", "vl") for t in tags),
         "credits": credits,
         "billing_status": b_status,
@@ -3054,6 +3100,9 @@ def _normalize_catalog_entry(entry, category="", default_id=""):
         "visible": visible,
         "category": category,
     }
+    if thinking:
+        item["reasoning_capability"] = thinking
+    return item
 
 
 def _parse_catalog(data):
@@ -3160,6 +3209,20 @@ def _format_model_entry(item, now):
         entry["base_credits"] = item["base_credits"]
     if item.get("category"):
         entry["category"] = item["category"]
+    capability = item.get("reasoning_capability") if isinstance(item.get("reasoning_capability"), dict) else None
+    thinking = {**capability, "supported": reasoning} if capability and reasoning else None
+    if thinking:
+        if thinking.get("efforts"):
+            entry["reasoning_efforts"] = list(thinking["efforts"])
+        entry["reasoning_can_disable"] = thinking["can_disable"]
+        if thinking.get("default_effort"):
+            entry["reasoning_default_effort"] = thinking["default_effort"]
+        entry["reasoning"] = {
+            "supported": bool(entry["supports_reasoning"]),
+            "supportedEfforts": list(thinking.get("efforts") or ()),
+            "canDisableThinking": thinking["can_disable"],
+            **({"defaultEffort": thinking["default_effort"]} if thinking.get("default_effort") else {}),
+        }
     if item.get("description"):
         entry["description"] = item["description"]
     if item.get("is_default"):
@@ -3506,45 +3569,97 @@ def _apply_field_allowlist(body, cfg=None):
     return dropped
 
 
-def _normalize_thinking(body):
-    """只有 extra_body.thinking.type 真正生效；reasoning_effort / enable_thinking / 顶层 thinking 统一翻译。"""
-    extra = body.get("extra_body")
-    if not isinstance(extra, dict):
-        extra = {}
+_LEGACY_THINKING_KEYS = ("reasoning_effort", "reasoningEffort", "reasoning", "thinking", "enable_thinking")
+
+
+def _standard_rule_level(effort):
+    return "off" if effort == "none" else {
+        "minimal": "level_1", "low": "level_1", "medium": "level_3",
+        "high": "level_5", "xhigh": "level_5", "max": "level_5",
+    }.get(effort, "level_3")
+
+
+def _standard_effort(body, rule_input=False):
+    """从显式标准参数取值；规则注入的 none 只作为回退，不覆盖客户端显式参数。"""
+    block = body.get("thinking")
+    if rule_input:
+        effort = body.get("reasoning_effort")
+    else:
+        effort = body.get("reasoning_effort") or body.get("reasoningEffort")
+        reasoning = body.get("reasoning")
+        if not isinstance(reasoning, dict):
+            reasoning = {}
+        reasoning_effort = reasoning.get("effort")
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip():
+            effort = reasoning_effort
+        if effort is None:
+            evidence = block if isinstance(block, (dict, str)) and block else body.get("enable_thinking")
+            if isinstance(evidence, dict):
+                kind = str(evidence.get("type") or "").strip().lower()
+                effort = "off" if kind in ("disabled", "off", "none") else (
+                    "medium" if kind in ("enabled", "adaptive") else "")
+            elif isinstance(evidence, str):
+                low = evidence.strip().lower()
+                effort = "off" if low in ("disabled", "disable", "off", "none", "false", "0") else (
+                    "medium" if low in ("enabled", "adaptive", "true", "1", "on", "yes") else effort)
+            elif type(evidence) in (bool, int):
+                effort = "medium" if evidence else "off"
+    if isinstance(effort, str):
+        value = effort.strip().lower()
+        if value in ("1", "on", "yes"):
+            return "level_3"
+        return _RACCOON_EFFORT_TO_LEVEL.get(value)
+    return _RACCOON_EFFORT_TO_LEVEL.get(str(effort or "").strip().lower()) if type(effort) in (bool, int) else None
+
+
+def _normalize_thinking(body, rule=None):
+    """显式原生档位优先；规则/标准参数映射私有档位；原有直通开关保持原样。"""
+    native_present = "raccoon_thinking_level" in body
+    native = body.pop("raccoon_thinking_level", None)
+    extra_present = "extra_body" in body
+    extra_body = body.pop("extra_body", None)
+    extra = extra_body if isinstance(extra_body, dict) else {}
     thinking = extra.get("thinking")
-    if not isinstance(thinking, dict):
-        thinking = None
-    if thinking is None:
-        typ = ""
-        raw = body.get("thinking")
-        if isinstance(raw, dict):
-            typ = str(raw.get("type") or "").strip().lower()
-        elif isinstance(raw, str):
-            typ = raw.strip().lower()
-        if not typ:
-            enable = body.get("enable_thinking")
-            if isinstance(enable, bool):
-                typ = "enabled" if enable else "disabled"
-            elif isinstance(enable, str):
-                typ = ("enabled" if enable.strip().lower() in ("1", "true", "on", "yes")
-                       else "disabled")
-        if not typ:
-            effort = str(body.get("reasoning_effort") or "").strip().lower()
-            if effort:
-                typ = "disabled" if effort in ("none", "off", "disabled", "false", "0") else "enabled"
-        if typ:
-            if typ in ("off", "none", "false", "0", "disable", "disabled"):
-                typ = "disabled"
-            elif typ not in ("enabled", "adaptive"):
-                typ = "enabled"
-            thinking = {"type": typ}
-    for key in ("thinking", "reasoning_effort", "enable_thinking"):
-        body.pop(key, None)
-    if thinking is not None:
-        extra = dict(extra)
-        extra["thinking"] = thinking
+    # 独立的规则覆盖只在配置 override=true 时生效；原有直接开关继续直通。
+    is_override = bool(body.pop("_rule_override", False))
+    is_rule_none = bool(body.pop("_rule_none", False))
+    caller_switch = extra_present and isinstance(thinking, dict) and not is_override and not is_rule_none
+    rule = rule if isinstance(rule, dict) else {}
+    native_level = native.strip() if isinstance(native, str) and native.strip() in RACCOON_THINKING_LEVELS else ""
+
+    def finish_level(level):
+        body["raccoon_thinking_level"] = level
+        for key in _LEGACY_THINKING_KEYS:
+            body.pop(key, None)
+        if extra_present:
+            body["extra_body"] = extra
+        return None
+
+    level = _standard_effort(body)
+    if native_present:
+        if native_level:
+            return finish_level(native_level)
+        if not native_level:
+            for key in _LEGACY_THINKING_KEYS:
+                body.pop(key, None)
+            if extra_present:
+                body["extra_body"] = extra
+        return None
+    if caller_switch and not is_override:
         body["extra_body"] = extra
-    return thinking
+        return None
+    if is_override and thinking == {"type": "disabled"}:
+        extra = dict(extra)
+        extra.pop("thinking", None)
+        body["extra_body"] = extra
+        return finish_level(_standard_rule_level(rule.get("effort")))
+    if level:
+        return finish_level(level)
+    if extra_present:
+        body["extra_body"] = extra
+    for key in _LEGACY_THINKING_KEYS:
+        body.pop(key, None)
+    return None
 
 
 def build_chat_body(payload, config=None):
@@ -3566,12 +3681,31 @@ def build_chat_body(payload, config=None):
         (cfg.get("accounts_dir") if isinstance(cfg, dict) else None)
         or raccoon_settings.accounts_dir()
     )
-    raccoon_settings.apply_model_reasoning_effort(
+    caller_native = isinstance(body.get("extra_body"), dict) and isinstance(body["extra_body"].get("thinking"), dict) and "raccoon_thinking_level" not in body
+    extra_input = bool(body.get("extra_body")) and not caller_native
+    native_level = body.get("raccoon_thinking_level")
+    has_native = isinstance(native_level, str) and native_level.strip() in RACCOON_THINKING_LEVELS
+    applied_rule = raccoon_settings.apply_model_reasoning_effort(
         body, body["model"], accounts_dir=accounts_dir
     )
-    _normalize_thinking(body)
-    for _marker in [k for k in body if str(k).startswith("_")]:
-        body.pop(_marker, None)
+    rule = raccoon_settings.model_reasoning_efforts(accounts_dir).get(body["model"].strip().lower(), {})
+    if applied_rule is not None:
+        if rule.get("override") and not has_native:
+            body["_rule_override"] = True
+            if applied_rule != "none" and extra_input:
+                # extra_body.thinking 来自我们写入，不是旧版直通客户端字段。
+                body.get("extra_body", {}).pop("thinking", None)
+            # override 的禁用同样按已验证的私有档位输出，避免与直通开关冲突。
+            body.pop("thinking", None)
+        elif applied_rule == "none" and not extra_input:
+            body["_rule_none"] = True
+        if has_native:
+            body["raccoon_thinking_level"] = native_level.strip()
+            body.pop("_rule_override", None)
+        elif rule.get("override") and extra_input and not has_native:
+            body["raccoon_thinking_level"] = _standard_rule_level(applied_rule)
+            body.pop("_rule_override", None)
+    _normalize_thinking(body, rule)
     if isinstance(body.get("messages"), list):
         msgs = normalize_roles(body["messages"])
         msgs = [m for m in msgs if isinstance(m, dict)]
@@ -3592,6 +3726,12 @@ def build_chat_body(payload, config=None):
                 if float(body[key]) < floor:
                     body[key] = floor
     _apply_compaction_floor(body, cfg)
+    if isinstance(body.get("thinking"), str) and _chat_url(
+            {"stream": body.get("stream")}).startswith(LLM_BASE.rstrip("/") + "/v1/"):
+        # 未映射的旧字符串别名仍走兼容开关，不让 v1 丢模板字段。
+        raw = body.pop("thinking").strip().lower()
+        extra = body.setdefault("extra_body", {})
+        extra["thinking"] = {"type": "disabled" if raw in ("disabled", "disable", "off", "none", "false", "0") else "enabled"}
     _apply_field_allowlist(body, cfg)
     return body, turn_title
 
