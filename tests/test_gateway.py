@@ -27,7 +27,8 @@ class GatewayBase(unittest.TestCase):
             H.seed_account(self.data_dir, exp_offset=-10, source="desktop")
         elif self.seed:
             H.seed_account(self.data_dir)
-        H.enable(self.data_dir)
+        # 网关测试只断言显式请求；关闭后台自动签到，避免其请求覆盖假上游的 last_body。
+        H.enable(self.data_dir, credits_auto_claim=False)
         self.srv, self.state, self.upstream, self.restore = H.start_upstream()
         self.httpd, self.base = H.start_gateway()
         self._saved = (gw.API_KEY, gw.ADMIN_PASSWORD)
