@@ -192,6 +192,11 @@ pre{background:#12151b;border:1px solid var(--line);border-radius:8px;padding:10
 const $ = (id) => document.getElementById(id);
 let STATE = null;
 let OAUTH = null;
+let ACCOUNT_ROWS = [];
+const CLAIM_WATCH = {};
+const CLAIM_PAGE_FALLBACK = 'https://xiaohuanxiong.com/work/home';
+const CLAIM_WATCH_MS = 180000;
+const CLAIM_WATCH_AT = [20000, 60000];
 
 function toast(msg, bad) {
   const el = $('toast');
@@ -282,8 +287,8 @@ function statusTags(a) {
   const ck = a.checkin || {};
   if (ck.status === 'manual') {
     const pts = ck.pending_points ? ' ' + esc(ck.pending_points) : '';
-    out.push('<a class="tag warn" target="_blank" rel="noreferrer" ' +
-      'href="' + esc(ck.claim_url || 'https://xiaohuanxiong.com/') + '">待领' + pts + '</a>');
+    out.push('<a class="tag warn" target="_blank" rel="noreferrer" data-claim="' + esc(a.uid) + '" ' +
+      'href="' + esc(ck.claim_url || CLAIM_PAGE_FALLBACK) + '">待领' + pts + '</a>');
   }
   return out.join(' ');
 }
@@ -291,10 +296,13 @@ function statusTags(a) {
 async function loadAccounts() {
   const data = await api('GET', '/admin/accounts');
   const rows = data.accounts || [];
+  ACCOUNT_ROWS = rows;
   $('acctBody').innerHTML = rows.map((a) => {
     const c = a.credits || {};
     const credit = a.credits ? `${c.remain ?? '—'}（日 ${c.daily ?? 0} / 月 ${c.monthly ?? 0}）` : '—';
+    const manual = (a.checkin || {}).status === 'manual';
     const acts = [
+      ...(manual ? [['claim', '领取']] : []),
       ['test', '测试'], ['checkin', '签到'], ['credits', '积分'], ['bind-device', '绑设备'],
       [a.disabled ? 'enable' : 'disable', a.disabled ? '启用' : '停用'],
       ['clear-cooldown', '解冷却'], ['delete', '删除'],
@@ -330,22 +338,99 @@ function renderClaimBar(rows) {
   const who = manual.length === 1
     ? (manual[0].nickname || manual[0].uid)
     : `${manual.length} 个账号`;
-  $('claimText').textContent = `${who} 今日 ${pts} 积分待领取（上游要求验证码）`;
-  const url = (manual[0].checkin || {}).claim_url || 'https://xiaohuanxiong.com/';
+  $('claimText').textContent =
+    `${who} 今日 ${pts} 积分待领取：打开官方页面 → 点「领取积分」→ 过验证码 → 本页自动确认`;
+  const url = (manual[0].checkin || {}).claim_url || CLAIM_PAGE_FALLBACK;
   $('claimLink').href = url;
+  $('claimLink').dataset.claim = manual[0].uid;
   bar.classList.add('on');
 }
 
 $('acctBody').addEventListener('click', async (ev) => {
+  const link = ev.target.closest('a[data-claim]');
+  if (link) { ev.preventDefault(); openClaim(link.dataset.claim); return; }
   const btn = ev.target.closest('button[data-act]');
   if (!btn) return;
   const act = btn.dataset.act, uid = btn.dataset.uid;
+  if (act === 'claim') { openClaim(uid); return; }
   if (act === 'delete' && !confirm('确认删除该账号？')) return;
   try {
     const res = await api('POST', '/admin/accounts/' + act, { uid });
     toast(res.message || '完成');
     await loadAccounts();
   } catch (e) { toast(e.message, true); }
+});
+
+// ---- 半自动领取：打开官方页面人工过验证码，回来后自动回读流水确认 ----
+function claimUrlOf(uid) {
+  const row = (ACCOUNT_ROWS || []).find((a) => a.uid === uid) || {};
+  return (row.checkin || {}).claim_url || CLAIM_PAGE_FALLBACK;
+}
+
+function stopClaimWatch(uid) {
+  const w = CLAIM_WATCH[uid];
+  if (!w) return;
+  w.timers.forEach((t) => clearTimeout(t));
+  delete CLAIM_WATCH[uid];
+}
+
+async function recheckClaim(uid, final) {
+  const w = CLAIM_WATCH[uid];
+  if (!w || w.busy) return;
+  w.busy = true;
+  w.lastAt = Date.now();
+  try {
+    const res = await api('POST', '/admin/accounts/checkin', { uid });
+    const st = res.status || '';
+    if (res.ok && (st === 'already' || st === 'ok')) {
+      stopClaimWatch(uid);
+      toast('已到账：' + (res.message || st));
+      await loadAccounts();
+      return;
+    }
+    if (final || Date.now() >= w.until) {
+      stopClaimWatch(uid);
+      toast(res.message || '仍未到账，可再点「已领，重检」', true);
+      await loadAccounts();
+    }
+  } catch (e) {
+    if (final) { stopClaimWatch(uid); toast(e.message, true); }
+  } finally {
+    if (CLAIM_WATCH[uid] === w) w.busy = false;
+  }
+}
+
+function startClaimWatch(uid) {
+  stopClaimWatch(uid);
+  const w = { timers: [], until: Date.now() + CLAIM_WATCH_MS, busy: false, lastAt: Date.now() };
+  CLAIM_WATCH[uid] = w;
+  CLAIM_WATCH_AT.forEach((ms) => w.timers.push(setTimeout(() => recheckClaim(uid), ms)));
+  w.timers.push(setTimeout(() => recheckClaim(uid, true), CLAIM_WATCH_MS));
+}
+
+function openClaim(uid) {
+  if (!uid) return;
+  window.open(claimUrlOf(uid), '_blank', 'noopener');
+  startClaimWatch(uid);
+  toast('已打开官方页面：登录该账号 → 点「领取积分」→ 过验证码，回来后自动确认');
+}
+
+function onClaimReturn() {
+  if (document.visibilityState && document.visibilityState !== 'visible') return;
+  Object.keys(CLAIM_WATCH).forEach((uid) => {
+    const w = CLAIM_WATCH[uid];
+    if (!w || w.busy || Date.now() - w.lastAt < 8000) return;
+    recheckClaim(uid);
+  });
+}
+window.addEventListener('focus', onClaimReturn);
+document.addEventListener('visibilitychange', onClaimReturn);
+
+$('claimLink').addEventListener('click', (ev) => {
+  const uid = $('claimLink').dataset.claim;
+  if (!uid) return;
+  ev.preventDefault();
+  openClaim(uid);
 });
 
 $('acctBody').addEventListener('change', async (ev) => {

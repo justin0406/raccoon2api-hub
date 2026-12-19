@@ -730,7 +730,9 @@ class ManualDailyClaimTest(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["pending_points"], 300)
         self.assertIn("待人工领取", res["message"])
-        self.assertTrue(res["claim_url"].startswith("https://xiaohuanxiong.com"))
+        self.assertEqual(res["claim_url"], rc.CLAIM_PAGE)
+        self.assertTrue(rc.CLAIM_PAGE.endswith("/work/home"),
+                        "领取入口应指向官方「领取积分」按钮页")
         self.assertEqual(len(calls), 1, "只该探一次 prepare，不再打旧 grant 接口")
         # manual 不等于已处理：不打 checked_in，否则白天重试被跳过、误判无法自愈
         self.assertNotEqual(acct.auth.get("checked_in"), rc._beijing_today())
@@ -743,6 +745,14 @@ class ManualDailyClaimTest(unittest.TestCase):
             res = rc._checkin_account(self._acct())
         self.assertNotEqual(res["status"], "manual")
         self.assertNotIn("pending_points", res)
+
+    def test_view_normalizes_stale_claim_url(self):
+        acct = self._acct()
+        acct.checkin = {"status": "manual", "pending_points": 300,
+                        "claim_url": "https://xiaohuanxiong.com/"}
+        self.assertEqual(acct.view()["checkin"]["claim_url"], rc.CLAIM_PAGE)
+        self.assertEqual(acct.checkin["claim_url"], "https://xiaohuanxiong.com/",
+                         "只改视图副本，不回写 state")
 
     def test_granted_today_short_circuits_without_probe(self):
         bills = [{"biz_type": "daily_grant",

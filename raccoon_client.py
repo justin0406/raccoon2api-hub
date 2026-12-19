@@ -77,8 +77,10 @@ EP_BALANCE = "/balance"
 EP_BILLS = "/bills"
 EP_DAILY_CLAIM_PREPARE = "/daily-claim/prepare"
 EP_DAILY_CLAIM = "/daily-claim"
-#: 每日积分领取页（上游要求阿里云验证码，只能人工点）。
-CLAIM_PAGE = ORIGIN + "/"
+#: 每日积分领取入口（上游要求阿里云验证码，只能人工点）。`/work/home` 是官方页面
+#: 上「领取积分」按钮所在页（niyou #182 浏览器实测）：页面在浏览器会话内自己
+#: prepare + daily-claim，网关只给入口并回读流水确认，不代领、不碰验证码。
+CLAIM_PAGE = ORIGIN + "/work/home"
 
 #: prepare 之后等多久重读流水（上游放行时到账记录晚几秒落库）。
 DAILY_GRANT_SETTLE_SECONDS = 5.0
@@ -1347,6 +1349,11 @@ class RaccoonAccount(object):
                     "unit": "积分",
                 }
         exp_ts = self.expires_at()
+        checkin = self.checkin
+        if isinstance(checkin, dict) and checkin.get("status") == "manual":
+            # 领取入口以当前 CLAIM_PAGE 为准：state.json 里存的可能是旧地址。
+            checkin = dict(checkin)
+            checkin["claim_url"] = CLAIM_PAGE
         return {
             "name": self.name,
             "uid": self.uid,
@@ -1354,7 +1361,7 @@ class RaccoonAccount(object):
             "user_name": self.nickname,
             "email": self.email,
             "credits": credits,
-            "checkin": self.checkin,
+            "checkin": checkin,
             "disabled": self.disabled,
             "needs_relogin": bool(self.needs_relogin),
             "session_capped": bool(auth_copy.get("session_capped")),
