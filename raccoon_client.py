@@ -18,11 +18,13 @@ import hmac
 import io
 import json
 import os
+import platform
 import queue
 import random
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -112,8 +114,13 @@ CLIENT_CHANNEL = "official"
 #: 「非官方客户端」排查里最可疑的自识别信号（作者声明不等于唯一成因）。
 #: 版本号对齐桌面端 v1.3.2（niyou c729e368 / rsfree 46b6c3e1）；Chrome/Electron 段沿用
 #: 本仓既有取值（与 niyou 默认 UA 一致，rsfree 记的是 146/41，本地未抓包实测，不混拼）。
-#: 需要自报家门时用 WB_RACCOON_USER_AGENT 覆盖。
+#: 管理面（目录/积分/绑定等）UA 覆盖；chat 走官方 SDK 指纹，不受此覆盖。
 _UA_OVERRIDE = os.environ.get("WB_RACCOON_USER_AGENT")
+#: 官方桌面端 chat 的 Python SDK 指纹（niyou #171 / 601d870，SDK 2.8.0）。
+#: 该指纹只用于 chat；管理接口/目录/积分仍用桌面端 UA（_UA_OVERRIDE 只作用于那里）。
+SDK_VERSION = "2.8.0"
+SDK_PYTHON_VERSION = "3.12.13"
+CHAT_USER_AGENT = "AsyncOpenAI/Python " + SDK_VERSION
 
 
 def _desktop_ua(version):
@@ -143,6 +150,7 @@ SOFT_COOLDOWN = 60.0
 SOFT_COOLDOWN_MAX = 600.0
 RATE_ERR_CAP = 6
 RATE_WINDOW_SECONDS = 60.0
+HOURLY_WINDOW_SECONDS = 3600.0
 RATE_PENALTY_WINDOW = 600.0
 RATE_RETRY_BACKOFF_BASE = 0.25
 RATE_RETRY_BACKOFF_MAX = 2.0
@@ -196,6 +204,11 @@ COMPACT_MIN_MAX_TOKENS = 32768
 #: rsfree 2026-12-15 实测约 7h 才自动解、锁期内重试可能加重标记 → 停放 4h。
 RESTRICT_TTL = 14400.0
 RESTRICT_JITTER = 600.0
+#: 账号级风控业务码整号停手时长（niyou #171，200108 12h / 200109 4h）。
+RISK_CONTROL_COOLDOWNS = {"200108": 12 * 3600.0, "200109": 4 * 3600.0}
+#: 上游实测约 50 次/小时成功调用触发 200109；默认留余量。0 = 关闭，上限 50。
+HOURLY_LIMIT_DEFAULT = 40
+HOURLY_LIMIT_MAX = 50
 #: 生图遇到上游排队限流（200103）时原地等待重试的次数与间隔。
 IMAGE_LIMITER_RETRIES = 3
 IMAGE_LIMITER_WAIT = 2.0
@@ -216,6 +229,7 @@ DEFAULTS = {
     "image_cost_points": 0.0,
     "models_ttl_seconds": CATALOG_TTL,
     "max_concurrent": 2,
+    "hourly_limit": HOURLY_LIMIT_DEFAULT,
     "busy_wait_seconds": BUSY_WAIT_SECONDS,
     "client_version": DEFAULT_CLIENT_VERSION,
     "min_output_tokens": 2048,
@@ -387,6 +401,20 @@ def _positive_int(value, default, low, high):
     except (TypeError, ValueError):
         return int(default)
     return min(max(out, int(low)), int(high))
+
+
+def _hourly_limit(value):
+    """单号 1h 成功调用预算：0=关，上限 50；WB_RACCOON_HOURLY_LIMIT 覆盖配置。"""
+    out = _positive_int(value, DEFAULTS["hourly_limit"], 0, HOURLY_LIMIT_MAX)
+    env = os.environ.get("WB_RACCOON_HOURLY_LIMIT", "").strip()
+    if env:
+        try:
+            env_n = int(env)
+        except (TypeError, ValueError):
+            env_n = None
+        if env_n is not None and 0 <= env_n <= HOURLY_LIMIT_MAX:
+            out = env_n
+    return out
 
 
 def _alert_kind(value):
@@ -601,24 +629,35 @@ def _client_headers(config=None):
     }
 
 
-def _user_agent_for(config=None):
-    """对话请求的 UA：版本跟随配置里的 client_version，环境变量覆盖优先。"""
-    if _UA_OVERRIDE:
-        return _UA_OVERRIDE
-    return _desktop_ua(_norm_version((config or {}).get("client_version")))
+def _sdk_client_headers(config=None):
+    """官方桌面端 chat 的完整指纹（niyou #171 / 601d870）。
 
-
-def _bound_device_id(acct):
-    """已绑定设备的账号才带 X-Client-Device-ID（与绑定/心跳同一份持久化 id）。
-
-    未绑定或没有 id 的号不带：绑了设备却不带设备身份才是风控眼里的矛盾信号
-    （rsfree 46b6c3e1），反过来给未绑号硬塞一个 id 属于自造身份。
+    桌面端 chat 是 AsyncOpenAI Python SDK 形状：SDK 版本/运行时 + x-client-* +
+    每轮 Session/Turn 必须成组出现。管理面/目录/积分仍走 _client_headers。
+    chat 不再混入控制面的 X-Client-Device-ID。
     """
-    if not isinstance(acct, RaccoonAccount):
-        return ""
-    if str(acct.auth.get("device_bound") or "") != "bound":
-        return ""
-    return str(acct.auth.get("client_device_id") or "").strip()
+    h = _client_headers(config)
+    os_name = {"darwin": "MacOS", "win32": "Windows"}.get(sys.platform, "Linux")
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
+    if sys.platform == "win32" and machine in ("amd64", "x86_64"):
+        arch = "other:amd64"
+    h.update({
+        "User-Agent": CHAT_USER_AGENT,
+        "X-Stainless-Lang": "python",
+        "X-Stainless-Package-Version": SDK_VERSION,
+        "X-Stainless-OS": os_name,
+        "X-Stainless-Arch": arch,
+        "X-Stainless-Runtime": "CPython",
+        "X-Stainless-Runtime-Version": SDK_PYTHON_VERSION,
+        "X-Stainless-Async": "async:asyncio",
+        "X-Stainless-Retry-Count": "0",
+        "X-Stainless-Read-Timeout": "600.0",
+        "X-Client-OS-Version": "10.0.26100",
+    })
+    h.pop("X-Client-Device-ID", None)
+    h.pop("x-client-device-id", None)
+    return h
 
 
 # ---------------------------------------------------------------------------
@@ -718,6 +757,7 @@ def _normalize_config(raw, accounts_dir):
             DEFAULTS["models_ttl_seconds"], 60.0, 86400.0),
         "max_concurrent": _positive_int(
             raw.get("max_concurrent"), DEFAULTS["max_concurrent"], 1, 10),
+        "hourly_limit": _hourly_limit(raw.get("hourly_limit")),
         "busy_wait_seconds": _positive_float(
             raw.get("busy_wait_seconds"),
             DEFAULTS["busy_wait_seconds"], 0.0, 120.0),
@@ -1000,6 +1040,7 @@ class RaccoonAccount(object):
         self.last_used = 0.0
         self.rate_err_count = 0
         self.recent_requests = []
+        self.recent_successes = []
         self.recent_429s = []
         self.model_cool_until = {}
         self.models = []
@@ -1190,6 +1231,31 @@ class RaccoonAccount(object):
             self.recent_requests = [ts for ts in self.recent_requests if ts >= cutoff]
             return len(self.recent_requests)
 
+    def record_hourly_success(self, now=None):
+        """记录一次成功上游调用（滚动 1h；只放内存，与上游 Go 预算同语义）。"""
+        now = time.time() if now is None else float(now)
+        cutoff = now - HOURLY_WINDOW_SECONDS
+        with self._lock:
+            self.recent_successes = [ts for ts in self.recent_successes if ts >= cutoff]
+            self.recent_successes.append(now)
+
+    def recent_success_count(self, now=None):
+        now = time.time() if now is None else float(now)
+        cutoff = now - HOURLY_WINDOW_SECONDS
+        with self._lock:
+            self.recent_successes = [ts for ts in self.recent_successes if ts >= cutoff]
+            return len(self.recent_successes)
+
+    def hourly_available(self, now=None):
+        limit = int(self.pool.config.get("hourly_limit", DEFAULTS["hourly_limit"]) or 0)
+        if limit <= 0:
+            return True
+        return self.recent_success_count(now) < limit
+
+    def restricted(self, now=None):
+        now = time.time() if now is None else float(now)
+        return now < self.restricted_until
+
     def record_429(self, now=None):
         now = time.time() if now is None else float(now)
         cutoff = now - RATE_PENALTY_WINDOW
@@ -1310,6 +1376,8 @@ class RaccoonAccount(object):
             "last_error": self.last_error,
             "active_concurrent": self.active_concurrent,
             "max_concurrent": self.max_concurrent,
+            "hourly_limit": int(self.pool.config.get("hourly_limit", DEFAULTS["hourly_limit"]) or 0),
+            "hourly_used": self.recent_success_count(now),
             "token_remaining": _fmt_duration(self.token_remaining()) if exp_ts else "",
             "expires_at": (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(exp_ts))
                            if exp_ts else ""),
@@ -1347,6 +1415,7 @@ class RaccoonPool(object):
             entry = state.get(acct.uid) or {}
             acct.err_count = int(entry.get("err_count") or 0)
             acct.cool_until = float(entry.get("cool_until") or 0)
+            acct.restricted_until = float(entry.get("restricted_until") or 0)
             acct.disabled = bool(entry.get("disabled"))
             acct.disabled_reason = str(entry.get("reason") or "")
             acct.last_error = str(entry.get("last_error") or "")
@@ -1404,6 +1473,7 @@ class RaccoonPool(object):
                 "name": acct.uid,
                 "err_count": acct.err_count,
                 "cool_until": acct.cool_until,
+                "restricted_until": acct.restricted_until,
                 "disabled": acct.disabled,
                 "manual_disabled": bool(acct.manual_disabled),
                 "needs_relogin": bool(acct.needs_relogin),
@@ -1455,7 +1525,7 @@ class RaccoonPool(object):
                 disabled += 1
             elif acct.needs_relogin:
                 relogin += 1
-            elif now < acct.cool_until:
+            elif now < acct.cool_until or now < acct.restricted_until:
                 cooling += 1
             else:
                 healthy += 1
@@ -1559,6 +1629,7 @@ class RaccoonPool(object):
         acct.auth_err_count = 0
         acct.rate_err_count = 0
         acct.last_error = ""
+        acct.restricted_until = 0.0
         with acct._lock:
             acct.recent_429s = []
         acct.clear_model_cooldown()
@@ -1656,7 +1727,8 @@ class RaccoonPool(object):
             acct = self.get(sticky_uid)
             if (acct and acct.healthy(now) and acct.has_model(model)
                     and acct.model_usable(model, now)
-                    and acct.active_concurrent < acct.max_concurrent):
+                    and acct.active_concurrent < acct.max_concurrent
+                    and acct.hourly_available(now)):
                 return acct
         candidates = [
             a for a in accounts
@@ -1665,6 +1737,7 @@ class RaccoonPool(object):
             and a.healthy(now)
             and a.active_concurrent < a.max_concurrent
             and a.model_usable(model, now)
+            and a.hourly_available(now)
         ]
         capable = [a for a in candidates if a.has_model(model)]
         pool = capable or candidates
@@ -1730,7 +1803,22 @@ class RaccoonPool(object):
             and a.active_concurrent >= a.max_concurrent
         ]
 
-    def note_success(self, acct, model=""):
+    def hourly_limited_accounts(self, exclude=None, allowed_accounts=None):
+        """健康但已达滚动 1h 成功调用预算的账号（用于给出明确的 429 文案）。"""
+        exclude = set(exclude or ())
+        now = time.time()
+        with self._lock:
+            accounts = list(self.accounts)
+        return [
+            a for a in accounts
+            if a.uid not in exclude
+            and (allowed_accounts is None or a.uid in allowed_accounts)
+            and a.healthy(now)
+            and a.active_concurrent < a.max_concurrent
+            and not a.hourly_available(now)
+        ]
+
+    def note_success(self, acct, model="", count_hourly=True):
         changed = False
         if (acct.err_count or acct.cool_until or acct.last_error
                 or acct.auth_err_count or acct.rate_err_count):
@@ -1742,6 +1830,8 @@ class RaccoonPool(object):
             changed = True
         if model:
             acct.clear_model_cooldown(model)
+        if count_hourly:
+            acct.record_hourly_success()
         if changed:
             self.save_state()
 
@@ -1802,10 +1892,20 @@ class RaccoonPool(object):
         self.save_state()
         return delay
 
-    def note_restriction(self, acct, message, ttl=None):
-        """账号级风控限制：停放 ~2h + 随机错峰，只放内存，不写 state.json。"""
+    def note_restriction(self, acct, message, ttl=None, code=None):
+        """账号级风控：200108=12h / 200109=4h，落盘；其它措辞回落可配 TTL。
+
+        上游 #171 实测冷却期重试会续封，restricted_until 需跨重启保留；
+        手工「解冷却」走 clear_cooldown，才清掉它。
+        """
         now = time.time()
-        if ttl is None:
+        risk_code = str(code or "") if ttl is None else ""
+        if risk_code not in RISK_CONTROL_COOLDOWNS and ttl is None:
+            risk_code = _risk_control_code(message)
+        if risk_code in RISK_CONTROL_COOLDOWNS:
+            base = RISK_CONTROL_COOLDOWNS[risk_code]
+            jitter = 0.0
+        elif ttl is None:
             base = float(self.config.get("restrict_ttl_seconds", RESTRICT_TTL))
             jitter = max(0.0, float(self.config.get("restrict_jitter_seconds",
                                                     RESTRICT_JITTER)))
@@ -1816,6 +1916,7 @@ class RaccoonPool(object):
         acct.last_error = str(message or "")[:200]
         if delay > 0.0:
             acct.restricted_until = max(acct.restricted_until, now + delay)
+        self.save_state()
         _alert_webhook(self.config, "restricted",
                        message or "账号级风控限制", uid=acct.uid)
         return delay
@@ -1890,6 +1991,19 @@ def _limiter_signal(lower):
     return ("limiter_request_error" in lower
             or "request exceed max time" in lower
             or "200103" in lower)
+
+
+def _risk_control_code(text):
+    """提取账号级风控业务码；措辞命中按 200109（niyou #171 的官方文案）。"""
+    raw = str(text or "")
+    if "200108" in raw:
+        return "200108"
+    if "200109" in raw:
+        return "200109"
+    for phrase in ("存在异常调用", "检测到异常调用", "非官方客户端"):
+        if phrase in raw:
+            return "200109"
+    return ""
 
 
 def _restricted_signal(lower):
@@ -2067,7 +2181,11 @@ def _raise_classified(kind, status, message, code=None):
     if kind == "session_dead":
         raise RaccoonAuthError(message, status=status or 401, code=code)
     if kind == "restricted":
-        raise RaccoonRestricted(message, status=status or 400, code="RESTRICTED")
+        risk_code = str(code or "")
+        if risk_code not in RISK_CONTROL_COOLDOWNS:
+            risk_code = _risk_control_code(message) or ""
+        raise RaccoonRestricted(message, status=status or 400,
+                                code=risk_code or "RESTRICTED")
     if kind == "client":
         raise RaccoonBadRequest(message, status=status or 400, code=code)
     if kind == "not_found":
@@ -2223,6 +2341,9 @@ def _refresh_once(acct, cfg):
 
 def _ensure_token(acct, cfg=None, force=False, failed_token=None):
     cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
+    if acct.restricted():
+        raise RaccoonRestricted("账号风控冷却中，已暂停所有上游请求",
+                                status=429, code="RESTRICTED")
     if acct.session_capped():
         raise RaccoonAuthError("小浣熊会话已达 30 天上限，请重新登录", status=401)
     if acct.desktop_imported() and not cfg.get("refresh_desktop_imports", False):
@@ -3239,7 +3360,7 @@ def model_entries(config):
     merged = []
     seen = set()
     for acct in list(pool.accounts):
-        if acct.disabled:
+        if acct.disabled or acct.restricted():
             continue
         try:
             _ensure_token(acct, config)
@@ -3309,7 +3430,7 @@ def invalidate_models():
 def refresh_models(config):
     pool = pool_for(config["accounts_dir"], trigger_auto=False)
     for acct in list(pool.accounts):
-        if acct.disabled:
+        if acct.disabled or acct.restricted():
             continue
         try:
             _ensure_token(acct, config)
@@ -4098,25 +4219,39 @@ def _safe_header_title(title):
         return urllib.parse.quote(val, safe="")
 
 
-_SESSION_TURNS = {}
-_SESSION_TURNS_LOCK = threading.Lock()
+_SESSION_IDS = {}
+_SESSION_IDS_LOCK = threading.Lock()
+SESSION_ID_TTL = 2 * 3600.0
+SESSION_ID_CAP = 256
 
 
-def _session_identity(session_key):
-    """稳定的 X-RACCOON-Session-ID 与自增 Turn-ID（积分按 biz_id=session:turn 归因）。"""
-    seed = str(session_key or "").strip()
-    if not seed:
-        return "", ""
-    digest = hashlib.sha256(("raccoon-session:" + seed).encode("utf-8")).hexdigest()
-    session_id = "ses-%s-%s-%s-%s-%s" % (digest[0:8], digest[8:12], digest[12:16],
-                                        digest[16:20], digest[20:32])
-    with _SESSION_TURNS_LOCK:
-        turn = _SESSION_TURNS.get(session_id, 0) + 1
-        _SESSION_TURNS[session_id] = turn
-        if len(_SESSION_TURNS) > 4096:
-            for key in list(_SESSION_TURNS)[:1024]:
-                _SESSION_TURNS.pop(key, None)
-    return session_id, "%s-turn-%d" % (session_id, turn)
+def _conversation_session_id(uid, body):
+    """X-RACCOON-Session-ID：sess-0-<8hex>，按 uid+首条 user 消息，2h 滑动 TTL。
+
+    官方桌面端（niyou #171 / 601d870）的 chat 指纹要求这一形状；账号轮询/
+    会话亲和仍由 session_key 与 pool.bind_session 单独决定，不绑死同一账号。
+    """
+    first_user = None
+    try:
+        for message in (body or {}).get("messages") or []:
+            if isinstance(message, dict) and message.get("role") == "user":
+                first_user = json.dumps(message, ensure_ascii=False, sort_keys=True)
+                break
+    except Exception:
+        first_user = None
+    key = "%s|%s" % (uid, first_user or "default")
+    now = time.time()
+    with _SESSION_IDS_LOCK:
+        entry = _SESSION_IDS.get(key)
+        if entry and now - entry[1] < SESSION_ID_TTL:
+            _SESSION_IDS[key] = (entry[0], now)
+            return entry[0]
+        if len(_SESSION_IDS) >= SESSION_ID_CAP:
+            oldest = min(_SESSION_IDS.items(), key=lambda kv: kv[1][1])
+            _SESSION_IDS.pop(oldest[0], None)
+        sid = "sess-0-" + secrets.token_hex(4)
+        _SESSION_IDS[key] = (sid, now)
+        return sid
 
 
 def _chat_url(body, base=None):
@@ -4132,25 +4267,19 @@ def _chat_url(body, base=None):
     return base + EP_CHAT
 
 
-def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
-                      session_id="", turn_id=""):
+def _client_chat_once(acct, body, cfg, requested_model, turn_title=""):
     url = _chat_url(body)
     headers = _auth_headers(acct, cfg)
+    headers.update(_sdk_client_headers(cfg))
     headers.update({
         "Content-Type": "application/json",
-        "Accept": "*/*",
+        "Accept": "application/json",
         "Cache-Control": "no-cache",
         "Accept-Encoding": "identity",
-        "User-Agent": _user_agent_for(cfg),
+        "X-RACCOON-Session-ID": _conversation_session_id(acct.uid, body),
+        "X-RACCOON-Turn-ID": str(uuid.uuid4()),
+        "X-RACCOON-Call-Kind": "main",
     })
-    dev_id = _bound_device_id(acct)
-    if dev_id:
-        # 对话请求带上与绑定/心跳同一份设备 id（rsfree 46b6c3e1 / niyou c729e368）
-        headers["X-Client-Device-ID"] = dev_id
-    if session_id:
-        headers["X-RACCOON-Session-ID"] = session_id
-    if turn_id:
-        headers["X-RACCOON-Turn-ID"] = turn_id
     if turn_title:
         safe_title = _safe_header_title(turn_title)
         if safe_title:
@@ -4171,7 +4300,8 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
         err_text = err_raw.decode("utf-8", "replace")
         msg = _error_text(err_raw) or ("HTTP %d" % exc.code)
         kind = _classify_error(exc.code, err_text)
-        _raise_classified(kind, exc.code, msg)
+        _raise_classified(kind, exc.code, msg,
+                          code=_risk_control_code(err_text) or None)
     except (urllib.error.URLError, socket.timeout, TimeoutError,
             ConnectionError, OSError) as exc:
         reason = getattr(exc, "reason", None) or exc
@@ -4200,7 +4330,8 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
                 kind,
                 403 if kind == "rejected" else (
                     429 if kind in ("plan_limit", "soft_rate") else 502),
-                _error_text(raw_str.encode("utf-8")))
+                _error_text(raw_str.encode("utf-8")),
+                code=_risk_control_code(raw_str) or None)
         if wrapped is None:
             raise RaccoonServerError("上游非流式响应无法解析", status=502)
         return RaccoonStream(wrapped, requested_model, acct, acct.pool)
@@ -4232,7 +4363,8 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="",
             status = 403 if kind == "rejected" else (
                 429 if kind in ("plan_limit", "soft_rate") else (
                     401 if kind == "session_dead" else 502))
-            _raise_classified(kind, status, _error_text(raw_str.encode("utf-8")))
+            _raise_classified(kind, status, _error_text(raw_str.encode("utf-8")),
+                              code=_risk_control_code(raw_str) or None)
     raw = _HeartbeatRaw(
         _ReplayRaw(peeked, resp),
         float(cfg.get("stream_heartbeat_seconds", 15.0)))
@@ -4252,7 +4384,6 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
               exclude_accounts=None):
     pool = pool_for(config["accounts_dir"])
     requested_model = str(body.get("model") or DEFAULT_MODEL)
-    session_id, turn_id = _session_identity(session_key)
     exclude = set(exclude_accounts or ())
     last_error = None
     wait_budget = float(config.get("busy_wait_seconds", BUSY_WAIT_SECONDS))
@@ -4272,6 +4403,13 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             if busy and last_error is None:
                 raise RaccoonBusy(
                     "小浣熊 %d 个账号并发已满，请稍后重试" % len(busy), status=429)
+            limited = pool.hourly_limited_accounts(
+                exclude=exclude, allowed_accounts=allowed_accounts)
+            if limited and last_error is None:
+                raise RaccoonBusy(
+                    "小浣熊 %d 个账号已达每小时成功调用预算（hourly_limit=%d），请稍后重试"
+                    % (len(limited), int(config.get("hourly_limit", HOURLY_LIMIT_DEFAULT) or 0)),
+                    status=429)
             break
         if not pool.acquire(acct):
             continue
@@ -4285,8 +4423,7 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             while True:
                 try:
                     stream = _client_chat_once(
-                        acct, req_body, config, requested_model, turn_title=turn_title,
-                        session_id=session_id, turn_id=turn_id)
+                        acct, req_body, config, requested_model, turn_title=turn_title)
                     pool.note_success(acct, model=requested_model)
                     acct.mark_model_usable(requested_model)
                     if session_key:
@@ -4364,7 +4501,8 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             exclude.add(acct.uid)
             last_error = exc
         except RaccoonRestricted as exc:
-            pool.note_restriction(acct, str(exc))
+            if not acct.restricted():
+                pool.note_restriction(acct, str(exc), code=getattr(exc, "code", ""))
             pool.release(acct)
             exclude.add(acct.uid)
             last_error = exc
@@ -4550,6 +4688,13 @@ def _post_image(config, path, raw_body, content_type, turn_title="", allowed_acc
     for _ in range(max(3, len(pool.accounts) + 1)):
         acct = pool.pick(model=IMAGE_MODEL_ID, exclude=exclude, allowed_accounts=allowed_accounts)
         if acct is None:
+            limited = pool.hourly_limited_accounts(exclude=exclude,
+                                                    allowed_accounts=allowed_accounts)
+            if limited:
+                raise RaccoonBusy(
+                    "小浣熊 %d 个账号已达每小时成功调用预算（hourly_limit=%d），请稍后重试"
+                    % (len(limited), int(config.get("hourly_limit", HOURLY_LIMIT_DEFAULT) or 0)),
+                    status=429)
             break
         if not pool.acquire(acct):
             continue
@@ -4591,7 +4736,8 @@ def _post_image(config, path, raw_body, content_type, turn_title="", allowed_acc
                         time.sleep(limiter_wait)
                         continue
                     kind = _classify_error(status, text)
-                    _raise_classified(kind, status, _error_text(raw) or ("HTTP %d" % status))
+                    _raise_classified(kind, status, _error_text(raw) or ("HTTP %d" % status),
+                                      code=_risk_control_code(text) or None)
                 break
             parsed = json.loads(text)
             if not isinstance(parsed, dict):
@@ -4636,7 +4782,8 @@ def _post_image(config, path, raw_body, content_type, turn_title="", allowed_acc
                 if len(exclude) < len(pool.accounts):
                     _rate_retry_backoff(rate_retries)
         except RaccoonRestricted as exc:
-            pool.note_restriction(acct, str(exc))
+            if not acct.restricted():
+                pool.note_restriction(acct, str(exc), code=getattr(exc, "code", ""))
             pool.release(acct)
             exclude.add(acct.uid)
             last_error = exc
@@ -5067,6 +5214,9 @@ def _checkin(config, uid="", uids=None):
         acct = pool.get(uid)
         if acct is None:
             raise RaccoonNotFound("account not found")
+        if acct.restricted():
+            return {"uid": acct.uid, "ok": False, "status": "restricted",
+                    "message": "账号风控冷却中，已暂停上游请求"}
         _ensure_token(acct, config)
         res = checkin_account(acct, cfg=config)
         invalidate_overview()
@@ -5089,6 +5239,10 @@ def _checkin(config, uid="", uids=None):
         if uid_set is not None and acct.uid not in uid_set:
             continue
         if acct.disabled:
+            continue
+        if acct.restricted(now):
+            results.append({"uid": acct.uid, "ok": False, "status": "restricted",
+                            "message": "账号风控冷却中，已跳过"})
             continue
         if acct.checked_in_today(now):
             results.append({"uid": acct.uid, "ok": True, "status": "already",
@@ -5124,7 +5278,7 @@ def _checkin(config, uid="", uids=None):
 
 def _auto_checkin_worker(accounts, cfg):
     for acct in accounts:
-        if acct.disabled or not getattr(acct, "tasks_enabled", True):
+        if acct.disabled or acct.restricted() or not getattr(acct, "tasks_enabled", True):
             continue
         try:
             _ensure_token(acct, cfg)
@@ -5150,7 +5304,8 @@ def _maybe_auto_checkin(pool):
         with _AUTO_CHECKIN_LOCK:
             state = dict(_AUTO_CHECKIN_STATE.get(key) or {})
             for acct in list(pool.accounts):
-                if acct.disabled or not acct.uid or not getattr(acct, "tasks_enabled", True):
+                if (acct.disabled or acct.restricted(now) or not acct.uid
+                        or not getattr(acct, "tasks_enabled", True)):
                     continue
                 if acct.checked_in_today(now):
                     continue
@@ -5315,6 +5470,9 @@ def test_account(config, uid):
     acct = pool.get(uid)
     if acct is None:
         raise RaccoonNotFound("account not found")
+    if acct.restricted():
+        return {"ok": False, "uid": acct.uid,
+                "message": "账号风控冷却中，已暂停所有上游请求"}
     try:
         _ensure_token(acct, config)
         _, _, _, prof = get_user_info(acct, config)
@@ -5325,7 +5483,7 @@ def test_account(config, uid):
                 acct.auth = save_auth(pool.accounts_dir, acct.auth)
         models = ensure_models(acct, config, force=True, timeout=15.0)
         bal = fetch_balance(acct, config, timeout=15.0)
-        pool.note_success(acct)
+        pool.note_success(acct, count_hourly=False)
         invalidate_overview()
         return {
             "ok": True,
@@ -5349,6 +5507,8 @@ def refresh_credits(config, uids=None):
             if acct.uid not in uid_set:
                 continue
         elif acct.disabled:
+            continue
+        if acct.restricted():
             continue
         try:
             _ensure_token(acct, config)
@@ -5384,6 +5544,8 @@ def keepalive(config, uids=None):
     random.shuffle(accounts)
     attempted = 0
     for acct in accounts:
+        if acct.restricted():
+            continue
         needs_net = (not acct.session_capped()
                      and acct.can_refresh()
                      and acct.needs_refresh(skew))

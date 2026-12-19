@@ -273,6 +273,7 @@ function statusTags(a) {
   if (a.needs_relogin) out.push('<span class="tag bad">需重登</span>');
   if (a.cooling) out.push('<span class="tag warn">冷却至 ' + esc(a.until) + '</span>');
   if (a.restricted) out.push('<span class="tag bad">风控至 ' + esc(a.restricted_until) + '</span>');
+  if (a.hourly_limit > 0) out.push('<span class="tag">1h ' + esc(a.hourly_used || 0) + '/' + esc(a.hourly_limit) + '</span>');
   if (a.session_capped) out.push('<span class="tag warn">会话到顶</span>');
   if (a.is_iam) out.push('<span class="tag">IAM</span>');
   if (a.tasks_enabled === false) out.push('<span class="tag">任务关</span>');
@@ -381,6 +382,7 @@ const CFG_FIELDS = [
   ['strip_temperature', '不外发 temperature', 'bool'],
   ['include_upstream_hidden', '列出上游隐藏模型', 'bool'],
   ['max_concurrent', '单账号并发', 'num'],
+  ['hourly_limit', '单号 1h 成功预算(0=关)', 'num'],
   ['min_output_tokens', 'max_tokens 下限', 'num'],
   ['compact_min_max_tokens', '压缩请求 max_tokens 下限(0=关)', 'num'],
   ['compact_hallucination_guard', '伪压缩幻觉守卫', 'bool'],

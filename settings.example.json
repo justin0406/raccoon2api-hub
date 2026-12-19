@@ -2,6 +2,7 @@
   "raccoon": {
     "enabled": true,
     "max_concurrent": 2,
+    "hourly_limit": 40,
     "min_output_tokens": 2048,
     "strip_temperature": true,
     "include_upstream_hidden": true,

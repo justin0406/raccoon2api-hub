@@ -392,7 +392,7 @@ class RestrictionTest(unittest.TestCase):
         # 上游实测约 7h 自动解、锁期内重试可能加重（rsfree 5136133），停放从 2h 调到 4h。
         self.assertEqual(rc.DEFAULTS["restrict_ttl_seconds"], 14400.0)
 
-    def test_restriction_is_memory_only(self):
+    def test_restriction_is_persisted_and_survives_reload(self):
         self.pool.note_restriction(self.acct, "临时限制使用")
         self.pool.save_state()
         import json
@@ -400,13 +400,56 @@ class RestrictionTest(unittest.TestCase):
                   encoding="utf-8") as fh:
             state = json.load(fh)
         blob = json.dumps(state, ensure_ascii=False)
-        self.assertNotIn("restricted_until", blob)
+        self.assertIn("restricted_until", blob)
+        reloaded = rc.RaccoonPool(self.tmp.name, self.pool.config)
+        self.assertFalse(reloaded.get(self.acct.uid).healthy())
 
     def test_restriction_expires(self):
         self.pool.note_restriction(self.acct, "x", ttl=0.01)
         import time
         time.sleep(0.05)
         self.assertTrue(self.acct.healthy())
+
+    def test_risk_control_codes_and_cooldown_lengths(self):
+        self.assertEqual(rc._risk_control_code('{"code":200109,"message":"x"}'), "200109")
+        self.assertEqual(rc._risk_control_code('{"error":{"code":"200108"}}'), "200108")
+        self.assertEqual(rc._risk_control_code("检测到异常调用或非官方客户端访问"), "200109")
+        self.assertEqual(rc._risk_control_code("user_model_rate_limited"), "")
+        self.assertEqual(self.pool.note_restriction(self.acct, "检测到异常调用 [200109]"),
+                         4 * 3600.0)
+        self.acct.restricted_until = 0.0
+        self.assertEqual(self.pool.note_restriction(self.acct, "存在异常调用 [200108]"),
+                         12 * 3600.0)
+
+    def test_restricted_exception_code_keeps_business_code(self):
+        try:
+            rc._raise_classified("restricted", 429, "临时限制使用", code="200108")
+        except rc.RaccoonRestricted as exc:
+            self.assertEqual(exc.code, "200108")
+        else:
+            self.fail("expected RaccoonRestricted")
+
+    def test_clear_cooldown_also_clears_restriction(self):
+        self.pool.note_restriction(self.acct, "检测到异常调用 [200109]")
+        self.assertTrue(self.acct.view()["restricted"])
+        self.assertTrue(self.pool.clear_cooldown(self.acct.uid))
+        self.assertFalse(self.acct.view()["restricted"])
+        self.assertTrue(self.acct.healthy())
+
+    def test_background_paths_skip_restricted_account(self):
+        from unittest import mock
+        self.pool.note_restriction(self.acct, "检测到异常调用 [200109]")
+        with mock.patch.object(rc, "_ensure_token",
+                               side_effect=AssertionError("restricted account was probed")):
+            self.assertEqual(rc.keepalive(self.pool.config)["refreshed"], 0)
+            self.assertEqual(rc.refresh_credits(self.pool.config)["refreshed"], 0)
+            self.assertTrue(rc.refresh_models(self.pool.config)["ok"])
+            rc.model_entries(self.pool.config)
+        with mock.patch.object(rc, "_beijing_hour", return_value=12), \
+                mock.patch.object(rc, "checkin_account",
+                                  side_effect=AssertionError("restricted checkin ran")):
+            out = rc.checkin(self.pool.config)
+        self.assertEqual(out["results"][0]["status"], "restricted")
 
 
 class DefaultsTest(unittest.TestCase):
@@ -533,6 +576,9 @@ class CheckinTimeWindowTest(unittest.TestCase):
             def checked_in_today(self, now=None):
                 return False
 
+            def restricted(self, now=None):
+                return False
+
         class _Pool(object):
             accounts_dir = "/tmp/raccoon-window-test"
             config = dict(rc.DEFAULTS)
@@ -600,6 +646,9 @@ class CheckinTimeWindowTest(unittest.TestCase):
             auth = {}
 
             def checked_in_today(self, now=None):
+                return False
+
+            def restricted(self, now=None):
                 return False
 
         class _Pool(object):
@@ -1412,20 +1461,84 @@ class DesktopIdentityTest(unittest.TestCase):
         self.assertEqual(rc.DEFAULT_CLIENT_VERSION, "v1.3.2")
         self.assertEqual(rc._client_headers({})["x-client-version"], "v1.3.2")
 
-    def test_ua_follows_configured_version(self):
+    def test_desktop_ua_builder(self):
         if os.environ.get("WB_RACCOON_USER_AGENT"):
             self.skipTest("WB_RACCOON_USER_AGENT 已覆盖")
         self.assertIn("RaccoonDesktop/1.3.2", rc.USER_AGENT)
-        self.assertIn("RaccoonDesktop/1.3.2", rc._user_agent_for({}))
-        self.assertIn("RaccoonDesktop/1.2.0", rc._user_agent_for({"client_version": "1.2.0"}))
-        self.assertIn("Electron/", rc._user_agent_for({}))
+        self.assertIn("RaccoonDesktop/1.3.2", rc._desktop_ua("v1.3.2"))
+        self.assertIn("RaccoonDesktop/1.2.0", rc._desktop_ua("1.2.0"))
+        self.assertIn("Electron/", rc._desktop_ua("v1.3.2"))
 
-    def test_device_id_only_for_bound_accounts(self):
-        bound = self._acct(device_bound="bound", client_device_id="dev-1")
-        self.assertEqual(rc._bound_device_id(bound), "dev-1")
-        self.assertEqual(rc._bound_device_id(self._acct(client_device_id="dev-1")), "")
-        self.assertEqual(rc._bound_device_id(self._acct(device_bound="bound")), "")
-        self.assertEqual(rc._bound_device_id("raw-token"), "")
+    def test_sdk_headers_official_shape(self):
+        h = rc._sdk_client_headers({})
+        self.assertEqual(h["User-Agent"], "AsyncOpenAI/Python 2.8.0")
+        self.assertEqual(h["X-Stainless-Lang"], "python")
+        self.assertEqual(h["X-Stainless-Package-Version"], "2.8.0")
+        self.assertEqual(h["X-Stainless-Runtime"], "CPython")
+        self.assertEqual(h["X-Stainless-Runtime-Version"], "3.12.13")
+        self.assertEqual(h["X-Stainless-Async"], "async:asyncio")
+        self.assertEqual(h["X-Stainless-Retry-Count"], "0")
+        self.assertEqual(h["X-Stainless-Read-Timeout"], "600.0")
+        self.assertEqual(h["X-Client-OS-Version"], "10.0.26100")
+        self.assertEqual(h["x-client-name"], "@raccoon/office-desktop")
+        self.assertEqual(h["x-client-channel"], "official")
+        self.assertNotIn("X-Client-Device-ID", h)
+
+    def test_conversation_session_id_shape_and_stability(self):
+        rc._SESSION_IDS.clear()
+        body = {"messages": [{"role": "system", "content": "sys"},
+                             {"role": "user", "content": "same"}]}
+        first = rc._conversation_session_id("u1", body)
+        self.assertRegex(first, r"^sess-0-[0-9a-f]{8}$")
+        self.assertEqual(first, rc._conversation_session_id("u1", body))
+        next_turn = {"messages": body["messages"] + [
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"}]}
+        self.assertEqual(first, rc._conversation_session_id("u1", next_turn))
+        self.assertNotEqual(first, rc._conversation_session_id("u2", body))
+        self.assertNotEqual(first, rc._conversation_session_id(
+            "u1", {"messages": [{"role": "user", "content": "other"}]}))
+        rc._SESSION_IDS.clear()
+
+
+class HourlyBudgetTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-hourly-")
+        H.seed_account(self.tmp.name)
+        H.enable(self.tmp.name, hourly_limit=2, credits_auto_claim=False)
+        self.pool = rc.pool_for(self.tmp.name, trigger_auto=False)
+        self.acct = self.pool.accounts[0]
+
+    def test_success_budget_blocks_pick_and_recovers(self):
+        self.assertEqual(self.acct.view()["hourly_limit"], 2)
+        self.assertEqual(self.acct.view()["hourly_used"], 0)
+        self.pool.note_success(self.acct, model="raccoon-8c4485")
+        self.pool.note_success(self.acct, model="raccoon-8c4485")
+        self.assertEqual(self.acct.view()["hourly_used"], 2)
+        self.assertIsNone(self.pool.pick("raccoon-8c4485"))
+        self.assertEqual([a.uid for a in self.pool.hourly_limited_accounts()],
+                         [self.acct.uid])
+        old = time.time() - rc.HOURLY_WINDOW_SECONDS - 1.0
+        self.acct.recent_successes = [old, old]
+        self.assertIsNotNone(self.pool.pick("raccoon-8c4485"))
+
+    def test_zero_disables_and_manual_count_optout(self):
+        self.pool.note_success(self.acct, count_hourly=False)
+        self.assertEqual(self.acct.view()["hourly_used"], 0)
+        self.pool.config = rc.save_config(self.tmp.name, {"hourly_limit": 0})
+        for _ in range(3):
+            self.pool.note_success(self.acct)
+        self.assertIsNotNone(self.pool.pick("raccoon-8c4485"))
+
+    def test_bounds_and_env_override(self):
+        from unittest import mock
+        self.assertEqual(rc.DEFAULTS["hourly_limit"], 40)
+        with mock.patch.dict(os.environ, {"WB_RACCOON_HOURLY_LIMIT": ""}):
+            self.assertEqual(rc._hourly_limit(999), 50)
+            self.assertEqual(rc._hourly_limit(-5), 0)
+            self.assertEqual(rc._hourly_limit(None), 40)
+        with mock.patch.dict(os.environ, {"WB_RACCOON_HOURLY_LIMIT": "7"}):
+            self.assertEqual(rc._hourly_limit(999), 7)
 
 
 class ContextLimitClassificationTest(unittest.TestCase):
