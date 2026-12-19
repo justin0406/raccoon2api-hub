@@ -77,7 +77,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | `RACCOON_QUIET` | `0` | 关闭网关自身日志 |
 | `WB_RACCOON_ORIGIN` / `_LLM_BASE` / `_AUTH_BASE` / `_POINTS_BASE` / `_POINTS_V2_BASE` | 官方基址 | 上游地址覆盖（测试用） |
 | `WB_RACCOON_USER_AGENT` | 桌面端 Electron UA | **管理面**（目录/积分/绑定等）UA 覆盖；chat 走官方 SDK 指纹，不受此变量影响 |
-| `WB_RACCOON_HOURLY_LIMIT` | `40` | 单号滚动 1h 成功调用预算覆盖（0=关，上限 50），见 `hourly_limit` |
+| `WB_RACCOON_HOURLY_LIMIT` | `0` | 单号滚动 1h 成功调用预算覆盖（0=关，上限 50），见 `hourly_limit` |
 
 数据目录内容：`settings.json`（设置）、`raccoon/<uid>.json`（账号凭据，0600）、`raccoon/state.json`（池状态）、`usage.jsonl`（请求流水）。
 
@@ -117,7 +117,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 生图 | `image_timeout_retries` | 2 | 超时同号重试（不换号） |
 | 生图 | `image_cost_points` | 0 | 单张图预估积分；>0 时余额不够就**当场拒**（不发起上游调用）；留 0 则在首次生图成功后用余额差值自动校准 |
 | 池 | `max_concurrent` | 2 | 单账号并发 |
-| 池 | `hourly_limit` | 40 | 单号滚动 1 小时**成功**上游调用预算（0=关，上限 50；`WB_RACCOON_HOURLY_LIMIT` 可覆盖）。达限该号跳过，全池达限回 429；纯内存计数，重启归零 |
+| 池 | `hourly_limit` | **0** | 单号滚动 1 小时**成功**上游调用预算（0=关，上限 50；`WB_RACCOON_HOURLY_LIMIT` 可覆盖）。达限该号跳过，全池达限回 429；纯内存计数，重启归零。**默认关闭**：2026-12-19 实测 40 会误拦正常用量（14 分钟 80 成功即撞限）；12-18 单号 1h 曾 360 成功无 200109，上游「约 50 次」阈值与本机不符，需要时再显式启用 |
 | 池 | `busy_wait_seconds` | 10 | 并发满时等待 |
 | 池 | `soft_cooldown_seconds` / `soft_cooldown_max_seconds` | 60 / 600 | 软限流冷却（指数） |
 | 池 | `err_cooldown_seconds` / `err_threshold` | 600 / 3 | 错误冷却与阈值 |
@@ -204,7 +204,7 @@ tests/                测试套件与假上游
 | 管理面 UA 对齐桌面端 | ShourGG（v1.2.7）、niyou（`64d5d2a`，#122/#111） | 管理接口/目录/积分仍用默认桌面端 Electron UA（`RaccoonDesktop/1.3.2 Chrome/130.0.6723.118 Electron/33.2.0`，`WB_RACCOON_USER_AGENT` 可覆盖；`client_version` 控制 `x-client-version`）；12-19 #171 后 chat 改用下方 SDK 指纹 |
 | 客户端版本 v1.3.2 与控制面设备 ID | niyou（`c729e368` / #160）、rsfree（`46b6c3e1`）；#171 收回 chat 设备 ID | `DEFAULT_CLIENT_VERSION = v1.3.2`；`X-Client-Device-ID` 仅绑定/心跳使用，chat 不再带它（旧 `_bound_device_id` 对话路径已移除） |
 | 完整 SDK 指纹 + 官方会话头 | niyou（#171 / `601d870`，v2.7.9） | `_sdk_client_headers`：`AsyncOpenAI/Python 2.8.0` + `X-Stainless-Lang/Package-Version/OS/Arch/Runtime/Runtime-Version/Async/Retry-Count/Read-Timeout` + `X-Client-OS-Version`；`_conversation_session_id` 生成 `sess-0-<8hex>`（uid + 首条 user，2h TTL），每请求 UUID v4 Turn 与 `X-RACCOON-Call-Kind: main`；chat 不带 `X-Client-Device-ID`、`Accept: application/json`。管理面 UA 不受影响 |
-| 单号 1h 成功调用预算 | niyou（#171 `hourly.go` 语义） | `hourly_limit` 默认 40、上限 50、0 关；`recent_successes` 只记成功调用并滚 1h；`pick` 硬门，全池达限回 429 且不派发。`test_account` 等管理动作不计数，计数内存态重启归零 |
+| 单号 1h 成功调用预算（默认关） | niyou（#171 `hourly.go` 语义）；本机 12-19 修正 | `hourly_limit` 默认 **0**、上限 50；`recent_successes` 只记成功调用并滚 1h；`pick` 硬门，全池达限回 429 且不派发。`test_account` 等管理动作不计数，计数内存态重启归零。**默认关闭**：40 上限上线后 14 分钟误拦 80 次成功，已退回按需启用 |
 | 上下文超限单列 | rsfree（`b2bd67bb` / v0.1.91） | `_context_limit_signal` + `RaccoonContextLimit`：HTTP 与流内错误帧都识别，固定文案回 400 `context_length_exceeded`，不换号、不冷却、不回显上游阈值/请求 id；不做选号前的窗口预检（本地无可靠模型窗口） |
 | 明确审核码归内容拦截 | rsfree（`4043e17b` / `b3e5ac22`） | `_content_filter_signal`：敏感词（`COMMON_SENSITIVE_WORDS` / `100041`）与图片审核（`new_sensitive`、`1026`+审核措辞）与状态码无关地按拒答处理，账号不罚、不重放、不回显被拒正文；没有审核码的 400 仍是 `client` |
 | 思考档位 `raccoon_thinking_level` 透传 | rsfree（`70ec873`，2026-12-15 实测） | 白名单放行该顶层字段（`off` / `level_1`…`level_5`，其余值本地丢弃）；只在客户端显式传时发，**不做默认注入最高档**；v1 非流式实测无效，只对流式（v2）有效；Anthropic 面不带此字段 |

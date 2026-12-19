@@ -1532,11 +1532,11 @@ class HourlyBudgetTest(unittest.TestCase):
 
     def test_bounds_and_env_override(self):
         from unittest import mock
-        self.assertEqual(rc.DEFAULTS["hourly_limit"], 40)
+        self.assertEqual(rc.DEFAULTS["hourly_limit"], 0)
         with mock.patch.dict(os.environ, {"WB_RACCOON_HOURLY_LIMIT": ""}):
             self.assertEqual(rc._hourly_limit(999), 50)
             self.assertEqual(rc._hourly_limit(-5), 0)
-            self.assertEqual(rc._hourly_limit(None), 40)
+            self.assertEqual(rc._hourly_limit(None), 0)
         with mock.patch.dict(os.environ, {"WB_RACCOON_HOURLY_LIMIT": "7"}):
             self.assertEqual(rc._hourly_limit(999), 7)
 
