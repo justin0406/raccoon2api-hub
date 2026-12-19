@@ -4,7 +4,9 @@
 import json
 import os
 import sys
+import time
 import unittest
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _harness as H  # noqa: E402
@@ -208,14 +210,21 @@ class ChatTest(GatewayBase):
         headers = {k.lower(): v for k, v in (self.state.last_chat_headers or {}).items()}
         self.assertIn("x-raccoon-session-id", headers)
         self.assertIn("x-raccoon-turn-id", headers)
-        self.assertTrue(headers["x-raccoon-session-id"].startswith("ses-"))
+        self.assertRegex(headers["x-raccoon-session-id"], r"^sess-0-[0-9a-f]{8}$")
+        self.assertEqual(headers.get("x-raccoon-call-kind"), "main")
+        self.assertEqual(uuid.UUID(headers["x-raccoon-turn-id"]).version, 4)
 
     def test_same_session_reuses_session_id(self):
         self.chat(stream=False)
-        first = self.state.last_chat_headers.get("X-RACCOON-Session-ID")
+        first_headers = {k.lower(): v for k, v in self.state.last_chat_headers.items()}
+        first = first_headers.get("x-raccoon-session-id")
+        first_turn = first_headers.get("x-raccoon-turn-id")
         self.chat(stream=False)
-        second = self.state.last_chat_headers.get("X-RACCOON-Session-ID")
+        second_headers = {k.lower(): v for k, v in self.state.last_chat_headers.items()}
+        second = second_headers.get("x-raccoon-session-id")
+        second_turn = second_headers.get("x-raccoon-turn-id")
         self.assertEqual(first, second)
+        self.assertNotEqual(first_turn, second_turn)
 
     def test_max_tokens_range_is_clamped_and_retried(self):
         self.state.max_tokens_range_once = True
@@ -278,6 +287,15 @@ class ChatTest(GatewayBase):
         acct = self.pool().accounts[0]
         self.assertTrue(acct.view()["restricted"])
         self.assertFalse(acct.healthy())
+        self.assertAlmostEqual(acct.restricted_until - time.time(), 4 * 3600, delta=5)
+
+    def test_200108_gets_twelve_hour_park(self):
+        self.state.chat_http_error = (429, {"code": 200108, "message": "存在异常调用"})
+        status, _h, _data = self.chat(stream=False)
+        self.assertEqual(status, 429)
+        acct = self.pool().accounts[0]
+        self.assertTrue(acct.view()["restricted"])
+        self.assertAlmostEqual(acct.restricted_until - time.time(), 12 * 3600, delta=5)
 
     def test_usage_recorded(self):
         self.chat(stream=False)
@@ -939,24 +957,46 @@ class ContentFilterGatewayTest(GatewayBase):
 
 
 class DesktopIdentityGatewayTest(GatewayBase):
-    """对话请求的身份：v1.3.2 + 桌面端 UA，绑过设备的号带 X-Client-Device-ID。"""
+    """对话请求的 #171 指纹：AsyncOpenAI SDK 头，chat 不带控制面设备 ID。"""
 
     def _chat_headers(self):
         status, _h, _d = self.chat(stream=True)
         self.assertEqual(status, 200)
         return {k.lower(): v for k, v in (self.state.last_chat_headers or {}).items()}
 
-    def test_bound_account_sends_device_id(self):
+    def test_bound_account_chat_omits_device_id(self):
         acct = self.pool().accounts[0]
         acct.auth["device_bound"] = "bound"
         acct.auth["client_device_id"] = "dev-rac-001"
         hdrs = self._chat_headers()
-        self.assertEqual(hdrs.get("x-client-device-id"), "dev-rac-001")
+        self.assertNotIn("x-client-device-id", hdrs)
         self.assertEqual(hdrs.get("x-client-version"), "v1.3.2")
-        if not os.environ.get("WB_RACCOON_USER_AGENT"):
-            self.assertIn("RaccoonDesktop/1.3.2", hdrs.get("user-agent", ""))
+        self.assertEqual(hdrs.get("user-agent"), "AsyncOpenAI/Python 2.8.0")
 
     def test_unbound_account_omits_device_id(self):
         hdrs = self._chat_headers()
         self.assertNotIn("x-client-device-id", hdrs)
         self.assertEqual(hdrs.get("x-client-version"), "v1.3.2")
+
+    def test_sdk_fingerprint_headers(self):
+        hdrs = self._chat_headers()
+        self.assertEqual(hdrs.get("x-stainless-lang"), "python")
+        self.assertEqual(hdrs.get("x-stainless-package-version"), "2.8.0")
+        self.assertEqual(hdrs.get("x-stainless-runtime"), "CPython")
+        self.assertEqual(hdrs.get("x-stainless-runtime-version"), "3.12.13")
+        self.assertEqual(hdrs.get("accept"), "application/json")
+        self.assertEqual(hdrs.get("x-raccoon-call-kind"), "main")
+        self.assertRegex(hdrs.get("x-raccoon-session-id", ""), r"^sess-0-[0-9a-f]{8}$")
+        self.assertEqual(uuid.UUID(hdrs.get("x-raccoon-turn-id", "")).version, 4)
+
+
+class HourlyBudgetGatewayTest(GatewayBase):
+    def test_budget_returns_429_without_second_upstream_call(self):
+        rc.save_config(self.data_dir, {"hourly_limit": 1})
+        status, _h, _data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        before = len(self.chat_requests())
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 429)
+        self.assertIn("hourly_limit=1", json.dumps(data, ensure_ascii=False))
+        self.assertEqual(len(self.chat_requests()), before)

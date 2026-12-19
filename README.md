@@ -76,7 +76,8 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | `RACCOON_ACCESS_LOG` | `0` | 访问日志 |
 | `RACCOON_QUIET` | `0` | 关闭网关自身日志 |
 | `WB_RACCOON_ORIGIN` / `_LLM_BASE` / `_AUTH_BASE` / `_POINTS_BASE` / `_POINTS_V2_BASE` | 官方基址 | 上游地址覆盖（测试用） |
-| `WB_RACCOON_USER_AGENT` | 桌面端 Electron UA | 出站 UA 默认与请求头自称的桌面端人设一致（Windows Electron），需要自报家门时才覆盖 |
+| `WB_RACCOON_USER_AGENT` | 桌面端 Electron UA | **管理面**（目录/积分/绑定等）UA 覆盖；chat 走官方 SDK 指纹，不受此变量影响 |
+| `WB_RACCOON_HOURLY_LIMIT` | `40` | 单号滚动 1h 成功调用预算覆盖（0=关，上限 50），见 `hourly_limit` |
 
 数据目录内容：`settings.json`（设置）、`raccoon/<uid>.json`（账号凭据，0600）、`raccoon/state.json`（池状态）、`usage.jsonl`（请求流水）。
 
@@ -111,11 +112,12 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 出站 | `chat_extra_fields` | `[]` | 白名单外额外放行的顶层字段 |
 | 稳定性 | `loop_guard` | true | 思考复读守卫 |
 | 稳定性 | `reasoning_escalation` | true | 正文空 + `finish=length` 时抬到 8192 重试一次 |
-| 稳定性 | `restrict_ttl_seconds` / `restrict_jitter_seconds` | 14400 / 600 | 账号级风控（200108/200109）停放时长与错峰；上游实测约 7h 自动解，锁期内重试可能加重 |
+| 稳定性 | `restrict_ttl_seconds` / `restrict_jitter_seconds` | 14400 / 600 | 仅无业务码的泛化风控措辞用这对兜底 TTL；识别 `200108` → 12h、`200109` → 4h 固定整号停手。`restricted_until` 写 `state.json`（跨重启），冷却期内 keepalive/签到/积分/目录刷新全停手；面板「解冷却」或 `clear_cooldown` 才手工清 |
 | 生图 | `image_limiter_retries` / `image_limiter_wait_seconds` | 3 / 2 | 限流原地重试 |
 | 生图 | `image_timeout_retries` | 2 | 超时同号重试（不换号） |
 | 生图 | `image_cost_points` | 0 | 单张图预估积分；>0 时余额不够就**当场拒**（不发起上游调用）；留 0 则在首次生图成功后用余额差值自动校准 |
 | 池 | `max_concurrent` | 2 | 单账号并发 |
+| 池 | `hourly_limit` | 40 | 单号滚动 1 小时**成功**上游调用预算（0=关，上限 50；`WB_RACCOON_HOURLY_LIMIT` 可覆盖）。达限该号跳过，全池达限回 429；纯内存计数，重启归零 |
 | 池 | `busy_wait_seconds` | 10 | 并发满时等待 |
 | 池 | `soft_cooldown_seconds` / `soft_cooldown_max_seconds` | 60 / 600 | 软限流冷却（指数） |
 | 池 | `err_cooldown_seconds` / `err_threshold` | 600 / 3 | 错误冷却与阈值 |
@@ -175,14 +177,14 @@ tests/                测试套件与假上游
 | 首帧 peek + 流内错误不换号 | niyou、rsfree、JustCnc | 客户端 SSE 首帧预读 |
 | 思考吃光额度 → 抬 `max_tokens` 重试 | rsfree、ShourGG、niyou | `min_output_tokens` + 网关重试（流式/非流式各一次） |
 | temperature 一律不外发 | rsfree（线上 57% 失败来自这一条）、niyou | `strip_temperature` |
-| 会话粘性 + 稳定 Session/Turn ID | rsfree、JustCnc、xiuchuan666、ShourGG | `session_key_for` + `X-RACCOON-Session-ID` / `X-RACCOON-Turn-ID` |
+| 会话粘性 + 稳定 Session/Turn ID | rsfree、JustCnc、xiuchuan666、ShourGG；niyou #171 校正头形状 | `session_key_for` 仍管池内会话亲和；chat 头定为 `sess-0-<8hex>`（uid + 首条 user，2h TTL）+ 每请求 UUID v4 Turn + `X-RACCOON-Call-Kind: main` |
 | 单飞刷新 + refresh 轮换原子落盘 | JustCnc、haoxinyu1、niyou | `_ensure_token` / `_atomic_write` |
 | 选号排序键 + 软容量 | niyou、xxcyou3、ShourGG、rsfree | `RaccoonPool.pick` |
 | 未知模型直接拒绝 | JustCnc、haoxinyu1、rsfree | `resolve_model` + `strict_models` |
 | 出站字段白名单 | JustCnc（未知字段回 500 而不是 400） | `CHAT_FIELD_ALLOWLIST` + `_apply_field_allowlist` |
 | 思考控制只走 `extra_body.thinking` | XcodeFish、misakano7545、xiuchuan666 | `_normalize_thinking`（`reasoning_effort` / `enable_thinking` / 顶层 `thinking` 统一翻译） |
 | `max_tokens` 范围从错误里读、只夹一次 | flying-dragon-ai、niyou、ShourGG | `_clamp_max_tokens` |
-| 风控限制只放内存 + 错峰重探 | flying-dragon-ai、ShourGG | `RaccoonRestricted` + `note_restriction`（不写 state.json） |
+| 账号级风控分档 + 整号停手 | flying-dragon-ai、ShourGG；niyou #171 修正 | `RaccoonRestricted` + `note_restriction`：200108 12h / 200109 4h，`restricted_until` 写 `state.json`；无业务码仍回落 `restrict_ttl_seconds` + jitter。冷却期内 keepalive/签到/积分/目录刷新不触网（旧「只放内存」做法已被 #171 取代） |
 | 设备绑定走 `/devices_current_bind` | flying-dragon-ai、BlackTor | `bind_device`（`100002` 已绑定算成功） |
 | 生图/改图完整实现 + 限流原地重试 | rsfree、niyou | `generate_image` / `edit_image` + `_post_image` 重试 |
 | 生图派发前预算预检（硬下限） | niyou（`9608508`，`remain - cost >= reserve`） | `_image_cost_block` + `_learn_image_cost` |
@@ -199,8 +201,10 @@ tests/                测试套件与假上游
 | 自动签到默认开启、账号间错峰 | niyou（默认 true，日上限 3 次/间隔 1h）、mickeu、xiuchuan666 | `credits_auto_claim` 默认 true，沿用 `checkin_delay_min/max` 账号间随机延时（niyou 原实现是裸循环连签） |
 | 签到只在 08:00 后跑、失败 3 分钟补一轮 | mickeu（`d8efbef`，凌晨上游账单未同步） | `CHECKIN_EARLIEST_HOUR=8`：凌晨不调度也不消耗当天重试额度（**定时任务与自动签到两条路径都受约束**，面板单账号「签到」是人工操作不受限）；`manual` 不打 `checked_in` 标记，白天重试可自愈 |
 | 每日积分 v2 协议探测（`prepare` → `daily-claim`） | mickeu（`0fdcb4d`，Go + WebView 过验证码） | `probe_daily_claim`：只探第一步拿 `claim_token`，判「待人工领取」并在面板给领取入口；不猜验证码、不逐号硬撞 |
-| 出站 UA 去特征化 + 与人设对齐 | ShourGG（v1.2.7）、niyou（`64d5d2a`，#122/#111） | 默认桌面端 Electron UA（`RaccoonDesktop/1.3.2 Chrome/130.0.6723.118 Electron/33.2.0`），与 `x-client-platform: desktop-windows-x64` 一致；UA 版本跟随 `client_version`；`WB_RACCOON_USER_AGENT` 可覆盖 |
-| 客户端版本对齐 v1.3.2 + 绑号带设备 ID | niyou（`c729e368` / #160）、rsfree（`46b6c3e1`） | `DEFAULT_CLIENT_VERSION = v1.3.2`；`_bound_device_id`：只有 `device_bound=bound` 且有 `client_device_id` 的号，对话请求才带 `X-Client-Device-ID`（与绑定/心跳同一份 id），未绑号不硬塞；Chrome/Electron 段沿用本仓取值，未抓包实测不混拼 |
+| 管理面 UA 对齐桌面端 | ShourGG（v1.2.7）、niyou（`64d5d2a`，#122/#111） | 管理接口/目录/积分仍用默认桌面端 Electron UA（`RaccoonDesktop/1.3.2 Chrome/130.0.6723.118 Electron/33.2.0`，`WB_RACCOON_USER_AGENT` 可覆盖；`client_version` 控制 `x-client-version`）；12-19 #171 后 chat 改用下方 SDK 指纹 |
+| 客户端版本 v1.3.2 与控制面设备 ID | niyou（`c729e368` / #160）、rsfree（`46b6c3e1`）；#171 收回 chat 设备 ID | `DEFAULT_CLIENT_VERSION = v1.3.2`；`X-Client-Device-ID` 仅绑定/心跳使用，chat 不再带它（旧 `_bound_device_id` 对话路径已移除） |
+| 完整 SDK 指纹 + 官方会话头 | niyou（#171 / `601d870`，v2.7.9） | `_sdk_client_headers`：`AsyncOpenAI/Python 2.8.0` + `X-Stainless-Lang/Package-Version/OS/Arch/Runtime/Runtime-Version/Async/Retry-Count/Read-Timeout` + `X-Client-OS-Version`；`_conversation_session_id` 生成 `sess-0-<8hex>`（uid + 首条 user，2h TTL），每请求 UUID v4 Turn 与 `X-RACCOON-Call-Kind: main`；chat 不带 `X-Client-Device-ID`、`Accept: application/json`。管理面 UA 不受影响 |
+| 单号 1h 成功调用预算 | niyou（#171 `hourly.go` 语义） | `hourly_limit` 默认 40、上限 50、0 关；`recent_successes` 只记成功调用并滚 1h；`pick` 硬门，全池达限回 429 且不派发。`test_account` 等管理动作不计数，计数内存态重启归零 |
 | 上下文超限单列 | rsfree（`b2bd67bb` / v0.1.91） | `_context_limit_signal` + `RaccoonContextLimit`：HTTP 与流内错误帧都识别，固定文案回 400 `context_length_exceeded`，不换号、不冷却、不回显上游阈值/请求 id；不做选号前的窗口预检（本地无可靠模型窗口） |
 | 明确审核码归内容拦截 | rsfree（`4043e17b` / `b3e5ac22`） | `_content_filter_signal`：敏感词（`COMMON_SENSITIVE_WORDS` / `100041`）与图片审核（`new_sensitive`、`1026`+审核措辞）与状态码无关地按拒答处理，账号不罚、不重放、不回显被拒正文；没有审核码的 400 仍是 `client` |
 | 思考档位 `raccoon_thinking_level` 透传 | rsfree（`70ec873`，2026-12-15 实测） | 白名单放行该顶层字段（`off` / `level_1`…`level_5`，其余值本地丢弃）；只在客户端显式传时发，**不做默认注入最高档**；v1 非流式实测无效，只对流式（v2）有效；Anthropic 面不带此字段 |
