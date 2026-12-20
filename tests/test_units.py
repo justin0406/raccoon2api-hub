@@ -565,13 +565,14 @@ class CheckinLockTest(unittest.TestCase):
 class CheckinTimeWindowTest(unittest.TestCase):
     """凌晨上游账单未同步：自动签到不该在 08:00 前跑（mickeu d8efbef 同结论）。"""
 
-    def _pool(self):
+    def _pool(self, cool_until=0.0):
         class _Acct(object):
             uid = "9001"
             disabled = False
             tasks_enabled = True
             checkin = None
             auth = {"uid": "9001"}
+            cool_until = 0.0
 
             def checked_in_today(self, now=None):
                 return False
@@ -587,9 +588,11 @@ class CheckinTimeWindowTest(unittest.TestCase):
             def save_state(self):
                 pass
 
-        return _Pool()
+        pool = _Pool()
+        pool.accounts[0].cool_until = cool_until
+        return pool
 
-    def _run_at(self, hour):
+    def _run_at(self, hour, cool_until=0.0):
         """在指定的北京时间小时数上跑一次自动签到调度，返回起过的线程参数。"""
         from unittest import mock
 
@@ -602,7 +605,7 @@ class CheckinTimeWindowTest(unittest.TestCase):
             def start(self):
                 spawned.append(self._kw)
 
-        pool = self._pool()
+        pool = self._pool(cool_until=cool_until)
         with mock.patch.object(rc, "_beijing_hour", lambda now=None: hour), \
                 mock.patch.object(rc.threading, "Thread", _Thread):
             rc._AUTO_CHECKIN_STATE.clear()
@@ -675,6 +678,11 @@ class CheckinTimeWindowTest(unittest.TestCase):
         self.assertEqual(len(spawned), 1, "白天应正常起签到线程")
         self.assertEqual(spawned[0].get("name"), "raccoon-auto-checkin")
         self.assertEqual(attempts.get("9001", [None])[0], rc._beijing_today())
+
+    def test_cooling_account_is_skipped(self):
+        spawned, attempts = self._run_at(9, cool_until=time.time() + 60)
+        self.assertEqual(spawned, [], "普通冷却中的账号不该被自动签到打扰")
+        self.assertEqual(attempts, {}, "被跳过的账号不该消耗当天重试次数")
 
 
 class ManualDailyClaimTest(unittest.TestCase):
@@ -1380,6 +1388,64 @@ class ThinkingLevelTest(unittest.TestCase):
         self.assertEqual(self._body(reasoning_effort="high")["raccoon_thinking_level"], "level_5")
         self.assertEqual(self._body(reasoning_effort="none")["raccoon_thinking_level"], "off")
 
+    def test_no_disable_models_fall_back_to_lowest_level(self):
+        # niyou d28856d / #179：不可关闭思考的模型，禁用请求回落到最低非关闭档。
+        for effort in ("off", "none"):
+            body = self._body(model="sn-minimax-m4", reasoning_effort=effort)
+            self.assertEqual(body.get("raccoon_thinking_level"), "level_1")
+        body = self._body(model="sn-glm-5-4", thinking={"type": "disabled"})
+        self.assertEqual(body.get("raccoon_thinking_level"), "level_1")
+        body = self._body(model="sn-minimax-m4", raccoon_thinking_level="off")
+        self.assertEqual(body.get("raccoon_thinking_level"), "level_1")
+        # 目录没有声明的普通模型仍可关闭
+        self.assertEqual(self._body(reasoning_effort="off")["raccoon_thinking_level"], "off")
+
+    def test_raw_levels_boundary_and_high_mapping(self):
+        raw = rc._normalize_catalog_entry({
+            "name": "sn-minimax-m4", "tags": ["thinking"],
+            "params": {"raccoon_thinking": {
+                "supported": True, "can_disable": False, "default_level": "level_3",
+                "display_levels": ["off", "level_1", "level_3", "level_4", "level_5"],
+            }},
+        })
+        rc._save_provider_catalog(self.tmp.name, [raw])
+        cat_path = os.path.join(self.tmp.name, "raccoon", "provider-catalog.json")
+        self.assertTrue(os.path.isfile(cat_path))
+        with open(cat_path, encoding="utf-8") as fh:
+            meta = json.load(fh)["metadata"]["sn-minimax-m4"]["reasoning"]
+        self.assertFalse(meta["canDisableThinking"])
+        self.assertEqual(meta["rawLevels"], ["off", "level_1", "level_3", "level_4", "level_5"])
+        # 同时具备 level_4 / level_5 时 high 映射 level_4；max 仍为 level_5
+        self.assertEqual(self._body(model="sn-minimax-m4", reasoning_effort="high")
+                         ["raccoon_thinking_level"], "level_4")
+        self.assertEqual(self._body(model="sn-minimax-m4", reasoning_effort="max")
+                         ["raccoon_thinking_level"], "level_5")
+        self.assertEqual(self._body(model="sn-minimax-m4", reasoning_effort="medium")
+                         ["raccoon_thinking_level"], "level_3")
+        self.assertEqual(self._body(model="sn-minimax-m4", reasoning_effort="off")
+                         ["raccoon_thinking_level"], "level_1")
+        # 有目录缓存但缺 rawLevels 的其它 no-disable 模型：high 仍回落 level_5
+        self.assertEqual(self._body(model="sn-glm-5-4", reasoning_effort="high")
+                         ["raccoon_thinking_level"], "level_5")
+
+    def test_kimi_sampling_constraints_only_rewrite_explicit_values(self):
+        self.cfg["chat_extra_fields"] = ["presence_penalty", "frequency_penalty"]
+        body = self._body(model="sn-kimi-k3-1-pro", top_p=0.7,
+                          presence_penalty=0.4, frequency_penalty=-0.3)
+        self.assertEqual(body.get("top_p"), 0.95)
+        self.assertEqual(body.get("presence_penalty"), 0)
+        self.assertEqual(body.get("frequency_penalty"), 0)
+        minimal = self._body(model="sn-kimi-k3-1-pro")
+        for key in ("top_p", "presence_penalty", "frequency_penalty"):
+            self.assertNotIn(key, minimal)
+        other = self._body(model="sn-glm-5-4", top_p=0.7, presence_penalty=0.4)
+        self.assertEqual(other.get("top_p"), 0.7)
+        self.assertEqual(other.get("presence_penalty"), 0.4)
+        # 非数值 / bool 不改写
+        odd = self._body(model="sn-kimi-k3-1-pro", top_p="0.7", presence_penalty=True)
+        self.assertEqual(odd.get("top_p"), "0.7")
+        self.assertIs(odd.get("presence_penalty"), True)
+
 
 class ThinkingCatalogTest(unittest.TestCase):
     def test_settings_cache_is_isolated_by_data_directory(self):
@@ -1616,3 +1682,25 @@ class ContentFilterClassificationTest(unittest.TestCase):
     def test_bare_1026_is_not_content_filter(self):
         self.assertEqual(rc._classify_error(400, '{"code":1026,"message":"bad request"}'),
                          "client")
+
+
+class UpstreamSignalsAndHeadersTest(unittest.TestCase):
+    """niyou 6244944 / 6ed5eed：会话失效码 200009 与控制面设备头。"""
+
+    class _Pool(object):
+        config = {}
+
+    def _acct(self, **auth):
+        auth.setdefault("uid", "10086")
+        auth.setdefault("access_token", "tok")
+        return rc.RaccoonAccount(auth, self._Pool())
+
+    def test_200009_marks_session_dead_in_stream(self):
+        self.assertTrue(rc._session_dead_signal("error code 200009"))
+        self.assertEqual(rc._classify_stream_text('{"error":"code 200009 登录态失效"}'),
+                         "session_dead")
+
+    def test_control_plane_auth_carries_bound_device_id(self):
+        h = rc._auth_headers(self._acct(client_device_id="dev-rac-001"), {})
+        self.assertEqual(h.get("X-Client-Device-ID"), "dev-rac-001")
+        self.assertNotIn("X-Client-Device-ID", rc._auth_headers(self._acct(), {}))

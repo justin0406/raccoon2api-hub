@@ -190,6 +190,17 @@ _RACCOON_LEVEL_TO_EFFORT = {
     "level_1": "low", "level_2": "low", "level_3": "medium",
     "level_4": "high", "level_5": "max",
 }
+#: 官方目录声明 can_disable=false 的思考模型（niyou d28856d / #179）。
+#: 仅在目录缓存没有给出 canDisableThinking 时兜底；目录声明优先。
+_RACCOON_NO_DISABLE_MODELS = frozenset({
+    "raccoon-090dd3",
+    "raccoon-19b265",
+    "raccoon-405a1c",
+    "sn-minimax-m4",
+    "sn-glm-5-4",
+    "sn-kimi-k3-1-pro",
+    "sn-glm-5-3-flash",
+})
 #: 客户端常带、但上游是否接受未实测的字段；默认不发，可在配置 chat_extra_fields 里放行。
 CHAT_OPTIONAL_FIELDS = (
     "top_k", "presence_penalty", "frequency_penalty", "n", "seed",
@@ -2027,7 +2038,7 @@ def _restricted_signal(lower):
 def _session_dead_signal(lower):
     for sig in ("unauthorized", "invalid token", "token expired", "token is expired",
                 "token_expired", "authorization_verify_error", "invalid_grant",
-                "登录态已失效", "凭证已失效", "请重新登录"):
+                "200009", "登录态已失效", "凭证已失效", "请重新登录"):
         if sig in lower:
             return True
     return False
@@ -2273,6 +2284,11 @@ def _auth_headers(acct, config=None):
     token = acct.access_token() if isinstance(acct, RaccoonAccount) else _strip_bearer(acct)
     if token:
         h["Authorization"] = "Bearer " + token
+    # 控制面认证请求附带绑定的设备 ID；chat SDK 路径由 _client_chat_once 刻意剥离。
+    if isinstance(acct, RaccoonAccount):
+        dev = str(acct.auth.get("client_device_id") or "").strip()
+        if dev:
+            h["X-Client-Device-ID"] = dev
     return h
 
 
@@ -3145,9 +3161,15 @@ def _raccoon_thinking_capability(params):
     if levels is not None and not isinstance(levels, (list, tuple)):
         return None
     efforts = []
+    raw_levels = []
+    seen_raw = set()
     for item in levels or ():
         value = item.get("value") if isinstance(item, dict) else item
-        effort = _RACCOON_LEVEL_TO_EFFORT.get(str(value or "").strip().lower())
+        raw_level = str(value or "").strip().lower()
+        if raw_level and raw_level not in seen_raw:
+            seen_raw.add(raw_level)
+            raw_levels.append(raw_level)
+        effort = _RACCOON_LEVEL_TO_EFFORT.get(raw_level)
         if effort and effort not in efforts:
             efforts.append(effort)
     if not supported and not efforts:
@@ -3162,7 +3184,48 @@ def _raccoon_thinking_capability(params):
         )
     default_effort = _RACCOON_LEVEL_TO_EFFORT.get(
         str(raw.get("default_level") or "").strip().lower()) if supported else None
-    return {"efforts": efforts, "can_disable": can_disable, "default_effort": default_effort}
+    return {"efforts": efforts, "can_disable": can_disable,
+            "default_effort": default_effort, "raw_levels": raw_levels}
+
+
+def _provider_catalog_doc(models):
+    """从已规整的目录条目提取思考能力元数据（只写本地缓存需要的字段）。"""
+    metadata = {}
+    for item in models or ():
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip().lower()
+        thinking = item.get("reasoning_capability")
+        if not mid or not isinstance(thinking, dict):
+            continue
+        rmeta = {}
+        if thinking.get("efforts"):
+            rmeta["supportedEfforts"] = list(thinking["efforts"])
+        if thinking.get("default_effort"):
+            rmeta["defaultEffort"] = thinking["default_effort"]
+        if "can_disable" in thinking:
+            rmeta["canDisableThinking"] = bool(thinking["can_disable"])
+        if thinking.get("raw_levels"):
+            rmeta["rawLevels"] = list(thinking["raw_levels"])
+        if rmeta:
+            metadata[mid] = {
+                "name": item.get("name") or mid,
+                "supportsReasoning": bool(item.get("reasoning")),
+                "reasoning": rmeta,
+            }
+    return {"metadata": metadata}
+
+
+def _save_provider_catalog(accounts_dir, models):
+    if not accounts_dir:
+        return
+    doc = _provider_catalog_doc(models)
+    if not doc["metadata"]:
+        return
+    try:
+        _atomic_write(os.path.join(accounts_path(accounts_dir), "provider-catalog.json"), doc)
+    except (OSError, TypeError, ValueError):
+        pass
 
 
 def _normalize_catalog_entry(entry, category="", default_id=""):
@@ -3268,6 +3331,9 @@ def fetch_models(acct, cfg=None, timeout=20.0):
     with acct._models_lock:
         acct.models = models
         acct.models_fetched_at = time.time()
+        accounts_dir = ((cfg.get("accounts_dir") if isinstance(cfg, dict) else "")
+                        or getattr(getattr(acct, "pool", None), "accounts_dir", ""))
+        _save_provider_catalog(accounts_dir, models)
     return models
 
 
@@ -3702,14 +3768,71 @@ def _apply_field_allowlist(body, cfg=None):
 _LEGACY_THINKING_KEYS = ("reasoning_effort", "reasoningEffort", "reasoning", "thinking", "enable_thinking")
 
 
-def _standard_rule_level(effort):
+def _resolve_raccoon_thinking_meta(model, accounts_dir=None):
+    """读取模型的思考能力（can_disable / raw_levels）；缺目录缓存时用已知模型兜底。"""
+    mid = str(model or "").strip().lower()
+    can_disable = mid not in _RACCOON_NO_DISABLE_MODELS
+    raw_levels = []
+    if mid and accounts_dir:
+        try:
+            cat_path = os.path.join(accounts_path(accounts_dir), "provider-catalog.json")
+            if os.path.isfile(cat_path):
+                with open(cat_path, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+                meta_doc = doc.get("metadata") if isinstance(doc, dict) else None
+                entry = meta_doc.get(mid) if isinstance(meta_doc, dict) else None
+                reasoning = entry.get("reasoning") if isinstance(entry, dict) else None
+                if isinstance(reasoning, dict):
+                    if ("canDisableThinking" in reasoning
+                            and reasoning["canDisableThinking"] is not None):
+                        can_disable = bool(reasoning["canDisableThinking"])
+                    if isinstance(reasoning.get("rawLevels"), list):
+                        for value in reasoning["rawLevels"]:
+                            lvl = str(value or "").strip().lower()
+                            if lvl and lvl not in raw_levels:
+                                raw_levels.append(lvl)
+        except (OSError, TypeError, ValueError):
+            pass
+    return can_disable, raw_levels
+
+
+def _lowest_raccoon_level(raw_levels):
+    """模型不可关闭思考时，禁用请求回落到目录里最低的非关闭档位。"""
+    for lvl in raw_levels or ():
+        if lvl and lvl not in ("off", "none", "disabled", "false"):
+            return lvl
+    return "level_1"
+
+
+def _has_high_and_max_raw_levels(raw_levels):
+    return "level_4" in (raw_levels or ()) and "level_5" in (raw_levels or ())
+
+
+def _apply_raccoon_sampling_constraints(body, model):
+    """Pre-correct known sampling constraints (Kimi-K3) only when explicitly sent."""
+    m = str(model or "").strip().lower()
+    if "kimi-k3" not in m and "kimi_k3" not in m:
+        return
+    for key, want in (("top_p", 0.95), ("presence_penalty", 0), ("frequency_penalty", 0)):
+        if key not in body:
+            continue
+        val = body[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        if float(val) != float(want):
+            body[key] = want
+
+
+def _standard_rule_level(effort, raw_levels=()):
+    if effort == "high" and _has_high_and_max_raw_levels(raw_levels):
+        return "level_4"
     return "off" if effort == "none" else {
         "minimal": "level_1", "low": "level_1", "medium": "level_3",
         "high": "level_5", "xhigh": "level_5", "max": "level_5",
     }.get(effort, "level_3")
 
 
-def _standard_effort(body, rule_input=False):
+def _standard_effort(body, rule_input=False, raw_levels=()):
     """从显式标准参数取值；规则注入的 none 只作为回退，不覆盖客户端显式参数。"""
     block = body.get("thinking")
     if rule_input:
@@ -3738,11 +3861,13 @@ def _standard_effort(body, rule_input=False):
         value = effort.strip().lower()
         if value in ("1", "on", "yes"):
             return "level_3"
+        if value == "high" and _has_high_and_max_raw_levels(raw_levels):
+            return "level_4"
         return _RACCOON_EFFORT_TO_LEVEL.get(value)
     return _RACCOON_EFFORT_TO_LEVEL.get(str(effort or "").strip().lower()) if type(effort) in (bool, int) else None
 
 
-def _normalize_thinking(body, rule=None):
+def _normalize_thinking(body, rule=None, raw_levels=(), can_disable=True):
     """显式原生档位优先；规则/标准参数映射私有档位；原有直通开关保持原样。"""
     native_present = "raccoon_thinking_level" in body
     native = body.pop("raccoon_thinking_level", None)
@@ -3758,6 +3883,8 @@ def _normalize_thinking(body, rule=None):
     native_level = native.strip() if isinstance(native, str) and native.strip() in RACCOON_THINKING_LEVELS else ""
 
     def finish_level(level):
+        if level == "off" and not can_disable:
+            level = _lowest_raccoon_level(raw_levels)
         body["raccoon_thinking_level"] = level
         for key in _LEGACY_THINKING_KEYS:
             body.pop(key, None)
@@ -3765,7 +3892,7 @@ def _normalize_thinking(body, rule=None):
             body["extra_body"] = extra
         return None
 
-    level = _standard_effort(body)
+    level = _standard_effort(body, raw_levels=raw_levels)
     if native_present:
         if native_level:
             return finish_level(native_level)
@@ -3782,7 +3909,7 @@ def _normalize_thinking(body, rule=None):
         extra = dict(extra)
         extra.pop("thinking", None)
         body["extra_body"] = extra
-        return finish_level(_standard_rule_level(rule.get("effort")))
+        return finish_level(_standard_rule_level(rule.get("effort"), raw_levels))
     if level:
         return finish_level(level)
     if extra_present:
@@ -3811,6 +3938,8 @@ def build_chat_body(payload, config=None):
         (cfg.get("accounts_dir") if isinstance(cfg, dict) else None)
         or raccoon_settings.accounts_dir()
     )
+    thinking_can_disable, thinking_raw_levels = _resolve_raccoon_thinking_meta(
+        body["model"], accounts_dir)
     caller_native = isinstance(body.get("extra_body"), dict) and isinstance(body["extra_body"].get("thinking"), dict) and "raccoon_thinking_level" not in body
     extra_input = bool(body.get("extra_body")) and not caller_native
     native_level = body.get("raccoon_thinking_level")
@@ -3833,9 +3962,14 @@ def build_chat_body(payload, config=None):
             body["raccoon_thinking_level"] = native_level.strip()
             body.pop("_rule_override", None)
         elif rule.get("override") and extra_input and not has_native:
-            body["raccoon_thinking_level"] = _standard_rule_level(applied_rule)
+            body["raccoon_thinking_level"] = _standard_rule_level(applied_rule, thinking_raw_levels)
             body.pop("_rule_override", None)
-    _normalize_thinking(body, rule)
+        elif caller_native and "raccoon_thinking_level" in body:
+            # 规则经 settings 直接写入原生档位时，按目录 rawLevels 重算 high 映射。
+            body["raccoon_thinking_level"] = _standard_rule_level(applied_rule, thinking_raw_levels)
+    _apply_raccoon_sampling_constraints(body, body["model"])
+    _normalize_thinking(body, rule, raw_levels=thinking_raw_levels,
+                        can_disable=thinking_can_disable)
     if isinstance(body.get("messages"), list):
         msgs = normalize_roles(body["messages"])
         msgs = [m for m in msgs if isinstance(m, dict)]
@@ -4279,6 +4413,9 @@ def _chat_url(body, base=None):
 def _client_chat_once(acct, body, cfg, requested_model, turn_title=""):
     url = _chat_url(body)
     headers = _auth_headers(acct, cfg)
+    # chat SDK 路径不携带控制面的设备 ID（避免 dict.update 保留 _auth_headers 写入的头）。
+    for key in [k for k in headers if str(k).lower() == "x-client-device-id"]:
+        headers.pop(key, None)
     headers.update(_sdk_client_headers(cfg))
     headers.update({
         "Content-Type": "application/json",
@@ -5317,6 +5454,8 @@ def _maybe_auto_checkin(pool):
                         or not getattr(acct, "tasks_enabled", True)):
                     continue
                 if acct.checked_in_today(now):
+                    continue
+                if float(getattr(acct, "cool_until", 0.0) or 0.0) > now:
                     continue
                 entry = state.get(acct.uid) or [today, 0, 0.0]
                 if entry[0] != today:
