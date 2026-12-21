@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Prototype: claim Raccoon daily points through the official web page.
+
+Experimental, standalone tool. It is NOT imported by the gateway and NOT copied
+into the gateway Docker image (Dockerfile only copies top-level *.py). It needs
+Python Playwright + a Chromium build:
+
+    python3 -m playwright install chromium
+
+Flow (official UI, no self-injected captcha SDK):
+  1. open https://xiaohuanxiong.com/work/home with the account token cookies;
+  2. click the page's own "领取积分" entry so the official JS runs
+     prepare -> Aliyun CAPTCHA V2 (SceneId 1pkmy0x3 / prefix hk1r5l) -> daily-claim;
+  3. when the official slide-to-right-edge widget appears, drag it with a
+     human-like mouse trajectory (bounded retries + refresh);
+  4. confirm the result from setting_info / income bills (daily_grant, points>0,
+     Beijing date), never from a popup alone.
+
+The token is read from --account-file / --token-file / stdin JSON / env and is
+never printed. Only same-origin official endpoints are called. No third-party
+captcha service, no captcha_param extraction, no request signing.
+"""
+import argparse
+import datetime
+import json
+import math
+import os
+import random
+import sys
+import time
+
+DEFAULT_ORIGIN = "https://xiaohuanxiong.com"
+HOME_PATH = "/work/home"
+BEIJING = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def log(msg):
+    sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
+    sys.stderr.flush()
+
+
+def beijing_today():
+    return datetime.datetime.now(BEIJING).strftime("%Y-%m-%d")
+
+
+def load_credentials(args):
+    token = org = uid = ""
+    if args.account_file:
+        with open(args.account_file, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        token = str(doc.get("access_token") or doc.get("token") or "")
+        org = str(doc.get("org") or doc.get("org_code") or "")
+        uid = str(doc.get("uid") or "")
+    elif args.token_file:
+        with open(args.token_file, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+    elif args.stdin_json or not sys.stdin.isatty():
+        raw = sys.stdin.read()
+        if raw.strip():
+            doc = json.loads(raw)
+            token = str(doc.get("access_token") or doc.get("token") or "")
+            org = str(doc.get("org") or "")
+            uid = str(doc.get("uid") or "")
+    token = (token or os.environ.get("RACCOON_TOKEN") or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    return token, org, uid
+
+
+def _bill_day(item):
+    raw = item.get("created_at") or item.get("grant_at") or ""
+    if not isinstance(raw, str) or len(raw) < 10:
+        return raw[:10] if isinstance(raw, str) else ""
+    try:
+        s = raw.replace("Z", "+00:00")
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(BEIJING)
+        return dt.strftime("%Y-%m-%d")
+    except Exception:
+        return raw[:10]
+
+
+def _grant_total(items, today):
+    """Sum positive daily_grant bills for today's Beijing date."""
+    total = 0
+    rows = []
+    for it in items or ():
+        if not isinstance(it, dict):
+            continue
+        kind = it.get("biz_type")
+        name = it.get("event_name") or ""
+        is_grant = kind == "daily_grant" or (kind is None and name == "每日积分发放")
+        if not is_grant or _bill_day(it) != today:
+            continue
+        try:
+            pts = int(it.get("points") or 0)
+        except Exception:
+            pts = 0
+        if pts > 0:
+            total += pts
+            rows.append({"points": pts, "created_at": str(it.get("created_at") or ""),
+                         "grant_at": str(it.get("grant_at") or "")})
+    return total, rows
+
+
+class PageApi:
+    """Same-origin API calls executed inside the browser page (shares proxy/cookies)."""
+
+    def __init__(self, page, token):
+        self.page = page
+        self.token = token
+
+    def call(self, method, path, body=None, timeout_ms=20000):
+        return self.page.evaluate(
+            """async ({method, path, body, token, timeoutMs}) => {
+                const ctl = new AbortController();
+                const timer = setTimeout(() => ctl.abort(), timeoutMs);
+                try {
+                    const headers = {
+                        'Accept': 'application/json',
+                        'X-Raccoon-Language': 'zh',
+                        'Authorization': 'Bearer ' + token,
+                    };
+                    if (body !== null && body !== undefined) {
+                        headers['Content-Type'] = 'application/json';
+                    }
+                    const r = await fetch(path, {
+                        method, credentials: 'include', headers,
+                        body: body === null || body === undefined ? undefined : JSON.stringify(body),
+                        signal: ctl.signal,
+                    });
+                    const text = await r.text();
+                    let j = null;
+                    try { j = JSON.parse(text); } catch (e) { j = {_raw: text.slice(0, 300)}; }
+                    return {status: r.status, json: j};
+                } catch (e) {
+                    return {status: 0, error: String(e).slice(0, 200), json: null};
+                } finally {
+                    clearTimeout(timer);
+                }
+            }""",
+            {"method": method, "path": path, "body": body, "token": self.token,
+             "timeoutMs": timeout_ms},
+        )
+
+    def setting_info(self):
+        res = self.call("GET", "/api/web/office/v3/setting_info")
+        j = res.get("json") or {}
+        data = j.get("data") if isinstance(j.get("data"), dict) else {}
+        claim = data.get("daily_point_claim") if isinstance(data.get("daily_point_claim"), dict) else {}
+        return {
+            "http": res.get("status"), "code": j.get("code"),
+            "error": res.get("error"),
+            "enabled": claim.get("enabled") is True,
+            "status": str(claim.get("status") or ""),
+            "points": claim.get("points"),
+            "available_points": data.get("available_points"),
+        }
+
+    def bills_today(self, today):
+        res = self.call("GET", "/api/web/points/v1/bills?paging.limit=100&type=income")
+        j = res.get("json") or {}
+        data = j.get("data") if isinstance(j.get("data"), dict) else {}
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        total, rows = _grant_total(items, today)
+        return {"http": res.get("status"), "code": j.get("code"), "error": res.get("error"),
+                "grant_points_today": total, "grant_rows": rows}
+
+
+def inspect_page(page, origin):
+    info = page.evaluate(
+        """() => {
+            const vis = (e) => {
+                if (!e) return false;
+                const r = e.getBoundingClientRect();
+                const cs = getComputedStyle(e);
+                return r.width > 0 && r.height > 0 && cs.display !== 'none'
+                    && cs.visibility !== 'hidden' && Number(cs.opacity) !== 0;
+            };
+            const matches = [];
+            for (const el of document.querySelectorAll('button, a, [role=button], div, span')) {
+                const own = Array.from(el.childNodes)
+                    .filter(n => n.nodeType === 3).map(n => n.textContent.trim()).join('');
+                const text = own || (el.children.length === 0 ? (el.textContent || '').trim() : '');
+                if (!text || text.length > 30) continue;
+                if (text.includes('领取积分') || text.includes('我知道了') || text === '积分') {
+                    const r = el.getBoundingClientRect();
+                    matches.push({tag: el.tagName, text, role: el.getAttribute('role') || '',
+                                  cls: String(el.className || '').slice(0, 60),
+                                  visible: vis(el), x: Math.round(r.x), y: Math.round(r.y),
+                                  w: Math.round(r.width), h: Math.round(r.height)});
+                }
+            }
+            return {
+                url: location.href, title: document.title,
+                bodyText: (document.body ? document.body.innerText : '').slice(0, 1200),
+                matches: matches.slice(0, 30),
+                hasSlider: !!document.getElementById('aliyunCaptcha-sliding-slider'),
+            };
+        }"""
+    )
+    log("inspect: url=%s title=%r" % (info.get("url"), info.get("title")))
+    for m in info.get("matches") or []:
+        log("match: %s" % json.dumps(m, ensure_ascii=False))
+    return info
+
+
+SLIDER_JS = """() => {
+    const vis = (e) => {
+        if (!e) return false;
+        const r = e.getBoundingClientRect();
+        const cs = getComputedStyle(e);
+        return r.width > 0 && r.height > 0 && cs.display !== 'none'
+            && cs.visibility !== 'hidden' && Number(cs.opacity) !== 0;
+    };
+    const rect = (e) => {
+        const r = e.getBoundingClientRect();
+        return {x: r.x, y: r.y, w: r.width, h: r.height, right: r.right, bottom: r.bottom};
+    };
+    const s = document.getElementById('aliyunCaptcha-sliding-slider');
+    if (!vis(s)) return {visible: false};
+    const w = document.getElementById('aliyunCaptcha-sliding-wrapper');
+    const t = document.getElementById('aliyunCaptcha-sliding-text-box');
+    const b = document.getElementById('aliyunCaptcha-sliding-body');
+    return {
+        visible: true,
+        slider: rect(s),
+        wrapper: vis(w) ? rect(w) : null,
+        track: vis(t) ? rect(t) : null,
+        body: vis(b) ? rect(b) : null,
+        refreshVisible: vis(document.getElementById('aliyunCaptcha-sliding-refresh')),
+    };
+}"""
+
+
+def slider_state(page):
+    try:
+        return page.evaluate(SLIDER_JS)
+    except Exception:
+        return {"visible": False}
+
+
+def popup_text(page):
+    try:
+        return page.evaluate(
+            "() => (document.getElementById('aliyunCaptcha-window-popup')"
+            "||document.getElementById('aliyunCaptcha-window')||{}).innerText||''")
+    except Exception:
+        return ""
+
+
+def warm_up_mouse(page, count=4):
+    viewport = page.viewport_size or {"width": 1366, "height": 900}
+    for _ in range(count):
+        page.mouse.move(
+            random.uniform(200, viewport["width"] - 150),
+            random.uniform(120, viewport["height"] - 150),
+            steps=random.randint(8, 16),
+        )
+        time.sleep(random.uniform(0.04, 0.11))
+
+
+def drag_slider(page, geom):
+    """Drag the official Aliyun slide-to-right-edge handle like a hand would."""
+    s = geom["slider"]
+    wrapper = geom.get("wrapper")
+    track = geom.get("track")
+    viewport = page.viewport_size or {"width": 1366, "height": 900}
+    start_x = s["x"] + s["w"] * random.uniform(0.50, 0.58)
+    start_y = s["y"] + s["h"] * random.uniform(0.50, 0.58)
+    end_x = None
+    if wrapper:
+        # handle center ends at wrapper right - half handle width
+        end_x = wrapper["right"] - s["w"] * 0.50
+    elif track:
+        end_x = min(track["right"] + 8.0, viewport["width"] - 3)
+    else:
+        end_x = start_x
+    end_x = max(start_x + 30.0, min(end_x, viewport["width"] - 3))
+    # approach from a nearby random offset, then settle on the handle
+    page.mouse.move(start_x - random.uniform(18, 45), start_y + random.uniform(-5, 5), steps=8)
+    time.sleep(random.uniform(0.12, 0.24))
+    page.mouse.move(start_x, start_y, steps=4)
+    time.sleep(random.uniform(0.07, 0.14))
+    page.mouse.down()
+    time.sleep(random.uniform(0.06, 0.12))
+    steps = random.randint(56, 68)
+    dur = random.uniform(0.85, 1.20)
+    for i in range(1, steps + 1):
+        u = i / steps
+        e = 0.5 - 0.5 * math.cos(math.pi * u)  # ease-in-out
+        x = start_x + (end_x - start_x) * e + random.uniform(-0.8, 0.8)
+        y = start_y + math.sin(u * math.pi * 3) * random.uniform(0.6, 1.2) + random.uniform(-0.5, 0.5)
+        page.mouse.move(x, y)
+        time.sleep(dur / steps * random.uniform(0.55, 1.55))
+    for _ in range(random.randint(2, 4)):
+        page.mouse.move(end_x + random.uniform(-0.3, 0.3), start_y + random.uniform(-0.3, 0.3))
+        time.sleep(random.uniform(0.02, 0.05))
+    time.sleep(random.uniform(0.15, 0.28))
+    page.mouse.up()
+    return {"start_x": round(start_x, 1), "end_x": round(end_x, 1),
+            "distance": round(end_x - start_x, 1), "steps": steps}
+
+
+def find_claim_entry(page, nickname=""):
+    """Return a visible locator for the official '领取积分' entry, or None."""
+    try:
+        loc = page.get_by_text("领取积分", exact=True)
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            if el.is_visible():
+                return el
+    except Exception:
+        pass
+    # niyou #182: on /work/home the claim card lives in the account menu.
+    for trigger in ([nickname] if nickname else []) + ["积分"]:
+        if not trigger:
+            continue
+        try:
+            t = page.get_by_text(trigger, exact=True).first
+            if t.count() and t.is_visible():
+                t.click(timeout=5000)
+                page.wait_for_timeout(700)
+                loc = page.get_by_role("button", name="领取积分", exact=True)
+                if loc.count():
+                    for i in range(loc.count()):
+                        el = loc.nth(i)
+                        if el.is_visible():
+                            return el
+                loc2 = page.get_by_text("领取积分", exact=True)
+                for i in range(loc2.count()):
+                    el = loc2.nth(i)
+                    if el.is_visible():
+                        return el
+        except Exception:
+            continue
+    return None
+
+
+def dismiss_notices(page):
+    for text in ("我知道了",):
+        try:
+            loc = page.get_by_text(text, exact=True)
+            if loc.count() and loc.first.is_visible():
+                loc.first.click(timeout=1500)
+                page.wait_for_timeout(300)
+        except Exception:
+            pass
+
+
+class ClaimRun:
+    def __init__(self, args, token, uid):
+        self.args = args
+        self.token = token
+        self.uid = uid
+        self.origin = args.origin.rstrip("/")
+        self.today = beijing_today()
+        self.responses = []
+
+    def on_response(self, response):
+        if "daily-claim" not in response.url:
+            return
+        try:
+            payload = response.json()
+        except Exception:
+            payload = {}
+        kind = "prepare" if response.url.split("?")[0].rstrip("/").endswith("/prepare") else "claim"
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        rec = {
+            "kind": kind,
+            "http": response.status,
+            "code": payload.get("code"),
+            "biz": payload.get("biz_code"),
+            "message": str(payload.get("message") or payload.get("msg") or "")[:120],
+        }
+        if data:
+            rec["data"] = {k: data.get(k) for k in
+                           ("status", "granted_points", "available_points", "points") if k in data}
+        self.responses.append(rec)
+        log("response: %s" % json.dumps(rec, ensure_ascii=False))
+
+    def claim_responses(self):
+        return [r for r in self.responses if r["kind"] == "claim"]
+
+    def terminal_claim(self):
+        for r in self.claim_responses():
+            if r.get("code") in (0, 1000204, 1000205):
+                return r
+        return None
+
+    def run(self):
+        from playwright.sync_api import sync_playwright
+
+        started = time.time()
+        args = self.args
+        result = {
+            "uid": self.uid, "today": self.today, "mode": "official-ui",
+            "profile": args.profile, "drags": 0, "refreshes": 0,
+            "claim_responses": [], "outcome": "failed", "ok": False,
+        }
+        with sync_playwright() as pw:
+            launch_kwargs = {
+                "headless": not args.headed,
+                "args": [
+                    "--no-sandbox", "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                    "--lang=zh-CN",
+                ],
+            }
+            if args.proxy:
+                launch_kwargs["proxy"] = {"server": args.proxy}
+            if args.browser_channel:
+                launch_kwargs["channel"] = args.browser_channel
+            try:
+                browser = pw.chromium.launch(**launch_kwargs)
+            except Exception as exc:
+                if args.browser_channel:
+                    log("channel %s launch failed (%s), falling back to bundled chromium"
+                        % (args.browser_channel, str(exc)[:120]))
+                    launch_kwargs.pop("channel", None)
+                    browser = pw.chromium.launch(**launch_kwargs)
+                else:
+                    raise
+            try:
+                probe = browser.new_page()
+                raw_ua = probe.evaluate("navigator.userAgent")
+                probe.close()
+                ua = raw_ua.replace("HeadlessChrome/", "Chrome/")
+                result["ua"] = ua
+                viewport = args.viewport
+                ctx = browser.new_context(
+                    locale="zh-CN", timezone_id="Asia/Shanghai",
+                    viewport=viewport, user_agent=ua,
+                )
+                ctx.add_init_script(
+                    "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
+                cookies = []
+                for name in ("xhx_token", "raccoon_token"):
+                    cookies.append({
+                        "name": name, "value": self.token, "domain": ".xiaohuanxiong.com",
+                        "path": "/", "secure": True, "sameSite": "Lax",
+                    })
+                if args.org:
+                    cookies.append({
+                        "name": "raccoon_org", "value": args.org, "domain": ".xiaohuanxiong.com",
+                        "path": "/", "secure": True, "sameSite": "Lax",
+                    })
+                ctx.add_cookies(cookies)
+                page = ctx.new_page()
+                page.on("response", self.on_response)
+                api = PageApi(page, self.token)
+
+                page.goto(self.origin + args.home_path, wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(2500)
+                if "/login" in page.url:
+                    result.update(outcome="auth_required", message="redirected to login page")
+                    return result
+
+                info = api.setting_info()
+                result["before"] = info
+                bills_before = api.bills_today(self.today)
+                result["bills_before"] = bills_before
+                if bills_before.get("grant_points_today", 0) > 0:
+                    result.update(outcome="done", ok=True, credit=bills_before["grant_points_today"],
+                                  message="今日 daily_grant 已在账单中")
+                    return result
+                if not info.get("enabled"):
+                    result.update(outcome="inactive", message="daily_point_claim 未启用")
+                    return result
+                if info.get("status") == "claimed":
+                    result.update(outcome="done", ok=True, message="setting_info 显示今日已领取")
+                    return result
+                if info.get("status") != "claimable":
+                    result.update(outcome="inactive", message="setting_info 状态为 %s" % info.get("status"))
+                    return result
+                if args.status_only or args.inspect:
+                    try:
+                        doc = api.call("GET", "/api/web/auth/v1/user_info")
+                        u = (doc.get("json") or {}).get("data") or {}
+                        if isinstance(u, dict):
+                            result["nickname"] = str(u.get("name") or u.get("nickname") or "")
+                    except Exception:
+                        pass
+                    if args.inspect:
+                        result["inspect"] = inspect_page(page, self.origin)
+                        result["home_text"] = (result["inspect"].get("bodyText") or "")[:800]
+                    result.update(outcome="claimable", message="今日可领取（未触发领取）")
+                    return result
+
+                dismiss_notices(page)
+                page.wait_for_timeout(400)
+                nickname = args.nickname or ""
+                if not nickname:
+                    try:
+                        u = (api.call("GET", "/api/web/auth/v1/user_info").get("json") or {}).get("data") or {}
+                        if isinstance(u, dict):
+                            nickname = str(u.get("name") or u.get("nickname") or "")
+                    except Exception:
+                        pass
+                entry = find_claim_entry(page, nickname)
+                if entry is None:
+                    result.update(outcome="no_claim_entry", message="official page has no 领取积分 entry")
+                    result["page_url"] = page.url
+                    if args.debug_dir:
+                        self._save_debug(page, args.debug_dir, "no-entry", result)
+                    return result
+                self.responses.clear()
+                log("clicking 领取积分")
+                entry.click(timeout=5000, force=True)
+
+                deadline = time.time() + args.timeout
+                last_drag_at = 0.0
+                while time.time() < deadline:
+                    page.wait_for_timeout(300)
+                    if self.terminal_claim():
+                        break
+                    claims = self.claim_responses()
+                    if claims and claims[-1].get("code") not in (None, 1000201):
+                        # e.g. 1000202/1000203/1000206/1000207: stop and report
+                        if claims[-1].get("code") not in (0, 1000204, 1000205):
+                            break
+                    geom = slider_state(page)
+                    if (geom.get("visible") and time.time() - last_drag_at > 2.2
+                            and result["drags"] < args.max_drags):
+                        page.wait_for_timeout(random.randint(550, 850))
+                        geom = slider_state(page)
+                        if not geom.get("visible"):
+                            continue
+                        warm_up_mouse(page, random.randint(2, 4))
+                        drag = drag_slider(page, geom)
+                        result["drags"] += 1
+                        last_drag_at = time.time()
+                        log("drag #%d %s" % (result["drags"], json.dumps(drag)))
+                        # bounded wait after the drag
+                        for _ in range(18):
+                            page.wait_for_timeout(500)
+                            if self.terminal_claim():
+                                break
+                            if popup_text(page).find("验证失败") >= 0:
+                                break
+                            if slider_state(page).get("visible") and time.time() - last_drag_at > 1.8:
+                                break
+                        if self.terminal_claim():
+                            break
+                        if "验证失败" in popup_text(page) and result["refreshes"] < args.max_refreshes:
+                            try:
+                                page.click("#aliyunCaptcha-sliding-refresh", timeout=2000)
+                                result["refreshes"] += 1
+                                log("clicked slider refresh #%d" % result["refreshes"])
+                                page.wait_for_timeout(random.randint(700, 1100))
+                            except Exception as exc:
+                                log("refresh click failed: %s" % str(exc)[:100])
+                        continue
+                    if not geom.get("visible") and claims and claims[-1].get("code") == 1000201:
+                        # SDK may be re-initialising for a second challenge; keep waiting
+                        continue
+                # end polling loop
+                page.wait_for_timeout(800)
+                result["claim_responses"] = self.claim_responses()
+                last = self.claim_responses()[-1] if self.claim_responses() else None
+                result["last_claim"] = last
+
+                after = api.setting_info()
+                after_bills = 0
+                rows = []
+                # Income bills can lag several seconds behind a successful claim
+                # (observed ~7-12s on 2026-12-22 while setting_info already said
+                # claimed). Keep polling briefly so reconciliation is bill-based.
+                for _ in range(15):
+                    b = api.bills_today(self.today)
+                    after_bills = b.get("grant_points_today", 0) or 0
+                    rows = b.get("grant_rows", [])
+                    if after_bills > 0:
+                        break
+                    if not last or last.get("code") not in (0, 1000204, 1000205):
+                        break
+                    time.sleep(1.5)
+                result["after"] = after
+                result["bills_after"] = {"grant_points_today": after_bills, "grant_rows": rows}
+                code = (last or {}).get("code")
+                if code == 0:
+                    dd = (last or {}).get("data") or {}
+                    credit = int(dd.get("granted_points") or after_bills or info.get("points") or 300)
+                    result.update(outcome="claimed", ok=True, credit=credit,
+                                  message="今日积分 +%d" % credit)
+                elif code == 1000204:
+                    result.update(outcome="done", ok=True, already=True,
+                                  credit=after_bills or info.get("points") or 0,
+                                  message="今日已领取")
+                elif code == 1000205:
+                    if after_bills > 0:
+                        result.update(outcome="claimed", ok=True, credit=after_bills,
+                                      message="处理中后已到账 +%d" % after_bills)
+                    else:
+                        result.update(outcome="processing", message="领取处理中，需稍后回读")
+                elif after_bills > 0:
+                    result.update(outcome="claimed", ok=True, credit=after_bills,
+                                  message="账单已入账 +%d" % after_bills)
+                elif after.get("status") == "claimed":
+                    result.update(outcome="claimed", ok=True,
+                                  credit=after_bills or after.get("points") or 0,
+                                  message="setting_info 显示已领取")
+                elif code == 1000201:
+                    result.update(outcome="captcha", message="滑块验证未通过 (1000201)")
+                else:
+                    result.update(outcome="failed", message="领取未确认：%s" % ((last or {}).get("message") or "无响应"))
+                result["elapsed_ms"] = int((time.time() - started) * 1000)
+                if not result.get("ok") and args.debug_dir:
+                    self._save_debug(page, args.debug_dir, result.get("outcome"), result)
+                return result
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _save_debug(page, debug_dir, tag, result):
+        try:
+            os.makedirs(debug_dir, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            png = os.path.join(debug_dir, "claim-%s-%s.png" % (tag, stamp))
+            page.screenshot(path=png, full_page=False)
+            log("saved failure screenshot: %s" % png)
+        except Exception:
+            pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--account-file", help="account JSON file (access_token/token field)")
+    parser.add_argument("--token-file", help="file containing the raw access token only")
+    parser.add_argument("--stdin-json", action="store_true", help="read {token} JSON from stdin")
+    parser.add_argument("--origin", default=DEFAULT_ORIGIN)
+    parser.add_argument("--home-path", default=HOME_PATH)
+    parser.add_argument("--org", default="")
+    parser.add_argument("--profile", default="chrome-desktop")
+    parser.add_argument("--profiles", default="", help="reserved for multi-profile runs; prototype uses first")
+    parser.add_argument("--headed", action="store_true")
+    parser.add_argument("--browser-channel", default="chromium",
+                        help="Playwright chromium channel (default: chromium = full binary/new headless); empty = bundled")
+    parser.add_argument("--proxy", default="", help="e.g. socks5://127.0.0.1:18080")
+    parser.add_argument("--status-only", action="store_true", help="check claim state without clicking")
+    parser.add_argument("--inspect", action="store_true", help="dump visible claim entries and exit")
+    parser.add_argument("--timeout", type=float, default=40.0)
+    parser.add_argument("--max-drags", type=int, default=3)
+    parser.add_argument("--max-refreshes", type=int, default=2)
+    parser.add_argument("--debug-dir", default="")
+    parser.add_argument("--nickname", default="")
+    parser.add_argument("--result-file", default="")
+    parser.add_argument("--viewport", type=int, nargs=2, default=[1366, 900],
+                        metavar=("WIDTH", "HEIGHT"))
+    args = parser.parse_args(argv)
+    args.viewport = {"width": args.viewport[0], "height": args.viewport[1]}
+
+    token, org, uid = load_credentials(args)
+    if not token:
+        print(json.dumps({"ok": False, "outcome": "error", "message": "no token provided"}))
+        return 2
+    if not args.org:
+        args.org = org or ""
+    run = ClaimRun(args, token, uid)
+    try:
+        result = run.run()
+    except Exception as exc:  # noqa: BLE001
+        result = {"ok": False, "outcome": "error", "uid": uid,
+                  "message": "%s: %s" % (type(exc).__name__, str(exc)[:300])}
+    line = json.dumps(result, ensure_ascii=False)
+    if args.result_file:
+        try:
+            with open(args.result_file, "w", encoding="utf-8") as fh:
+                json.dump(result, fh, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+    print(line)
+    return 0 if result.get("ok") or result.get("outcome") in ("claimable",) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
