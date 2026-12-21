@@ -61,10 +61,12 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    # 小内存宿主机保护：优先杀 sidecar 而不是网关；允许用 swap 慢速完成
+    # 小内存宿主机保护：优先杀 sidecar 而不是网关；允许用 swap 慢速完成；
+    # CPU 最多占 1 核，给 2 核宿主机上的网关与 sshd 留余量
     mem_limit: 300m
     memswap_limit: 1100m
     oom_score_adj: 500
+    cpus: 1.0
     ports:
       - "127.0.0.1:8793:8793"
     environment:

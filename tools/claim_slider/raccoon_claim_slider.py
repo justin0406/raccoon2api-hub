@@ -400,9 +400,12 @@ class ClaimRun:
             "profile": args.profile, "drags": 0, "refreshes": 0,
             "claim_responses": [], "outcome": "failed", "ok": False,
         }
-        with sync_playwright() as pw:
+        pw = sync_playwright().start()
+        browser = None
+        try:
             launch_kwargs = {
                 "headless": not args.headed,
+                "timeout": 90000,
                 "args": [
                     "--no-sandbox", "--disable-dev-shm-usage",
                     "--disable-blink-features=AutomationControlled",
@@ -452,7 +455,8 @@ class ClaimRun:
                 page.on("response", self.on_response)
                 api = PageApi(page, self.token)
 
-                page.goto(self.origin + args.home_path, wait_until="domcontentloaded", timeout=45000)
+                page.goto(self.origin + args.home_path, wait_until="domcontentloaded",
+                          timeout=int(args.goto_timeout * 1000))
                 page.wait_for_timeout(2500)
                 if "/login" in page.url:
                     result.update(outcome="auth_required", message="redirected to login page")
@@ -611,8 +615,18 @@ class ClaimRun:
                     self._save_debug(page, args.debug_dir, result.get("outcome"), result)
                 return result
             finally:
+                if not args.fast_exit:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
+        finally:
+            # In --fast-exit mode (sidecar), skip graceful browser/driver shutdown:
+            # on tiny VPS hosts browser.close() can stall for minutes in swap.
+            # The caller kills the whole process group after reading the result.
+            if not args.fast_exit:
                 try:
-                    browser.close()
+                    pw.stop()
                 except Exception:
                     pass
 
@@ -645,6 +659,10 @@ def main(argv=None):
     parser.add_argument("--status-only", action="store_true", help="check claim state without clicking")
     parser.add_argument("--inspect", action="store_true", help="dump visible claim entries and exit")
     parser.add_argument("--timeout", type=float, default=40.0)
+    parser.add_argument("--goto-timeout", type=float, default=60.0,
+                        help="seconds allowed for the official page domcontentloaded")
+    parser.add_argument("--fast-exit", action="store_true",
+                        help="write result then os._exit without browser.close() (caller kills process group)")
     parser.add_argument("--max-drags", type=int, default=3)
     parser.add_argument("--max-refreshes", type=int, default=2)
     parser.add_argument("--debug-dir", default="")
@@ -675,6 +693,14 @@ def main(argv=None):
         except OSError:
             pass
     print(line)
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    if args.fast_exit:
+        # Skip Playwright/Python teardown; the sidecar kills our process group.
+        os._exit(0)
     return 0 if result.get("ok") or result.get("outcome") in ("claimable",) else 1
 
 

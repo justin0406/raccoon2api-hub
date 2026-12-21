@@ -50,8 +50,11 @@ BIND = os.environ.get("CLAIM_BIND", "0.0.0.0")
 AUTO = os.environ.get("CLAIM_AUTO", "1") != "0"
 SCHEDULE_TIMES = [t.strip() for t in os.environ.get("CLAIM_SCHEDULE_TIMES", "08:05").split(",") if t.strip()]
 SCHEDULE_WINDOW_MIN = max(1, int(os.environ.get("CLAIM_SCHEDULE_WINDOW_MINUTES", "20")))
-PROTO_TIMEOUT = int(os.environ.get("CLAIM_PROTO_TIMEOUT", "160"))
-PROTO_BUDGET = str(os.environ.get("CLAIM_BUDGET_SECONDS", "40"))
+PROTO_TIMEOUT = int(os.environ.get("CLAIM_PROTO_TIMEOUT", "260"))
+PROTO_BUDGET = str(os.environ.get("CLAIM_BUDGET_SECONDS", "90"))
+GOTO_TIMEOUT = str(os.environ.get("CLAIM_GOTO_TIMEOUT", "90"))
+# Empty = bundled Playwright chromium (headless shell on Linux, lower memory footprint).
+BROWSER_CHANNEL = os.environ.get("CLAIM_BROWSER_CHANNEL", "")
 DRY_RUN_DEFAULT = os.environ.get("CLAIM_DRY_RUN", "0") == "1"
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 DEBUG_DIR = os.path.join(STATE_DIR, "debug")
@@ -264,6 +267,9 @@ def _run_prototype(account_path, uid):
         sys.executable, CLAIM_SCRIPT,
         "--account-file", account_path,
         "--timeout", PROTO_BUDGET,
+        "--goto-timeout", GOTO_TIMEOUT,
+        "--browser-channel", BROWSER_CHANNEL,
+        "--fast-exit",
         "--result-file", result_path,
         "--debug-dir", DEBUG_DIR,
     ]
@@ -283,6 +289,13 @@ def _run_prototype(account_path, uid):
         except Exception:
             proc.kill()
         stdout, stderr = proc.communicate()
+    # Always sweep the whole process group: --fast-exit leaves Playwright's
+    # Node driver / Chromium children behind intentionally so we never block on
+    # browser.close() on a tiny swapped VPS.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        pass
     result = None
     try:
         with open(result_path, "r", encoding="utf-8") as fh:
@@ -294,17 +307,27 @@ def _run_prototype(account_path, uid):
             os.unlink(result_path)
         except OSError:
             pass
+    tail = [line for line in (stderr or "").splitlines() if line.strip()][-8:]
+    if tail:
+        try:
+            os.makedirs(DEBUG_DIR, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            with open(os.path.join(DEBUG_DIR, "claim-%s-%s.log" % (uid, stamp)), "w",
+                      encoding="utf-8") as fh:
+                fh.write("\n".join(tail) + "\n")
+        except OSError:
+            pass
     if result is None:
         result = {"ok": False, "outcome": "error",
                   "message": "timeout" if timed_out else "prototype produced no result"}
-    if timed_out:
+        if tail:
+            result["stderr_tail"] = tail
+    if timed_out and not result.get("ok"):
         result["outcome"] = "error"
         result["ok"] = False
         result["message"] = "prototype timed out after %ss" % PROTO_TIMEOUT
-    # keep tail of stderr for diagnostics without tokens (prototype never logs tokens)
-    tail = [line for line in (stderr or "").splitlines() if line.strip()][-6:]
-    if tail:
-        result["stderr_tail"] = tail
+        if tail:
+            result["stderr_tail"] = tail
     result["subprocess_rc"] = proc.returncode
     result["subprocess_ms"] = int((time.time() - started) * 1000)
     return result
