@@ -18,3 +18,9 @@ curl -s -X POST http://127.0.0.1:8793/claim -H 'Content-Type: application/json' 
 curl -s http://127.0.0.1:8793/status
 docker logs --tail 50 raccoon-claim
 ```
+
+## 资源要求与 aliyun-hk 结论（2026-12-22 实测）
+
+- **至少 1GB 内存 / 2 核**；`python:3.11-slim` + Playwright Chromium 镜像约 1.82GB。**默认不写入 `deploy/compose.yml`，不要部署到 407MB 的 aliyun-hk 网关机**。
+- aliyun-hk（407MB RAM + 1GB swap，与网关同机）实测：侧车 dry-run 探测正常，但真实领取启动 Chromium 后宿主机被 swap/IO 拖住，`browser.close()` 可卡住数分钟，260s 子进程超时仍未执行到点击，期间网关 Docker healthcheck 短暂变 unhealthy、SSH 卡顿。已回滚：移除容器/镜像并恢复服务器 compose，网关恢复正常；第二轮账号 `8457879` 未扣未领（仍 claimable）。
+- `--fast-exit` + 进程组清理 + `mem_limit 300m / cpus 1.0` 已加入原型与侧车镜像，但**仍不建议在 407MB 机器上运行**；请迁到 ≥1GB 的独立机器（如 cst-hk 2C/1974MB，需装 Docker），并同步账号只读副本/触发。
