@@ -1700,6 +1700,89 @@ class UpstreamSignalsAndHeadersTest(unittest.TestCase):
         self.assertEqual(rc._classify_stream_text('{"error":"code 200009 登录态失效"}'),
                          "session_dead")
 
+    def test_200001_and_200003_are_session_dead(self):
+        """官方 1.3.3 accountState：200001 / 200003 / 200009 同属未授权。"""
+        for code in ("200001", "200003"):
+            body = '{"code":%s,"message":"authorization verify failed"}' % code
+            self.assertTrue(rc._session_dead_signal(body))
+            self.assertEqual(rc._classify_error(400, body), "session_dead", code)
+            self.assertEqual(rc._classify_stream_text(body), "session_dead", code)
+
+    def test_200901_to_200905_are_service_errors_not_session_dead(self):
+        """200901–200905 是上游服务错误，不能把好号判成登录过期。"""
+        for code in range(200901, 200906):
+            body = '{"code":%d,"message":"service unavailable"}' % code
+            self.assertEqual(rc._classify_error(401, body), "server", code)
+            self.assertEqual(rc._classify_stream_text(body), "server", code)
+        self.assertFalse(rc._session_dead_signal("200902"))
+
+    def test_200113_is_short_rate_limit(self):
+        """200113「短时间内使用量较高」走普通 429 退避，不是风控也不是参数错。"""
+        body = '{"code":200113,"message":"短时间内使用量较高 [200113]"}'
+        self.assertEqual(rc._classify_error(400, body), "soft_rate")
+        self.assertEqual(rc._classify_stream_text(body), "soft_rate")
+        self.assertFalse(rc._restricted_signal(body.lower()))
+
+    def test_refresh_sends_current_access_token_in_authorization(self):
+        """官方 1.3.3 起 refresh 要把被替换的 access token 放进 Authorization。"""
+        from unittest import mock
+        acct = self._acct(access_token="access-old", refresh_token="rt-1")
+        seen = {}
+
+        def fake_http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
+            seen["headers"] = dict(headers or {})
+            return 200, json.dumps({
+                "code": 0,
+                "data": {"access_token": "access-new", "refresh_token": "rt-2"},
+            }).encode("utf-8")
+
+        with mock.patch.object(rc, "_http", fake_http):
+            access, new_rt, _exp, _uid = rc._refresh_once(acct, {})
+        self.assertEqual(access, "access-new")
+        self.assertEqual(new_rt, "rt-2")
+        self.assertEqual(seen["headers"].get("Authorization"), "Bearer access-old")
+        self.assertEqual(seen["headers"].get("x-client-version"), rc.DEFAULT_CLIENT_VERSION)
+
+    def test_refresh_error_classification(self):
+        from unittest import mock
+        acct = self._acct(access_token="access-old", refresh_token="rt-1")
+
+        def run(status, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            with mock.patch.object(rc, "_http", lambda *a, **k: (status, raw)):
+                with self.assertRaises(rc.RaccoonError) as ctx:
+                    rc._refresh_once(acct, {})
+            return ctx.exception
+
+        exc = run(200, {"code": 200003, "message": "authorization verify failed"})
+        self.assertIsInstance(exc, rc.RaccoonAuthError)
+        exc = run(400, {"code": 200901, "message": "iam_confirm_required"})
+        self.assertIsInstance(exc, rc.RaccoonServerError)
+        self.assertTrue(exc.retryable)
+        exc = run(200, {"code": 200113, "message": "短时间内使用量较高"})
+        self.assertIsInstance(exc, rc.RaccoonUpstreamError)
+        self.assertEqual(exc.status, 429)
+        exc = run(200, {"code": 200109, "message": "临时限制使用"})
+        self.assertIsInstance(exc, rc.RaccoonRestricted)
+        exc = run(200, {"code": 299999, "message": "unknown business code"})
+        self.assertIsInstance(exc, rc.RaccoonUpstreamError)
+        self.assertNotIsInstance(exc, rc.RaccoonAuthError)
+
+    def test_control_plane_http_200_business_envelope(self):
+        """HTTP 200 + 业务码信封也要按码分类（nircikt 0.4.22 / soapwong 0.1.5）。"""
+        from unittest import mock
+        cases = [
+            ({"code": 200003, "message": "authorization verify failed"}, rc.RaccoonAuthError, 401),
+            ({"code": 200113, "message": "短时间内使用量较高"}, rc.RaccoonUpstreamError, 429),
+            ({"code": 200901, "message": "service busy"}, rc.RaccoonServerError, 502),
+        ]
+        for payload, cls, status in cases:
+            raw = json.dumps(payload).encode("utf-8")
+            with mock.patch.object(rc, "_http", lambda *a, **k: (200, raw)):
+                with self.assertRaises(cls) as ctx:
+                    rc._json_http("GET", "https://example.invalid/x", {})
+            self.assertEqual(ctx.exception.status, status, payload)
+
     def test_control_plane_auth_carries_bound_device_id(self):
         h = rc._auth_headers(self._acct(client_device_id="dev-rac-001"), {})
         self.assertEqual(h.get("X-Client-Device-ID"), "dev-rac-001")

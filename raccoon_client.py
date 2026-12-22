@@ -376,8 +376,8 @@ class RaccoonRejected(RaccoonError):
 
 class RaccoonServerError(RaccoonError):
     """上游 5xx 或网关超时。"""
-    def __init__(self, message, status=502, account_uid=None, retryable=True):
-        super(RaccoonServerError, self).__init__(message, status=status)
+    def __init__(self, message, status=502, account_uid=None, retryable=True, code=None):
+        super(RaccoonServerError, self).__init__(message, status=status, code=code)
         self.account_uid = account_uid
         self.retryable = bool(retryable)
 
@@ -2008,9 +2008,24 @@ def _quota_signal(lower):
 
 
 def _limiter_signal(lower):
+    # 200113 = 短时限流（「短时间内使用量较高 [200113]」，nircikt 0.4.22 实测）：
+    # 走普通 429 退避，不能归账号级风控（200109）也不能当请求参数错（400）。
     return ("limiter_request_error" in lower
             or "request exceed max time" in lower
-            or "200103" in lower)
+            or "200103" in lower
+            or "200113" in lower)
+
+
+_SERVICE_ERROR_RE = re.compile(r"(?<!\d)20090[1-5](?!\d)")
+
+
+def _service_error_signal(text):
+    """上游业务码 200901–200905 是服务错误，不能判成登录过期或账号风控。
+
+    官方客户端 1.3.3 的 accountState 判定（Johorion / 5115qwq 转述，2026-12-18）：
+    未授权 = 200001 / 200003 / 200009；服务错误 = 200901…200905；账号限制 = 200109。
+    """
+    return bool(_SERVICE_ERROR_RE.search(str(text or "")))
 
 
 def _risk_control_code(text):
@@ -2036,9 +2051,11 @@ def _restricted_signal(lower):
 
 
 def _session_dead_signal(lower):
+    # 200001 / 200003 / 200009 同属未授权（官方 1.3.3 accountState；
+    # Johorion 0.2.26、soapwong 0.1.5、5115qwq 0.1.5、nircikt 0.4.22 实测）。
     for sig in ("unauthorized", "invalid token", "token expired", "token is expired",
                 "token_expired", "authorization_verify_error", "invalid_grant",
-                "200009", "登录态已失效", "凭证已失效", "请重新登录"):
+                "200001", "200003", "200009", "登录态已失效", "凭证已失效", "请重新登录"):
         if sig in lower:
             return True
     return False
@@ -2106,6 +2123,9 @@ def _classify_error(status, body_text):
     lower = str(body_text or "").lower()
     if status >= 400 and _param_error_signal(lower):
         return "client"
+    if _service_error_signal(lower):
+        # 200901–200905 是上游自身服务错误：即使外层是 401/403 也不能踢账号下线
+        return "server"
     if _restricted_signal(lower):
         return "restricted"
     if status >= 400 and _content_filter_signal(lower):
@@ -2117,6 +2137,9 @@ def _classify_error(status, body_text):
     if status == 403 and _rejection_signal(lower) and not _session_dead_signal(lower):
         # 内容/策略拒答：账号无辜，不能按 session_dead 走「强刷 token + 重放 + 冷却」
         return "rejected"
+    if _session_dead_signal(lower):
+        # 业务码 200001/200003/200009 可能挂在 400/200 信封里，不只 401/403
+        return "session_dead"
     if status in (401, 403):
         return "session_dead"
     if status == 429:
@@ -2144,6 +2167,8 @@ def _classify_stream_text(raw):
     lower = str(raw or "").lower()
     if _queue_unavailable(raw):
         return "busy"
+    if _service_error_signal(raw):
+        return "server"
     if _restricted_signal(lower):
         return "restricted"
     if _content_filter_signal(lower) and not _session_dead_signal(lower):
@@ -2217,9 +2242,9 @@ def _raise_classified(kind, status, message, code=None):
     if kind == "busy":
         raise RaccoonBusy(message, status=429, code=code or "BUSY")
     if kind == "gateway":
-        raise RaccoonServerError(message, status=status or 502, retryable=False)
+        raise RaccoonServerError(message, status=status or 502, retryable=False, code=code)
     if kind == "server":
-        raise RaccoonServerError(message, status=status or 502, retryable=True)
+        raise RaccoonServerError(message, status=status or 502, retryable=True, code=code)
     raise RaccoonUpstreamError(message, status=status or 502, code=code)
 
 
@@ -2271,9 +2296,12 @@ def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="",
         kind = _classify_stream_text(text)
         if kind == "none":
             kind = "client"
-        _raise_classified(
-            kind, {"client": 400, "rejected": 403}.get(kind, 502), msg,
-            code=str(biz_code))
+        status = {
+            "client": 400, "rejected": 403, "session_dead": 401,
+            "plan_limit": 429, "soft_rate": 429, "busy": 429,
+            "restricted": 400, "not_found": 404,
+        }.get(kind, 502)
+        _raise_classified(kind, status, msg, code=str(biz_code))
     data = parsed.get("data")
     return data if isinstance(data, dict) else parsed
 
@@ -2320,12 +2348,24 @@ def _refresh_once(acct, cfg):
     headers = _client_headers(cfg)
     headers["Accept"] = "application/json"
     headers["Content-Type"] = "application/json"
+    # 官方 1.3.3 起 refresh 还要把被替换的 access token 放进 Authorization
+    # （Johorion 0.2.26 / soapwong 0.1.5 转述官方 accountRequests.request('refresh', ..., token(accessToken))）：
+    # 只发 body 的旧写法会被回 authorization verify failed，登录态被误判过期。
+    current_access = acct.access_token()
+    if current_access:
+        headers["Authorization"] = "Bearer " + current_access
     status, raw = _http(
         "POST", AUTH_BASE + EP_REFRESH, headers=headers,
         body=json.dumps({"refresh_token": rt}).encode("utf-8"),
         timeout=timeout, proxy=proxy,
     )
     text = raw.decode("utf-8", "replace")
+    if _service_error_signal(text):
+        raise RaccoonServerError(
+            "小浣熊续期服务暂时不可用：%s" % _error_text(raw), status=502, retryable=True)
+    if "200113" in text:
+        raise RaccoonUpstreamError(
+            "小浣熊续期短时限流：%s" % _error_text(raw), status=429, code="RATE_LIMIT")
     if status in (401, 403):
         raise RaccoonAuthError(
             "小浣熊续期被拒（IAM 会话已到期或 refresh_token 失效）：%s" % _error_text(raw),
@@ -2342,10 +2382,20 @@ def _refresh_once(acct, cfg):
         raise RaccoonServerError("小浣熊续期返回无效对象", status=502)
     code = envelope.get("code")
     if code not in (None, "", 0, "0"):
-        raise RaccoonAuthError(
-            str(envelope.get("message") or envelope.get("msg") or ("续期失败 code=%s" % code)),
-            status=401, code=str(code),
-        )
+        code_str = str(code).strip()
+        msg = str(envelope.get("message") or envelope.get("msg") or ("续期失败 code=%s" % code))
+        if code_str in ("200001", "200003", "200009") or _session_dead_signal(msg.lower()):
+            raise RaccoonAuthError(msg, status=401, code=code_str)
+        if code_str == "200113":
+            raise RaccoonUpstreamError(msg, status=429, code="RATE_LIMIT")
+        if code_str in ("200108", "200109") or _restricted_signal(msg.lower()):
+            raise RaccoonRestricted(
+                msg, status=429,
+                code=code_str or _risk_control_code(msg) or "RESTRICTED")
+        if _service_error_signal(text):
+            raise RaccoonServerError(msg, status=502, retryable=True, code=code_str)
+        # 未知业务码不再一律判成登录过期（nircikt 0.4.22：只有精确失效码才标 expired）
+        raise RaccoonUpstreamError(msg, status=502, code=code_str)
     data = envelope.get("data") if isinstance(envelope.get("data"), dict) else envelope
     access = _strip_bearer(_pick_first_text(data, ("access_token", "accessToken", "token")))
     if not access:

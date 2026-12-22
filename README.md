@@ -218,10 +218,15 @@ tests/                测试套件与假上游
 | 封禁/风控 webhook 告警 | jushenzhidao（`f0b2eeaf`，封号长退避 + 告警） | `alert_webhook_url` / `_kind` / `_dedup_seconds`，按 uid+事件去重，异步发送不阻塞请求 |
 | 签到判据以流水为准 | xiuchuan666（`b10fc1a8` / E-041）、DaBinBinah（`d7cbd36` / v0.1.3） | `_check_daily_grant` 改看 `created_at`（`grant_at` 是账期零点）；`granted:false` 双义，需回查 `type=income` 流水才定案；`points > 0` 才算实到账（0/缺失的 `daily_grant` 行不计） |
 | 余额不足认业务码 | rsfree（`14c8547` / v0.1.58） | `_quota_signal` 认业务码 `1000007`（HTTP 400「积分余额不足」），消息被转译/省略时也不漏判 `plan_limit` |
+| 业务码细分：未授权 / 服务错误 / 短限流 | Johorion 0.2.26–0.2.27、soapwong 0.1.5、5115qwq 0.1.5、nircikt 0.4.22（2026-12-17~22） | `_session_dead_signal` 认 `200001` / `200003` / `200009`；`_service_error_signal` 把 `200901–200905` 归 `server`（不踢号）；`_limiter_signal` 认 `200113`（「短时间内使用量较高」）走普通 429 退避而非风控/参数错；HTTP 200 业务信封按码分类并保留 `code`（`200901` 仍能触发 IAM confirm） |
+| 续期请求带被替换的 access token | Johorion 0.2.26 / soapwong 0.1.5（转述官方 1.3.3 `accountRequests.request('refresh', {refresh_token}, token(accessToken))`） | `_refresh_once` 在 body `refresh_token` 之外附 `Authorization: Bearer <当前 access_token>`；续期信封只有 `200001` / `200003` / `200009` 判登录过期，`200901–200905` 按服务错误、`200113` 按限流、未知业务码不再一律踢号 |
 
 明确**没有**照搬的：
 
 - 共享官方客户端的 refresh_token（refresh 是单次语义，会互相顶掉）→ 桌面端导入账号默认不续期。
+- 客户端版本 1.3.6 与中文产品名 UA（J-Heibang v0.18.49 单源，称「商汤小浣熊/1.3.6 Chrome/146.0.7680.72 Electron/41.0.1」；其他 12-22 活跃项目仍写 1.3.3，官网下载页显示 1.1.3）→ 默认仍 `v1.3.2`，需要时用 `client_version` / `WB_RACCOON_USER_AGENT` 显式覆盖。
+- 首帧前 prefill 心跳（xingluo `9ccb9be`，10s 无首包后每 15s 发 `: keep-alive`）→ 与「首帧预读后再决定 HTTP 状态码」冲突，暂不做；现有心跳仍只在首帧之后发。
+- 第三方自建验证码控件 / 独立注入 captcha SDK / 官方客户端 CDP 抓 `captcha_param` 桥接（5115qwq v0.1.5、Johorion、Bring5、J-Heibang v0.18.49）→ 本仓仍由 `sidecar/claim` 打开官方页面、在页面回调内提交；`1000201` 保留同一实例等待、`1000204`/`1000205` 终态处理与 `HeadlessChrome` UA 替换已在 `tools/claim_slider` 中。
 - 把 v1 当主通道（BlackTor 与 ShourGG 结论相反，风控随时间变化）→ 只对非流式切 v1，流式仍走 v2。
 - 硬编码 vision 黑名单（三份实测互相矛盾）→ 不写死任何一边。
 - 内容审核误报恢复阶梯（ShourGG）→ 破坏性层级会改语义，暂不做。
