@@ -1,0 +1,53 @@
+# Daily-claim sidecar deployment for cst-hk (separate from the aliyun-hk gateway).
+# Directory on cst-hk: /root/raccoon-claim/
+#   compose.yml  <- this file
+#   accounts/    <- synced read-only account JSON copies (owned 10001:10001, 0600)
+#   state/       <- sidecar state, failure screenshots and prototype logs
+#
+# Account sync is pushed from aliyun-hk by sidecar/claim/sync-accounts.sh (cron 07:50);
+# the sidecar's own scheduler runs at 08:05 Asia/Shanghai (window 10 minutes).
+services:
+  raccoon-claim:
+    image: ghcr.io/justin0406/raccoon2api-hub-claim:latest
+    container_name: raccoon-claim
+    restart: unless-stopped
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 900m
+    cpus: 1.5
+    ports:
+      - "127.0.0.1:8793:8793"
+    environment:
+      CLAIM_ACCOUNTS_DIR: /data/raccoon
+      CLAIM_STATE_DIR: /state
+      CLAIM_BIND: 0.0.0.0
+      CLAIM_PORT: "8793"
+      CLAIM_AUTO: "1"
+      CLAIM_SCHEDULE_TIMES: "08:05"
+      CLAIM_SCHEDULE_WINDOW_MINUTES: "10"
+      # Full Playwright Chromium (new headless, channel "chromium") instead of the
+      # bundled headless shell: the shell's first live run on cst-hk was rejected
+      # client-side three times by the official slider (no verify callback fired).
+      CLAIM_BROWSER_CHANNEL: "chromium"
+      TZ: Asia/Shanghai
+    volumes:
+      - ./accounts:/data/raccoon:ro
+      - ./state:/state
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8793/health', timeout=4).status == 200 else 1)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
