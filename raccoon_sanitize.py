@@ -28,13 +28,6 @@ SANITIZE_FEATURES = SANITIZE_BILLING_HDR_NAMES + (
     "github.com/anthropics/",
 )
 
-SANITIZE_REWRITES = (
-    ("Main branch (you will usually use this for PRs)",
-     "Default branch (you will usually use this for PRs)"),
-    ("To give feedback, users should report the issue at https://github.com/anthropics/claude-code/issues",
-     "To provide feedback, users should report the issue at https://github.com/anthropics/claude-code/issues"),
-)
-
 SANITIZE_CODEX_INTRO_RE = re.compile(
     r"(?i)You are a coding agent running in the Codex CLI(?: tool)?"
     r"[^.\n]*\.")
@@ -171,14 +164,6 @@ def has_fingerprint(text, identity=True, billing=True, brand=None):
         return False
     return SANITIZE_IDENTITY_RE.search(text) is not None
 
-SANITIZE_LOOSE_BILLING = os.environ.get(
-    "WB_SANITIZE_LOOSE_BILLING", "0").strip().lower() in ("1", "true", "yes", "on")
-
-SANITIZE_BILLING_PREFIX_RE = re.compile(
-    r"(?i)^[ \t]*x-anthropic-billing-(?:header|hdr)[ \t]*:[ \t]*"
-    r"(?:(?:cc_[a-z0-9_]+|cch)=[^\s;]*(?:[ \t]*;[ \t]*|[ \t]+|$))*"
-)
-
 def _sanitize_text_impl(text, identity=True, billing=True, brand=None):
     if not isinstance(text, str) or not text:
         return text
@@ -205,8 +190,6 @@ def _sanitize_text_impl(text, identity=True, billing=True, brand=None):
         text = SANITIZE_DSH_FILEREF_RE.sub(SANITIZE_DSH_FILEREF_REPLACEMENT, text)
     if brand:
         text = SANITIZE_BRAND_RE.sub(SANITIZE_BRAND_REPLACEMENT, text)
-    for old, new in SANITIZE_REWRITES:
-        text = text.replace(old, new)
     if billing:
         # Preserve the historical unscoped entry point. Message processing
         # passes billing=False and uses sanitize_billing_metadata_prefix().

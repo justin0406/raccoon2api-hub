@@ -19,6 +19,25 @@
 import re
 
 _UNIT_OK = re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
+_DIGIT_RE = re.compile(r"\d")
+_SPACE_RE = re.compile(r"\s+")
+
+# 没有换行的超长行：_buf 只保留尾部这么多字符，避免逐字符 append 无上限增长
+_BUF_KEEP = 4096
+
+
+def _normalize(text):
+    """数字统一成 `#`、空白折叠成单空格：带序号/变量的复读也能被认出来。"""
+    return _SPACE_RE.sub(" ", _DIGIT_RE.sub("#", text)).strip()
+
+
+def _substantive(text, min_len):
+    """去掉数字与空白后仍有 >= min_len 个字符。
+
+    纯数字表格 / 计数器（`2024-01-01 100` / `2024-01-02 101` …）归一化后会变得
+    完全相同，但那是正常输出，必须放过——宁可漏放，不可误杀。
+    """
+    return len(_DIGIT_RE.sub("", _SPACE_RE.sub("", text))) >= min_len
 
 
 class LoopGuard(object):
@@ -33,8 +52,11 @@ class LoopGuard(object):
         self.check_every = max(1, int(check_every))
         self._buf = []
         self._prev_line = None
+        self._prev_norm = None
         self._line_run = 0
         self._recent = ""
+        self._recent_norm = ""
+        self._pending = []
         self._since_check = 0
         self.tripped = ""
 
@@ -51,32 +73,56 @@ class LoopGuard(object):
                 continue
             else:
                 self._buf.append(ch)
-        self._recent = (self._recent + text)[-self.window:]
+                if len(self._buf) > _BUF_KEEP:
+                    del self._buf[:-_BUF_KEEP]
+        self._pending.append(text)
         self._since_check += len(text)
         if self._since_check < self.check_every:
             return False
         self._since_check = 0
+        self._rebuild_recent()
         if self._check_period():
             self.tripped = "period"
             return True
+        if self._check_period(self._recent_norm, normalized=True):
+            self.tripped = "period"
+            return True
         return False
+
+    def _rebuild_recent(self):
+        """按 check_every 批量重建尾部窗口：不在每一帧上拷一遍 8KB。"""
+        text = "".join(self._pending)
+        self._pending = []
+        if not text:
+            return
+        if len(text) >= self.window:
+            self._recent = text[-self.window:]
+        else:
+            self._recent = (self._recent + text)[-self.window:]
+        self._recent_norm = _normalize(self._recent)
 
     def _finish_line(self):
         line = "".join(self._buf).strip()
         self._buf = []
         if len(line) < self.min_line_len:
             self._prev_line = None
+            self._prev_norm = None
             self._line_run = 0
             return False
+        norm = _normalize(line) if _substantive(line, self.min_line_len) else None
         if line == self._prev_line:
             self._line_run += 1
+        elif norm is not None and norm == self._prev_norm:
+            # 只差序号/变量的重复行（"第1步 …" / "第2步 …"）也算复读
+            self._line_run += 1
         else:
-            self._prev_line = line
             self._line_run = 1
+        self._prev_line = line
+        self._prev_norm = norm
         return self._line_run >= self.line_repeat
 
-    def _check_period(self):
-        tail = self._recent
+    def _check_period(self, tail=None, normalized=False):
+        tail = self._recent if tail is None else tail
         n = len(tail)
         if n < self.period_chars:
             return False
@@ -84,6 +130,9 @@ class LoopGuard(object):
         for period in range(2, max_period + 1):
             unit = tail[n - period:]
             if not _UNIT_OK.search(unit):
+                continue
+            if normalized and not _substantive(unit, self.min_line_len):
+                # 归一化后只剩数字/空白的单元（计数器、表格行）不算复读
                 continue
             reps = 1
             while n - (reps + 1) * period >= 0 and \

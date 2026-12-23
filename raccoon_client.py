@@ -891,16 +891,41 @@ def _safe_uid_filename(uid):
 
 
 def _atomic_write(path, payload):
+    """原子写凭据/状态文件：临时文件 O_EXCL + 0600 创建，写完 flush + fsync 再替换。
+
+    凭据文件不能出现「先以默认权限写盘再 chmod」的窗口，也不能在掉电时留下半截文件。
+    """
     folder = os.path.dirname(path)
     os.makedirs(folder, exist_ok=True)
     tmp = "%s.tmp.%d.%s" % (path, os.getpid(), secrets.token_hex(4))
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.chmod(path, 0o600)
-    except Exception:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(folder)
+
+
+def _fsync_dir(folder):
+    """把目录项也落盘：os.replace 之后掉电不至于丢文件。"""
+    try:
+        dfd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
         pass
+    finally:
+        os.close(dfd)
 
 
 def _pick_first_text(payload, keys):
@@ -2339,11 +2364,14 @@ def confirm_iam(token, config=None, proxy=""):
     return True
 
 
-def _refresh_once(acct, cfg):
+def _refresh_once(acct, cfg, timeout=None):
     rt = acct.refresh_token_value()
     if not rt:
         raise RaccoonAuthError("该账号没有 refresh_token，无法续期，请重新登录", status=401)
-    timeout = float(cfg.get("timeout_seconds", 30.0))
+    if timeout is None:
+        timeout = float(cfg.get("timeout_seconds", 30.0))
+    else:
+        timeout = float(timeout)
     proxy = getattr(acct, "proxy", "")
     headers = _client_headers(cfg)
     headers["Accept"] = "application/json"
@@ -2414,7 +2442,7 @@ def _refresh_once(acct, cfg):
     return access, new_rt, exp_ms, uid
 
 
-def _ensure_token(acct, cfg=None, force=False, failed_token=None):
+def _ensure_token(acct, cfg=None, force=False, failed_token=None, timeout=None):
     cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
     if acct.restricted():
         raise RaccoonRestricted("账号风控冷却中，已暂停所有上游请求",
@@ -2452,12 +2480,13 @@ def _ensure_token(acct, cfg=None, force=False, failed_token=None):
             _REFRESH_FLIGHTS[flight_key] = flight
             leader = True
     if not leader:
-        flight["event"].wait(timeout=45.0)
+        # 跟随者最多等 45s；调用方显式给了 timeout 就以它为准
+        flight["event"].wait(timeout=45.0 if timeout is None else min(45.0, float(timeout)))
         if flight["error"] is not None:
             raise flight["error"]
         return True
     try:
-        access, new_rt, exp_ms, uid = _refresh_once(acct, cfg)
+        access, new_rt, exp_ms, uid = _refresh_once(acct, cfg, timeout=timeout)
         now_ms = int(time.time() * 1000)
         if exp_ms and (exp_ms - now_ms) < int(SESSION_CAP_WINDOW * 1000):
             acct.update_tokens(access, new_rt, exp_ms)
@@ -4235,6 +4264,7 @@ class RaccoonStream(object):
         self._done = False
         self._closed = False
         self._finish_sent = False
+        self._success_noted = False
         self._usage = None
         self._created = int(time.time())
 
@@ -4256,6 +4286,20 @@ class RaccoonStream(object):
         try:
             self.pool.release(self.acct)
         except Exception:
+            pass
+
+    def _note_stream_success(self):
+        """流正常结束（读到 [DONE] 或上游 EOF）才记成功。
+
+        open 成功就记账会把「重试层数相乘」的每次尝试都计进 hourly 预算；
+        中途抛错 / 被客户端放弃的流不该算成功。
+        """
+        if self._success_noted:
+            return
+        self._success_noted = True
+        try:
+            self.pool.note_success(self.acct, model=self.model)
+        except Exception:  # noqa: BLE001 - 记账失败不能影响已经吐出去的流
             pass
 
     def _chunk(self, delta, finish=None):
@@ -4349,6 +4393,9 @@ class RaccoonStream(object):
                 yield ("data: " + json.dumps(out, ensure_ascii=False) + "\n\n").encode("utf-8")
                 if choice.get("finish_reason"):
                     self._finish_sent = True
+        # 读循环正常结束（[DONE] 或上游 EOF）才算一次成功调用；中途抛错或被
+        # 客户端放弃（GeneratorExit）都不会走到这里。
+        self._note_stream_success()
         if not self._finish_sent:
             yield self._chunk({}, "stop")
         if self._usage:
@@ -4571,17 +4618,24 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title=""):
     return RaccoonStream(raw, requested_model, acct, acct.pool)
 
 
-def _rate_retry_backoff(attempt):
+def _rate_retry_backoff(attempt, deadline=None):
     base = min(RATE_RETRY_BACKOFF_MAX,
                RATE_RETRY_BACKOFF_BASE * (2 ** min(max(0, int(attempt) - 1), 3)))
     delay = base * random.uniform(0.8, 1.2)
+    if deadline is not None:
+        # 退避不能把总预算睡过去
+        delay = min(delay, max(0.0, deadline - time.time()))
     if delay > 0.0:
         time.sleep(delay)
     return delay
 
 
 def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title="",
-              exclude_accounts=None):
+              exclude_accounts=None, deadline=None):
+    """打开一个对话流；`deadline`（time.time() 绝对时间）是整个换号/重试的总预算。
+
+    超预算直接抛 RaccoonTimeout（504），不再靠「重试层数相乘」决定最坏耗时。
+    """
     pool = pool_for(config["accounts_dir"])
     requested_model = str(body.get("model") or DEFAULT_MODEL)
     exclude = set(exclude_accounts or ())
@@ -4591,12 +4645,21 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
     max_rounds = max(3, len(pool.accounts) + 1)
     rounds = 0
     rate_retries = 0
+
+    def _over_budget():
+        return deadline is not None and time.time() >= deadline
+
     while rounds < max_rounds:
+        if _over_budget():
+            raise RaccoonTimeout(
+                "小浣熊调用超过总预算，已放弃换号重试，请稍后重试", status=504)
         acct = pool.pick(model=requested_model, session_key=session_key,
                          exclude=exclude, allowed_accounts=allowed_accounts)
         if acct is None:
             busy = pool.busy_accounts(exclude=exclude, allowed_accounts=allowed_accounts)
             remaining = wait_deadline - time.time()
+            if deadline is not None:
+                remaining = min(remaining, deadline - time.time())
             if busy and remaining > 0.05:
                 pool.wait_for_slot(min(remaining, 0.5))
                 continue
@@ -4612,6 +4675,8 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
                     status=429)
             break
         if not pool.acquire(acct):
+            # 没抢到名额：等一次释放通知再试，避免高并发下空转把 2C 机器 CPU 打满
+            pool.wait_for_slot(0.05)
             continue
         rounds += 1
         req_body = dict(body)
@@ -4621,10 +4686,14 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             auth_retried = False
             timeout_retried = False
             while True:
+                if _over_budget():
+                    raise RaccoonTimeout(
+                        "小浣熊调用超过总预算，已放弃重试，请稍后重试", status=504)
                 try:
                     stream = _client_chat_once(
                         acct, req_body, config, requested_model, turn_title=turn_title)
-                    pool.note_success(acct, model=requested_model)
+                    # 成功记账挪到流正常结束之后（见 RaccoonStream.__iter__）：
+                    # open 成功就记会把重试的 hourly 预算双计。
                     acct.mark_model_usable(requested_model)
                     if session_key:
                         pool.bind_session(session_key, acct.uid)
@@ -4676,7 +4745,7 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             last_error = exc
             rate_retries += 1
             if rounds < max_rounds and len(exclude) < len(pool.accounts):
-                _rate_retry_backoff(rate_retries)
+                _rate_retry_backoff(rate_retries, deadline=deadline)
         except RaccoonUpstreamError as exc:
             is_rate = exc.code != "CREDIT_EXHAUSTED" and exc.status == 429
             if exc.code == "CREDIT_EXHAUSTED":
@@ -4694,7 +4763,7 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             if is_rate:
                 rate_retries += 1
                 if rounds < max_rounds and len(exclude) < len(pool.accounts):
-                    _rate_retry_backoff(rate_retries)
+                    _rate_retry_backoff(rate_retries, deadline=deadline)
         except RaccoonUnavailable as exc:
             acct.last_error = str(exc)[:200]
             pool.release(acct)
@@ -4703,6 +4772,12 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
         except RaccoonRestricted as exc:
             if not acct.restricted():
                 pool.note_restriction(acct, str(exc), code=getattr(exc, "code", ""))
+            pool.release(acct)
+            exclude.add(acct.uid)
+            last_error = exc
+        except RaccoonTimeout as exc:
+            # 超时按软错误记：不计 err_count（3 次即 600s 冷却），但仍然换号
+            pool.note_error(acct, str(exc), soft=True)
             pool.release(acct)
             exclude.add(acct.uid)
             last_error = exc
@@ -5699,7 +5774,7 @@ def test_account(config, uid):
         return {"ok": False, "uid": acct.uid, "message": str(exc)[:300]}
 
 
-def refresh_credits(config, uids=None):
+def refresh_credits(config, uids=None, timeout=None):
     pool = pool_for(config["accounts_dir"], trigger_auto=False)
     uid_set = _normalize_uids(uids)
     refreshed = 0
@@ -5713,8 +5788,8 @@ def refresh_credits(config, uids=None):
         if acct.restricted():
             continue
         try:
-            _ensure_token(acct, config)
-            fetch_balance(acct, config, timeout=15.0)
+            _ensure_token(acct, config, timeout=timeout)
+            fetch_balance(acct, config, timeout=float(timeout) if timeout else 15.0)
             refreshed += 1
         except RaccoonError as exc:
             errors.append("%s: %s" % (acct.nickname, str(exc)[:160]))
@@ -5727,7 +5802,7 @@ def refresh_credits(config, uids=None):
     }
 
 
-def keepalive(config, uids=None):
+def keepalive(config, uids=None, timeout=None):
     pool = pool_for(config["accounts_dir"], trigger_auto=False)
     uid_set = _normalize_uids(uids)
     refreshed = 0
@@ -5758,7 +5833,7 @@ def keepalive(config, uids=None):
                     time.sleep(delay)
             attempted += 1
         try:
-            if _ensure_token(acct, config, force=False):
+            if _ensure_token(acct, config, force=False, timeout=timeout):
                 refreshed += 1
         except RaccoonError as exc:
             errors.append("%s: %s" % (acct.nickname, str(exc)[:160]))

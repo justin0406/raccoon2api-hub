@@ -17,6 +17,7 @@ Schedule: CLAIM_SCHEDULE_TIMES (default "08:05", comma separated, Beijing time),
 CLAIM_SCHEDULE_WINDOW_MINUTES (default 20), CLAIM_AUTO=0 disables auto schedule.
 """
 import datetime
+import hmac
 import json
 import os
 import random
@@ -50,7 +51,9 @@ BIND = os.environ.get("CLAIM_BIND", "0.0.0.0")
 AUTO = os.environ.get("CLAIM_AUTO", "1") != "0"
 SCHEDULE_TIMES = [t.strip() for t in os.environ.get("CLAIM_SCHEDULE_TIMES", "08:05").split(",") if t.strip()]
 SCHEDULE_WINDOW_MIN = max(1, int(os.environ.get("CLAIM_SCHEDULE_WINDOW_MINUTES", "20")))
-PROTO_TIMEOUT = int(os.environ.get("CLAIM_PROTO_TIMEOUT", "260"))
+# 子进程最坏 ≈ 启动 90s + goto 90s + 轮询 budget 90s + 收尾 ≈ 296s；
+# 260s 会把「已经领取成功」的账号按超时杀掉并误停后续账号，所以默认必须 >= 300。
+PROTO_TIMEOUT = int(os.environ.get("CLAIM_PROTO_TIMEOUT", "300"))
 PROTO_BUDGET = str(os.environ.get("CLAIM_BUDGET_SECONDS", "90"))
 GOTO_TIMEOUT = str(os.environ.get("CLAIM_GOTO_TIMEOUT", "90"))
 # Empty = bundled Playwright chromium (headless shell on Linux, lower memory footprint).
@@ -59,6 +62,17 @@ DRY_RUN_DEFAULT = os.environ.get("CLAIM_DRY_RUN", "0") == "1"
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 DEBUG_DIR = os.path.join(STATE_DIR, "debug")
 STATE_KEEP_DAYS = 14
+DEBUG_KEEP_DAYS = 7
+# /claim 的共享密钥：未配置就拒绝一切 /claim（定时任务不受影响）。
+CLAIM_TOKEN = os.environ.get("CLAIM_TOKEN", "").strip()
+MAX_BODY_BYTES = 65536
+MAX_ATTEMPTS_PER_UID_PER_DAY = max(1, int(os.environ.get("CLAIM_MAX_ATTEMPTS_PER_UID", "5")))
+# 一批跑超过这么久就放弃剩余账号并释放锁（看门狗）。
+BATCH_WATCHDOG_SECONDS = max(60, int(os.environ.get("CLAIM_BATCH_WATCHDOG_SECONDS", "1800")))
+# 只有这两种结局才刹车：其它失败（超时 / 脚本错误）不该让后面的账号全部漏领。
+BRAKE_OUTCOMES = ("captcha", "auth_required")
+# 账号同步脚本失败时在账号目录留下的标记：侧车看到就延后本轮定时任务。
+SYNC_FAILED_MARKER = ".sync-failed"
 
 
 def now_bj():
@@ -174,9 +188,9 @@ def probe_account(doc, today):
     return out
 
 
-def load_gateway_account_state():
+def load_gateway_account_state(accounts_dir=None):
     """Map uid -> state entry from gateway's state.json (read-only)."""
-    path = os.path.join(ACCOUNTS_DIR, "state.json")
+    path = os.path.join(accounts_dir or ACCOUNTS_DIR, "state.json")
     try:
         with open(path, "r", encoding="utf-8") as fh:
             rows = json.load(fh)
@@ -190,18 +204,19 @@ def load_gateway_account_state():
     return out
 
 
-def load_accounts():
+def load_accounts(accounts_dir=None):
     """Return [(uid, path, doc)] sorted by uid; skips state/provider-catalog."""
+    accounts_dir = accounts_dir or ACCOUNTS_DIR
     accounts = []
     try:
-        names = sorted(os.listdir(ACCOUNTS_DIR))
+        names = sorted(os.listdir(accounts_dir))
     except OSError as exc:
         log("accounts dir unreadable: %s" % exc)
         return accounts
     for name in names:
         if not name.endswith(".json") or name in ACCOUNT_SKIP_FILES:
             continue
-        path = os.path.join(ACCOUNTS_DIR, name)
+        path = os.path.join(accounts_dir, name)
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 doc = json.load(fh)
@@ -217,9 +232,9 @@ def load_accounts():
     return accounts
 
 
-def _load_state():
+def _load_state(path=None):
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+        with open(path or STATE_FILE, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, dict):
             data.setdefault("days", {})
@@ -233,13 +248,41 @@ def _load_state():
 def _atomic_write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp.%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as fh:
+    # state.json 里有 uid / 结局 / stderr 尾巴，按 0600 写
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 
 
-def _prune_state(state):
-    today = datetime.date.fromisoformat(beijing_today())
+def _prune_debug(debug_dir, keep_days=DEBUG_KEEP_DAYS, now=None):
+    """按 mtime 清掉 debug 目录里 keep_days 之前的截图 / 日志。
+
+    失败截图与 stderr tail 含账号昵称、积分等 PII，不能只增不删。
+    """
+    if not debug_dir:
+        return 0
+    try:
+        names = os.listdir(debug_dir)
+    except OSError:
+        return 0
+    cutoff = (time.time() if now is None else float(now)) - keep_days * 86400
+    removed = 0
+    for name in names:
+        path = os.path.join(debug_dir, name)
+        try:
+            if os.path.isdir(path):
+                continue
+            if os.path.getmtime(path) < cutoff:
+                os.unlink(path)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _prune_state(state, today=None, debug_dir=None):
+    today = datetime.date.fromisoformat(today or beijing_today())
     keep = []
     for day in list(state.get("days", {}).keys()):
         try:
@@ -255,47 +298,118 @@ def _prune_state(state):
     for key in list(state.get("schedule_done", {}).keys()):
         if key[:10] < (today - datetime.timedelta(days=STATE_KEEP_DAYS)).isoformat():
             state["schedule_done"].pop(key, None)
+    for day in list((state.get("attempts") or {}).keys()):
+        try:
+            d = datetime.date.fromisoformat(day)
+        except Exception:
+            state["attempts"].pop(day, None)
+            continue
+        if (today - d).days > STATE_KEEP_DAYS:
+            state["attempts"].pop(day, None)
+    try:
+        _prune_debug(debug_dir if debug_dir is not None else DEBUG_DIR)
+    except Exception as exc:  # noqa: BLE001 - 清理失败不能影响主流程
+        log("debug prune failed: %s" % exc)
     return state
 
 
-def _run_prototype(account_path, uid):
-    """Run the standalone official-page script in a subprocess; return parsed result."""
-    os.makedirs(DEBUG_DIR, exist_ok=True)
+def _open_private(path):
+    """按 0600 创建并打开一个输出文件（截图 / 日志里可能有昵称、积分等 PII）。"""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+
+
+def _kill_group(proc):
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _tail_lines(path, count=8, max_bytes=8192):
+    """读文件末尾最多 count 行（只读最后 max_bytes，不把整份日志读进内存）。"""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            text = fh.read()
+    except OSError:
+        return []
+    if start > 0:
+        cut = text.find("\n")
+        text = text[cut + 1:] if cut >= 0 else ""
+    return [line for line in text.splitlines() if line.strip()][-count:]
+
+
+def _run_prototype(account_path, uid, debug_dir=None, script=None, proto_timeout=None,
+                   budget=None, goto_timeout=None, browser_channel=None, env=None):
+    """Run the standalone official-page script in a subprocess; return parsed result.
+
+    子进程输出重定向到 debug 目录下的文件而不是管道：孤儿 Chromium 持有管道时
+    第二次 `communicate()` 会永久阻塞，批处理线程卡死、`run_lock` 永不释放。
+    所有等待都带超时，killpg 之后最多再等 5s。
+    """
+    debug_dir = debug_dir or DEBUG_DIR
+    script = script or CLAIM_SCRIPT
+    proto_timeout = int(proto_timeout or PROTO_TIMEOUT)
+    budget = str(PROTO_BUDGET if budget is None else budget)
+    goto_timeout = str(GOTO_TIMEOUT if goto_timeout is None else goto_timeout)
+    browser_channel = BROWSER_CHANNEL if browser_channel is None else browser_channel
+    env = os.environ.copy() if env is None else env
+    os.makedirs(debug_dir, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out_path = os.path.join(debug_dir, "claim-%s-%s.out" % (uid, stamp))
+    err_path = os.path.join(debug_dir, "claim-%s-%s.err" % (uid, stamp))
     fd, result_path = tempfile.mkstemp(prefix="claim-%s-" % uid, suffix=".json")
     os.close(fd)
     cmd = [
-        sys.executable, CLAIM_SCRIPT,
+        sys.executable, script,
         "--account-file", account_path,
-        "--timeout", PROTO_BUDGET,
-        "--goto-timeout", GOTO_TIMEOUT,
-        "--browser-channel", BROWSER_CHANNEL,
+        "--timeout", budget,
+        "--goto-timeout", goto_timeout,
+        "--browser-channel", browser_channel,
         "--fast-exit",
         "--result-file", result_path,
-        "--debug-dir", DEBUG_DIR,
+        "--debug-dir", debug_dir,
     ]
-    env = os.environ.copy()
     started = time.time()
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        start_new_session=True, env=env,
-    )
     timed_out = False
+    proc = None
     try:
-        stdout, stderr = proc.communicate(timeout=PROTO_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        out_fh = _open_private(out_path)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            proc.kill()
-        stdout, stderr = proc.communicate()
-    # Always sweep the whole process group: --fast-exit leaves Playwright's
-    # Node driver / Chromium children behind intentionally so we never block on
-    # browser.close() on a tiny swapped VPS.
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except Exception:
-        pass
+            err_fh = _open_private(err_path)
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=out_fh, stderr=err_fh, text=True,
+                    start_new_session=True, env=env,
+                )
+            finally:
+                err_fh.close()
+        finally:
+            out_fh.close()
+        try:
+            proc.wait(timeout=proto_timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_group(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        # Always sweep the whole process group: --fast-exit leaves Playwright's
+        # Node driver / Chromium children behind intentionally so we never block on
+        # browser.close() on a tiny swapped VPS.
+        _kill_group(proc)
+    except Exception as exc:  # noqa: BLE001 - 起不来也要能返回结果
+        log("prototype launch failed for uid=%s: %r" % (uid, exc))
     result = None
     try:
         with open(result_path, "r", encoding="utf-8") as fh:
@@ -307,16 +421,7 @@ def _run_prototype(account_path, uid):
             os.unlink(result_path)
         except OSError:
             pass
-    tail = [line for line in (stderr or "").splitlines() if line.strip()][-8:]
-    if tail:
-        try:
-            os.makedirs(DEBUG_DIR, exist_ok=True)
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            with open(os.path.join(DEBUG_DIR, "claim-%s-%s.log" % (uid, stamp)), "w",
-                      encoding="utf-8") as fh:
-                fh.write("\n".join(tail) + "\n")
-        except OSError:
-            pass
+    tail = _tail_lines(err_path, 8)
     if result is None:
         result = {"ok": False, "outcome": "error",
                   "message": "timeout" if timed_out else "prototype produced no result"}
@@ -325,10 +430,10 @@ def _run_prototype(account_path, uid):
     if timed_out and not result.get("ok"):
         result["outcome"] = "error"
         result["ok"] = False
-        result["message"] = "prototype timed out after %ss" % PROTO_TIMEOUT
+        result["message"] = "prototype timed out after %ss" % proto_timeout
         if tail:
             result["stderr_tail"] = tail
-    result["subprocess_rc"] = proc.returncode
+    result["subprocess_rc"] = proc.returncode if proc is not None else None
     result["subprocess_ms"] = int((time.time() - started) * 1000)
     return result
 
@@ -363,54 +468,126 @@ def _compact_result(res):
 
 
 class Sidecar:
-    def __init__(self):
+    def __init__(self, state_file=None, accounts_dir=None, debug_dir=None,
+                 clock=None, prober=None, runner=None, watchdog_seconds=None):
         self.run_lock = threading.Lock()
         self.state_lock = threading.Lock()
         self.running = False
-        self.started_at = now_bj().isoformat(timespec="seconds")
         self.stop_event = threading.Event()
         self._scheduler_thread = None
+        # 时钟与 IO 全部可注入：单测不碰真实 /state、/data，也不启浏览器
+        self.state_file = state_file or STATE_FILE
+        self.accounts_dir = accounts_dir or ACCOUNTS_DIR
+        self.debug_dir = debug_dir or DEBUG_DIR
+        self.clock = clock or now_bj
+        self.prober = prober or probe_account
+        self.runner = runner or _run_prototype
+        self.watchdog_seconds = float(watchdog_seconds or BATCH_WATCHDOG_SECONDS)
+        self.started_at = self.clock().isoformat(timespec="seconds")
+        self._run_token = None
+        self._run_started_mono = None
+        self._sync_warned_at = 0.0
+        # 账号间随机延时；单测里设成 0 免得白等
+        self.account_delay = None
 
     # ---- state helpers -----------------------------------------------------
+    def _today(self):
+        return self.clock().strftime("%Y-%m-%d")
+
     def _mutate_state(self, fn):
         with self.state_lock:
-            state = _load_state()
+            state = _load_state(self.state_file)
             fn(state)
-            _prune_state(state)
-            _atomic_write(STATE_FILE, state)
+            _prune_state(state, today=self._today(), debug_dir=self.debug_dir)
+            _atomic_write(self.state_file, state)
             return state
 
     def _day_records(self, day):
         with self.state_lock:
-            state = _load_state()
+            state = _load_state(self.state_file)
             return dict((state.get("days") or {}).get(day) or {})
+
+    def _attempt_count(self, uid, day):
+        with self.state_lock:
+            state = _load_state(self.state_file)
+            bucket = (state.get("attempts") or {}).get(day) or {}
+            try:
+                return int(bucket.get(uid) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+    def _note_attempt(self, uid, day):
+        def upd(st):
+            bucket = st.setdefault("attempts", {}).setdefault(day, {})
+            try:
+                current = int(bucket.get(uid) or 0)
+            except (TypeError, ValueError):
+                current = 0
+            bucket[uid] = current + 1
+        self._mutate_state(upd)
+
+    def _acquire_run(self):
+        """拿批处理锁；上一批卡死超过看门狗时间就换一把新锁，让新批次能继续。
+
+        返回 (lock, True) 或 (None, False)。调用方必须释放返回的那把锁——
+        卡死的旧线程还持有旧锁对象。
+        """
+        lock = self.run_lock
+        if lock.acquire(False):
+            return lock, True
+        started = self._run_started_mono
+        if started is not None and (time.monotonic() - started) > self.watchdog_seconds:
+            log("previous batch exceeded %ds watchdog; abandoning it and taking a fresh lock"
+                % self.watchdog_seconds)
+            self.run_lock = threading.Lock()
+            lock = self.run_lock
+            if lock.acquire(False):
+                return lock, True
+        return None, False
 
     # ---- core batch --------------------------------------------------------
     def run_batch(self, trigger="api", only_uid="", force=False, dry_run=False, schedule_key=""):
-        if not self.run_lock.acquire(False):
+        lock, acquired = self._acquire_run()
+        if not acquired:
             return {"ok": False, "outcome": "busy", "message": "a claim batch is already running"}
+        token = object()
+        self._run_token = token
+        run_started_mono = time.monotonic()
+        self._run_started_mono = run_started_mono
         self.running = True
-        started = now_bj()
-        day = beijing_today()
-        if schedule_key:
-            self._mutate_state(lambda s: s.setdefault("schedule_done", {}).__setitem__(
-                schedule_key, started.isoformat(timespec="seconds")))
+        started = self.clock()
+        day = self._today()
         summary = {"trigger": trigger, "day": day, "started_at": started.isoformat(timespec="seconds"),
                    "finished_at": None, "accounts": [], "ok": True, "outcome": "completed"}
         try:
-            accounts = load_accounts()
+            accounts = load_accounts(self.accounts_dir)
             if only_uid:
                 accounts = [a for a in accounts if a[0] == str(only_uid)]
                 if not accounts:
                     return {"ok": False, "outcome": "not_found", "message": "uid not found"}
             if not accounts:
+                # 定时槽位不能在这里落 key：一次同步失败 / 目录空就等于当天全部账号漏领且无告警
+                log("no account files found; schedule slot %s left unmarked so it can retry"
+                    % (schedule_key or "-"))
                 return {"ok": True, "outcome": "no_accounts", "message": "no account files found",
                         "accounts": []}
-            gw_state = load_gateway_account_state()
+            if schedule_key:
+                # 标记挪到成功路径：拿到锁且账号列表非空之后才写
+                self._mutate_state(lambda s: s.setdefault("schedule_done", {}).__setitem__(
+                    schedule_key, started.isoformat(timespec="seconds")))
+            gw_state = load_gateway_account_state(self.accounts_dir)
             day_records = self._day_records(day)
             now_ts = time.time()
 
             for idx, (uid, path, doc) in enumerate(accounts):
+                if (self._run_token is not token
+                        or time.monotonic() - run_started_mono > self.watchdog_seconds):
+                    # 看门狗：本批跑太久（或已被新批次接管），放弃剩余账号并释放锁
+                    log("batch watchdog: giving up the remaining %d account(s)"
+                        % (len(accounts) - idx))
+                    summary["ok"] = False
+                    summary["outcome"] = "watchdog_timeout"
+                    break
                 rec = {"uid": uid, "outcome": "skipped"}
                 summary["accounts"].append(rec)
                 gw = gw_state.get(uid) or {}
@@ -441,7 +618,7 @@ class Sidecar:
                                    message="already handled today")
                         continue
 
-                pre = probe_account(doc, day)
+                pre = self.prober(doc, day)
                 rec["before"] = {k: pre.get(k) for k in
                                  ("http", "status", "enabled", "points", "available_points",
                                   "bill_points_today", "error")}
@@ -463,7 +640,7 @@ class Sidecar:
                     continue
 
                 log("uid=%s claimable, launching official-page claim" % uid)
-                res = _run_prototype(path, uid)
+                res = self.runner(path, uid)
                 compact = _compact_result(res)
                 rec.update(compact)
                 rec["_state_outcome"] = compact.get("outcome")
@@ -472,13 +649,17 @@ class Sidecar:
                     uid, rec.get("outcome"), rec.get("credit"), rec.get("drags"),
                     rec.get("elapsed_ms"), str(rec.get("message"))[:160]))
                 if not rec.get("ok") and rec.get("outcome") not in ("done", "claimed"):
-                    # Safety brake: stop the remaining accounts on a captcha/other failure.
-                    summary["ok"] = False
-                    summary["outcome"] = "stopped_after_failure"
-                    summary["stopped_uid"] = uid
-                    break
+                    summary["failures"] = int(summary.get("failures") or 0) + 1
+                    if rec.get("outcome") in BRAKE_OUTCOMES:
+                        # 只有验证码 / 登录失效才刹车：超时、脚本错误之类的失败
+                        # 不该让后面的账号全部漏领。
+                        summary["ok"] = False
+                        summary["outcome"] = "stopped_after_failure"
+                        summary["stopped_uid"] = uid
+                        break
                 if idx < len(accounts) - 1:
-                    delay = random.uniform(4.0, 8.0)
+                    delay = (self.account_delay if self.account_delay is not None
+                             else random.uniform(4.0, 8.0))
                     log("sleep %.1fs before next account" % delay)
                     time.sleep(delay)
 
@@ -498,8 +679,10 @@ class Sidecar:
                 pass
             return summary
         finally:
-            self.running = False
-            self.run_lock.release()
+            if self._run_token is token:
+                self.running = False
+                self._run_started_mono = None
+            lock.release()
 
     def _record(self, day, uid, rec):
         entry = {k: v for k, v in rec.items() if not k.startswith("_") and k != "before"}
@@ -513,7 +696,7 @@ class Sidecar:
         while not self.stop_event.is_set():
             try:
                 if AUTO and SCHEDULE_TIMES:
-                    now = now_bj()
+                    now = self.clock()
                     today = now.strftime("%Y-%m-%d")
                     for hhmm in SCHEDULE_TIMES:
                         try:
@@ -525,9 +708,18 @@ class Sidecar:
                             continue
                         key = "%s %s" % (today, hhmm)
                         with self.state_lock:
-                            st = _load_state()
+                            st = _load_state(self.state_file)
                             if key in (st.get("schedule_done") or {}):
                                 continue
+                        marker = os.path.join(self.accounts_dir, SYNC_FAILED_MARKER)
+                        if os.path.exists(marker):
+                            # 账号同步失败：本轮先不跑（也不落 key），等下一次同步成功再领
+                            now_mono = time.monotonic()
+                            if now_mono - self._sync_warned_at > 300:
+                                self._sync_warned_at = now_mono
+                                log("account sync marked failed (%s); delaying scheduled run %s"
+                                    % (marker, key))
+                            continue
                         log("scheduled run %s" % key)
                         res = self.run_batch(trigger="schedule", schedule_key=key)
                         if res.get("outcome") == "busy":
@@ -554,8 +746,8 @@ class Sidecar:
         }
 
     def status(self):
-        state = _load_state()
-        day = beijing_today()
+        state = _load_state(self.state_file)
+        day = self._today()
         return {
             "ok": True, "version": VERSION, "running": self.running,
             "today": day, "today_accounts": (state.get("days") or {}).get(day) or {},
@@ -593,21 +785,46 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path != "/claim":
             return self._json(404, {"ok": False, "error": "not found"})
+        # 共享密钥：没配就 fail-closed（定时任务不走 HTTP，不受影响）
+        if not CLAIM_TOKEN:
+            return self._json(503, {"ok": False,
+                                    "error": "CLAIM_TOKEN not configured; /claim disabled"})
+        provided = str(self.headers.get("X-Claim-Token") or "")
+        if not hmac.compare_digest(provided, CLAIM_TOKEN):
+            return self._json(401, {"ok": False, "error": "invalid X-Claim-Token"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json(400, {"ok": False, "error": "invalid Content-Length"})
+        if length < 0 or length > MAX_BODY_BYTES:
+            # body 没读：必须关连接，否则残留字节会被当成下一个请求行
+            self.close_connection = True
+            return self._json(413, {"ok": False, "error": "payload too large"})
+        try:
             raw = self.rfile.read(length) if length > 0 else b""
             payload = json.loads(raw.decode("utf-8")) if raw.strip() else {}
             if not isinstance(payload, dict):
                 payload = {}
         except Exception:
             return self._json(400, {"ok": False, "error": "invalid json"})
+        uid = str(payload.get("uid") or "").strip()
+        if not uid:
+            # 省略 uid 等于对全部账号跑真实领取：全量只能走定时任务
+            return self._json(400, {"ok": False, "error": "uid is required"})
+        app = self.server.app
+        dry_run = bool(payload.get("dry_run")) or DRY_RUN_DEFAULT
+        day = app._today()
+        if not dry_run:
+            if app._attempt_count(uid, day) >= MAX_ATTEMPTS_PER_UID_PER_DAY:
+                return self._json(429, {"ok": False, "outcome": "rate_limited",
+                                        "error": "daily attempt limit reached for uid"})
+            app._note_attempt(uid, day)
         try:
-            uid = str(payload.get("uid") or "")
-            res = self.server.app.run_batch(
-                trigger="api" if not payload.get("scheduled") else "api",
+            res = app.run_batch(
+                trigger="api",
                 only_uid=uid,
                 force=bool(payload.get("force")),
-                dry_run=bool(payload.get("dry_run")) or DRY_RUN_DEFAULT,
+                dry_run=dry_run,
             )
         except Exception as exc:  # noqa: BLE001
             return self._json(500, {"ok": False, "error": str(exc)[:200]})
@@ -616,6 +833,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    if not CLAIM_TOKEN:
+        log("WARNING: CLAIM_TOKEN not set -> POST /claim is disabled (scheduled runs unaffected)")
+    try:
+        need = int(float(PROTO_BUDGET)) + int(float(GOTO_TIMEOUT)) + 60
+    except (TypeError, ValueError):
+        need = 0
+    if need and PROTO_TIMEOUT < need:
+        log("WARNING: CLAIM_PROTO_TIMEOUT=%ss < budget+goto+60=%ss; "
+            "a slow but successful claim may be killed and counted as an error"
+            % (PROTO_TIMEOUT, need))
     app = Sidecar()
     app.start()
     server = ThreadingHTTPServer((BIND, PORT), Handler)

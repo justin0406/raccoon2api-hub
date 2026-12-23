@@ -18,6 +18,7 @@ import random
 import re
 import shutil
 import threading
+import urllib.parse
 
 _LOCK = threading.RLock()
 _LOAD_CACHE = {}
@@ -64,6 +65,24 @@ def _stat_key(path):
 
 def settings_load_error(accounts_dir_):
     return _LOAD_ERRORS.get(settings_path(accounts_dir_))
+
+
+def _probe_corruption(path):
+    """无条件重解析一次当前文件；返回错误描述或 None。
+
+    「损坏拒写」不能只在同进程先 `load()` 过时才生效：别的进程（或重启后的
+    第一个写请求）必须也能发现文件已经坏了。文件极小，重解析的成本可以忽略。
+    """
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            parsed = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
+    if not isinstance(parsed, dict):
+        return "top-level JSON must be an object, got %s" % type(parsed).__name__
+    return None
 
 
 def load(accounts_dir_):
@@ -114,11 +133,11 @@ def save(accounts_dir_, data):
         os.makedirs(accounts_dir_, exist_ok=True)
         path = settings_path(accounts_dir_)
         if os.path.exists(path):
-            err = settings_load_error(accounts_dir_)
-            if err is not None:
+            err_msg = _probe_corruption(path)
+            if err_msg is not None:
                 raise SettingsCorrupt(
                     "settings.json 解析失败 (%s)，已拒绝覆盖原文件；请先人工修复 %s"
-                    % (err["error"], path))
+                    % (err_msg, path))
             try:
                 shutil.copy2(path, path + ".bak")
             except OSError:
@@ -134,10 +153,25 @@ def save(accounts_dir_, data):
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        _fsync_dir(accounts_dir_)
         # 写完主动失效：不依赖 mtime 精度（FAT 只有 2s）
         _LOAD_CACHE.pop(path, None)
         _LOAD_ERRORS.pop(path, None)
         return path
+
+
+def _fsync_dir(folder):
+    """把目录项也落盘：os.replace 之后掉电不至于丢文件。"""
+    try:
+        dfd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
 
 
 # ---------------------------------------------------------------------------
@@ -309,11 +343,25 @@ def sample_checkin_delay(accounts_dir_):
 # 出口代理槽
 # ---------------------------------------------------------------------------
 
+def _split_host_port(text, url):
+    host, sep, port = str(text or "").rpartition(":")
+    if (not sep or not host or not port.isdigit()
+            or any(ch in host for ch in "@/?# \t")):
+        raise ValueError("无法解析代理地址 %s：主机与端口必须写成 host:port" % url)
+    return host, port
+
+
 def normalize_proxy_url(url):
     """把用户/供应商写的代理统一成 `scheme://[user:pass@]host:port`。
 
-    支持 `host:port:user:pass`（供应商格式）、`user:pass@host:port`、标准 URL；
+    只接受三种形态，凭据一律 `quote()`（口令里的 `:` / `@` 不会再把地址拼错）：
+
+    - `user:pass@host:port`（按最后一个 `@` 切，口令里可以含 `:` / `@`）
+    - `host:port:user:pass`（供应商格式；口令里不能有 `:`）
+    - `host:port`（无凭据）
+
     scheme 原样保留（`http` / `https` / `socks5` / `socks5h`，缺省 `http`）。
+    解析不出来就抛 `ValueError`，绝不静默拼出一个错误地址。
     """
     raw = str(url or "").strip()
     if not raw:
@@ -323,11 +371,31 @@ def normalize_proxy_url(url):
         s, _, rest = raw.partition("://")
         scheme = s.strip().lower() or "http"
         raw = rest.strip()
+    if not raw:
+        raise ValueError("代理地址缺少主机：%s" % url)
+    if "@" in raw:
+        userinfo, _, hostpart = raw.rpartition("@")
+        user, colon, password = userinfo.partition(":")
+        if not colon or not user or not password:
+            raise ValueError("代理凭据必须写成 user:pass@host:port：%s" % url)
+        host, port = _split_host_port(hostpart, url)
+        return "%s://%s:%s@%s:%s" % (scheme, urllib.parse.quote(user, safe=""),
+                                     urllib.parse.quote(password, safe=""), host, port)
+    if raw.startswith("["):
+        # IPv6 字面量：[::1]:1080
+        host, port = _split_host_port(raw, url)
+        return "%s://%s:%s" % (scheme, host, port)
     parts = raw.split(":")
     if len(parts) == 4 and parts[1].isdigit():
-        host, port, user, password = parts[0], parts[1], parts[2], parts[3]
-        return "%s://%s:%s@%s:%s" % (scheme, user, password, host, port)
-    return "%s://%s" % (scheme, raw)
+        host, port, user, password = parts
+        if not user or not password:
+            raise ValueError("代理凭据必须写成 host:port:user:pass：%s" % url)
+        return "%s://%s:%s@%s:%s" % (scheme, urllib.parse.quote(user, safe=""),
+                                     urllib.parse.quote(password, safe=""), host, port)
+    if len(parts) == 2:
+        host, port = _split_host_port(raw, url)
+        return "%s://%s:%s" % (scheme, host, port)
+    raise ValueError("无法解析代理地址 %s：请改用 user:pass@host:port 形态" % url)
 
 
 PROXY_MASK = "***"
@@ -364,10 +432,16 @@ def _next_slot_id(existing):
     return "slot-%d" % (highest + 1)
 
 
-def _clean_slot_entry(entry, fallback_id=""):
+def _clean_slot_entry(entry, fallback_id="", strict=False):
     if not isinstance(entry, dict):
         return None
-    url = normalize_proxy_url(entry.get("url"))
+    try:
+        url = normalize_proxy_url(entry.get("url"))
+    except ValueError:
+        if strict:
+            raise
+        # 读路径：历史遗留的畸形地址原样保留，不能让 /admin/state 整个崩掉
+        url = str(entry.get("url") or "").strip()
     if not url:
         return None
     slot_id = str(entry.get("id") or "").strip() or fallback_id
@@ -431,7 +505,7 @@ def set_proxy_slots(accounts_dir_, slots):
 
         cleaned, seen = [], set()
         for raw in slots or []:
-            entry = _clean_slot_entry(raw)
+            entry = _clean_slot_entry(raw, strict=True)
             if not entry or entry["url"] in seen:
                 continue
             seen.add(entry["url"])

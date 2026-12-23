@@ -18,6 +18,9 @@ DEFAULT_KEEPALIVE_INTERVAL = 1800.0      # 30 分钟（远小于 6h 续期窗口
 DEFAULT_CREDITS_INTERVAL = 3600.0        # 1 小时
 DEFAULT_CHECKIN_INTERVAL = 6 * 3600.0    # 6 小时（兜底；请求路径也会触发自动签到）
 MIN_INTERVAL = 60.0
+# 单个任务体里每次上游调用的超时（秒）：显式传给 rc.keepalive / rc.refresh_credits，
+# 不让「任务体卡住」变成「永久漏跑」。
+TASK_HTTP_TIMEOUT = 30.0
 
 
 def _env_float(name, default):
@@ -36,6 +39,7 @@ class Scheduler(object):
         self._log = log or (lambda message: None)
         self._stop = threading.Event()
         self._threads = []
+        self._workers = {}
 
     # ---- 任务体 -----------------------------------------------------------
 
@@ -49,7 +53,7 @@ class Scheduler(object):
         cfg = self._config()
         if cfg is None:
             return
-        res = rc.keepalive(cfg)
+        res = rc.keepalive(cfg, timeout=self._task_timeout())
         if res.get("refreshed") or res.get("errors"):
             self._log("保活：续期 %s 个，错误 %s" % (res.get("refreshed"),
                                                  len(res.get("errors") or [])))
@@ -58,7 +62,7 @@ class Scheduler(object):
         cfg = self._config()
         if cfg is None:
             return
-        res = rc.refresh_credits(cfg)
+        res = rc.refresh_credits(cfg, timeout=self._task_timeout())
         if res.get("errors"):
             self._log("积分刷新：%d 个账号失败" % len(res.get("errors") or []))
 
@@ -74,19 +78,43 @@ class Scheduler(object):
 
     # ---- 线程 -------------------------------------------------------------
 
+    def _task_timeout(self):
+        raw = os.environ.get("RACCOON_TASK_TIMEOUT_SECONDS", "").strip()
+        if not raw:
+            return TASK_HTTP_TIMEOUT
+        try:
+            return max(1.0, float(raw))
+        except (TypeError, ValueError):
+            return TASK_HTTP_TIMEOUT
+
+    def _run_once(self, name, fn):
+        try:
+            fn()
+        except rc.RaccoonError as exc:
+            self._log("定时任务 %s 失败：%s" % (name, str(exc)[:200]))
+        except Exception as exc:  # noqa: BLE001 - 定时任务绝不能把网关带崩
+            self._log("定时任务 %s 异常：%r" % (name, exc))
+
     def _loop(self, name, interval, fn):
         # 启动后先等一个随机相位，避免三个任务同时打上游
         first = min(interval, 5.0 + (hash(name) % 10))
         if self._stop.wait(first):
             return
+        worker = None
         while not self._stop.is_set():
             started = time.time()
-            try:
-                fn()
-            except rc.RaccoonError as exc:
-                self._log("定时任务 %s 失败：%s" % (name, str(exc)[:200]))
-            except Exception as exc:  # noqa: BLE001 - 定时任务绝不能把网关带崩
-                self._log("定时任务 %s 异常：%r" % (name, exc))
+            if worker is not None and worker.is_alive():
+                # 上一轮还卡着：本轮跳过，绝不再起一个（任务堆叠会打爆上游）
+                self._log("定时任务 %s 上一轮仍在运行，本轮跳过" % name)
+            else:
+                worker = threading.Thread(target=self._run_once, args=(name, fn),
+                                          name="raccoon-%s-worker" % name, daemon=True)
+                self._workers[name] = worker
+                worker.start()
+                worker.join(timeout=interval)
+                if worker.is_alive():
+                    self._log("定时任务 %s 超过 %.0fs 未结束，本轮放弃（上一轮仍在跑）"
+                              % (name, interval))
             elapsed = time.time() - started
             wait = max(MIN_INTERVAL, interval - elapsed)
             if self._stop.wait(wait):
@@ -114,6 +142,12 @@ class Scheduler(object):
         self._stop.set()
         for thread in self._threads:
             thread.join(timeout=2.0)
+        stuck = [name for name, worker in self._workers.items() if worker.is_alive()]
+        for worker in self._workers.values():
+            worker.join(timeout=2.0)
+        if stuck:
+            self._log("定时任务未退出（已放弃）：%s" % ", ".join(sorted(stuck)))
+        self._workers = {}
         self._threads = []
 
 

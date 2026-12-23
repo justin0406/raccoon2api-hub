@@ -21,7 +21,26 @@ env:
   IMAGE_NAME: ${{ github.repository }}-claim
 
 jobs:
+  test:
+    # 侧车 + 原型脚本是最脆弱的一批代码，之前零验证：至少编译 + 跑单测
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compile sidecar sources
+        run: python3 -m compileall -q sidecar tools/claim_slider
+
+      - name: Run test suite（纯标准库，无依赖安装）
+        run: python3 tests/run_all.py -q
+
   build-and-publish:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -397,6 +397,12 @@ class GuardedStream(object):
             if self._state == "passthrough":
                 yield raw
                 continue
+            if self._state == "buffering" and isinstance(raw, (bytes, bytearray)) \
+                    and raw.startswith(b":"):
+                # 保活注释帧不能扣在缓冲期里：深度思考时客户端会几十秒零字节，
+                # 中间层按空闲断连（P0-3 已在翻译层透传，这里补守卫层）
+                yield raw
+                continue
             content, reasoning = frame_text(raw)
             if self._state == "idle":
                 if reasoning:

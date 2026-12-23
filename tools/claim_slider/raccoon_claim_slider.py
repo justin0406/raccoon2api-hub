@@ -637,6 +637,11 @@ class ClaimRun:
             stamp = time.strftime("%Y%m%d-%H%M%S")
             png = os.path.join(debug_dir, "claim-%s-%s.png" % (tag, stamp))
             page.screenshot(path=png, full_page=False)
+            try:
+                # 截图里有账号昵称 / 积分等 PII：不能留成 0644
+                os.chmod(png, 0o600)
+            except OSError:
+                pass
             log("saved failure screenshot: %s" % png)
         except Exception:
             pass
@@ -700,7 +705,8 @@ def main(argv=None):
         pass
     if args.fast_exit:
         # Skip Playwright/Python teardown; the sidecar kills our process group.
-        os._exit(0)
+        # 退出码必须反映结果：否则 sidecar 记到的 subprocess_rc 永远是 0。
+        os._exit(0 if result.get("ok") else 3)
     return 0 if result.get("ok") or result.get("outcome") in ("claimable",) else 1
 
 

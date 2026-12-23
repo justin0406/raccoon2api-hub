@@ -79,8 +79,15 @@ ADMIN_PASSWORD = os.environ.get("RACCOON_ADMIN_PASSWORD", "").strip()
 DATA_DIR = raccoon_settings.accounts_dir()
 MAX_PAYLOAD_BYTES = int(os.environ.get("RACCOON_MAX_PAYLOAD_BYTES", 16 * 1024 * 1024))
 IMAGE_PAYLOAD_BYTES = int(os.environ.get("RACCOON_MAX_IMAGE_PAYLOAD_BYTES",
-                                         64 * 1024 * 1024))
+                                         24 * 1024 * 1024))
 MAX_CONCURRENT_CHAT = int(os.environ.get("RACCOON_MAX_CONCURRENT_CHAT", "32"))
+# 客户端 socket 超时：慢客户端既不读也不关时，写调用最多阻塞这么久就按「客户端断开」收尾，
+# 不会永久占住 handler 线程 + 账号 active_concurrent + chat 名额。
+CLIENT_SOCKET_TIMEOUT = int(os.environ.get("RACCOON_CLIENT_TIMEOUT", "120"))
+# 单个请求从进入 handler 到拿到上游流的总墙钟预算（含换号 / 限流退避 / 等待名额）。
+CHAT_DEADLINE_SECONDS = float(os.environ.get("RACCOON_CHAT_DEADLINE_SECONDS", "180"))
+# usage.jsonl 超过这个体积就轮转成 usage.jsonl.1，避免只追加不轮转把磁盘写满。
+USAGE_ROTATE_BYTES = int(os.environ.get("RACCOON_USAGE_ROTATE_BYTES", 8 * 1024 * 1024))
 PANEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.html")
 
 _SESSION_SECRET = secrets.token_bytes(32)
@@ -206,6 +213,7 @@ def record_usage(entry):
         os.makedirs(DATA_DIR, exist_ok=True)
         line = json.dumps(entry, ensure_ascii=False)
         with _USAGE_LOCK:
+            _rotate_usage_locked(usage_path())
             with open(usage_path(), "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
     except Exception as exc:
@@ -219,22 +227,51 @@ def record_usage(entry):
         _LIVE.add_completed(tokens)
 
 
-def read_usage(limit=200):
-    path = usage_path()
-    rows = []
+def _rotate_usage_locked(path):
+    """超过 USAGE_ROTATE_BYTES 就把当前文件改名成 `<path>.1`（覆盖上一份）。"""
     try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rows.append(json.loads(line))
-                except Exception:
-                    continue
+        if os.path.getsize(path) < USAGE_ROTATE_BYTES:
+            return
+    except OSError:
+        return
+    try:
+        os.replace(path, path + ".1")
+    except OSError as exc:
+        log("usage 轮转失败：%s" % exc)
+
+
+def read_usage(limit=200):
+    """读尾部 limit 行：只 seek 文件末尾附近，不把整个文件解析成 list。"""
+    limit = max(1, int(limit))
+    path = usage_path()
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            data = b""
+            while pos > 0:
+                step = min(65536, pos)
+                pos -= step
+                fh.seek(pos)
+                data = fh.read(step) + data
+                if data.count(b"\n") > limit:
+                    break
+            if pos > 0:
+                # 不是从文件头读起的：第一行可能被截断，丢掉
+                cut = data.find(b"\n")
+                data = data[cut + 1:] if cut >= 0 else b""
     except FileNotFoundError:
         return []
-    return rows[-max(1, int(limit)):]
+    rows = []
+    for line in data.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    return rows[-limit:]
 
 
 def usage_summary(rows):
@@ -615,14 +652,26 @@ def _merge_masked_slots(submitted):
 # ---------------------------------------------------------------------------
 
 class BodyTooLarge(Exception):
-    def __init__(self, length):
+    def __init__(self, length, limit=None):
         super().__init__("payload too large")
         self.length = length
+        self.limit = limit
+
+
+class _ClientGone(Exception):
+    """写下游失败（客户端断开 / 慢客户端写超时）。
+
+    必须和「上游读超时」分开：写失败后再重开上游只会白扣额度，必须直接收尾。
+    """
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "raccoon2api-hub/" + VERSION
     protocol_version = "HTTP/1.1"
+    # StreamRequestHandler.setup() 会据此 settimeout：读请求行/请求体、写响应都受限，
+    # 慢客户端不会永久占住 handler 线程（写超时由 _write_frame 转成 _ClientGone）。
+    timeout = CLIENT_SOCKET_TIMEOUT
+    _headers_sent = False
 
     # ---- 基础工具 ---------------------------------------------------------
 
@@ -632,6 +681,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _send(self, status, body=b"", content_type="application/json; charset=utf-8",
               extra_headers=None):
+        if getattr(self, "_headers_sent", False):
+            # SSE 头已发出：再写一次 HTTP 响应会把状态行插进 SSE 正文中间
+            return
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.send_response(status)
@@ -643,8 +695,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body:
             try:
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:
                 pass
+
+    def _write_frame(self, data):
+        """往 SSE 流写一帧；任何写失败都转成 _ClientGone（不重试上游）。"""
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (OSError, ValueError) as exc:
+            raise _ClientGone(str(exc) or type(exc).__name__)
 
     def _json(self, status, obj, extra_headers=None):
         self._send(status, json.dumps(obj, ensure_ascii=False),
@@ -652,6 +712,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _error(self, status, message, err_type="invalid_request_error",
                code=None, extra_headers=None):
+        if getattr(self, "_headers_sent", False):
+            return
         payload = {"error": {"message": str(message), "type": err_type}}
         if code:
             payload["error"]["code"] = code
@@ -670,25 +732,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
             if "chunked" in str(self.headers.get("Transfer-Encoding") or "").lower():
+                # body 没读：keep-alive 下残留字节会被当成下一个请求行
+                self.close_connection = True
                 raise ValueError("不支持 chunked 请求体，请带 Content-Length")
             return b""
         try:
             length = int(raw_len)
         except ValueError:
+            self.close_connection = True
             raise ValueError("Content-Length 非法")
         if length < 0:
+            self.close_connection = True
             raise ValueError("Content-Length 非法")
         if length > limit:
-            raise BodyTooLarge(length)
-        data = b""
+            self.close_connection = True
+            raise BodyTooLarge(length, limit)
+        data = bytearray()
         while len(data) < length:
-            chunk = self.rfile.read(min(65536, length - len(data)))
+            try:
+                chunk = self.rfile.read(min(65536, length - len(data)))
+            except (socket.timeout, TimeoutError):
+                self.close_connection = True
+                raise ValueError("读取请求体超时")
             if not chunk:
                 break
             data += chunk
             if len(data) > limit:
-                raise BodyTooLarge(len(data))
-        return data
+                self.close_connection = True
+                raise BodyTooLarge(len(data), limit)
+        return bytes(data)
 
     def _read_json(self, limit=MAX_PAYLOAD_BYTES):
         raw = self._read_body(limit)
@@ -759,9 +831,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---- 路由 -------------------------------------------------------------
 
     def do_OPTIONS(self):
+        self._headers_sent = False
         self._send(204, b"", extra_headers=self._cors_headers())
 
     def do_GET(self):
+        self._headers_sent = False
         path, _, query = self.path.partition("?")
         path = path.rstrip("/") or "/"
         params = urllib.parse.parse_qs(query)
@@ -790,6 +864,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._error(500, "internal error: %s" % exc, "server_error")
 
     def do_POST(self):
+        self._headers_sent = False
         path, _, _query = self.path.partition("?")
         path = path.rstrip("/") or "/"
         try:
@@ -831,8 +906,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._post_image(path)
             return self._error(404, "not found: %s" % path)
         except BodyTooLarge as exc:
+            self.close_connection = True
+            limit = getattr(exc, "limit", None) or MAX_PAYLOAD_BYTES
             return self._error(413, "payload too large (%d bytes > %d limit)"
-                               % (exc.length, MAX_PAYLOAD_BYTES))
+                               % (exc.length, limit))
         except ValueError as exc:
             return self._error(400, str(exc))
         except rc.RaccoonError as exc:
@@ -892,9 +969,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._error(403, "未设置管理口令，仅允许本机访问；请设置 RACCOON_ADMIN_PASSWORD")
         if not hmac.compare_digest(password, ADMIN_PASSWORD):
             return self._error(401, "口令错误", "authentication_error")
-        cookie = "rc_session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (
-            _session_token(), _SESSION_TTL)
+        cookie = "rc_session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d%s" % (
+            _session_token(), _SESSION_TTL,
+            "; Secure" if self._request_is_https() else "")
         return self._json(200, {"ok": True}, {"Set-Cookie": cookie})
+
+    def _request_is_https(self):
+        """请求是否经 TLS 终止的反代进来（决定会话 cookie 要不要带 Secure）。
+
+        本地 HTTP 调试不能带 Secure（否则浏览器不会回传 cookie），所以只在
+        `X-Forwarded-Proto: https` / `X-Forwarded-Ssl: on` / 自身就是 TLS 连接时加。
+        """
+        proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto:
+            return proto == "https"
+        if str(self.headers.get("X-Forwarded-Ssl") or "").strip().lower() == "on":
+            return True
+        return hasattr(self.connection, "getpeercert")
 
     def _admin_logout(self):
         cookie = "rc_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
@@ -953,7 +1044,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # 非流式客户端改走同源 /llm/v1 的非流式（见 rc._chat_url）
                 body["stream"] = False
             stream, account, served_model = rc.open_chat(
-                cfg, body, session_key, turn_title=turn_title)
+                cfg, body, session_key, turn_title=turn_title,
+                deadline=started + CHAT_DEADLINE_SECONDS)
             stream = guard_stream(stream, body, cfg)
         except rc.RaccoonError as exc:
             _leave_chat()
@@ -967,7 +1059,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise
         ctx = {"cfg": cfg, "body": body, "payload": payload,
                "session_key": session_key, "turn_title": turn_title,
-               "started": started}
+               "started": started, "deadline": started + CHAT_DEADLINE_SECONDS}
         if want_stream:
             return self._chat_stream(stream, account, served_model, ctx)
         return self._chat_nonstream(stream, account, served_model, ctx)
@@ -994,6 +1086,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for key, val in self._cors_headers().items():
             self.send_header(key, val)
         self.end_headers()
+        self._headers_sent = True
         self.close_connection = True
         status = 200
         error = ""
@@ -1010,8 +1103,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         for frame in stream:
                             if frame.startswith(b":"):
                                 # 保活注释帧（_HeartbeatRaw 补的），原样转发给下游
-                                self.wfile.write(frame)
-                                self.wfile.flush()
+                                self._write_frame(frame)
                                 continue
                             if _is_done_frame(frame):
                                 # 终止帧先扣住：正文空 + finish=length 时还要抬额度重试，
@@ -1030,8 +1122,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     raise rc.RaccoonServerError(
                                         "上游输出出现复读，已中止（loop guard）",
                                         status=502)
-                            self.wfile.write(frame)
-                            self.wfile.flush()
+                            self._write_frame(frame)
                     break
                 except (socket.timeout, TimeoutError) as exc:
                     # 无正文超时才重开：已经给客户端吐过内容就没法原地重来
@@ -1052,9 +1143,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 terminated = self._retry_stream(ctx, model, guard)
             if not terminated:
                 # 只有一次终止帧，且一定在重试内容之后
-                self.wfile.write(held_done or _DONE_FRAME)
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+                self._write_frame(held_done or _DONE_FRAME)
+        except (_ClientGone, BrokenPipeError, ConnectionResetError):
             error = "client disconnected"
         except rc.RaccoonError as exc:
             status = getattr(exc, "status", 502) or 502
@@ -1073,18 +1163,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """正文超时重开：第 1 次同账号同模型，第 2 次换账号同模型。"""
         cfg = ctx["cfg"]
         uid = getattr(account, "uid", "")
+        deadline = ctx.get("deadline")
         if attempt == 1 and uid:
             try:
                 stream, acct, model = rc.open_chat(
                     cfg, ctx["body"], ctx["session_key"],
-                    allowed_accounts=[uid], turn_title=ctx["turn_title"])
+                    allowed_accounts=[uid], turn_title=ctx["turn_title"],
+                    deadline=deadline)
                 return guard_stream(stream, ctx["body"], cfg), acct, model
             except rc.RaccoonError:
                 pass
         stream, acct, model = rc.open_chat(
             cfg, ctx["body"], ctx["session_key"],
             exclude_accounts=[uid] if uid else None,
-            turn_title=ctx["turn_title"])
+            turn_title=ctx["turn_title"], deadline=deadline)
         return guard_stream(stream, ctx["body"], cfg), acct, model
 
     def _retry_stream(self, ctx, model, guard):
@@ -1096,7 +1188,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             stream2, _acct2, _model2 = rc.open_chat(
                 cfg, escalated_body(ctx["body"]), ctx["session_key"],
-                turn_title=ctx["turn_title"])
+                turn_title=ctx["turn_title"], deadline=ctx.get("deadline"))
             stream2 = guard_stream(stream2, ctx["body"], cfg)
         except rc.RaccoonError as exc:
             self._write_stream_error(exc)
@@ -1117,8 +1209,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         if guard is not None and guard.feed(content):
                             raise rc.RaccoonServerError(
                                 "上游输出出现复读，已中止（loop guard）", status=502)
-                    self.wfile.write(frame)
-                    self.wfile.flush()
+                    self._write_frame(frame)
+        except (socket.timeout, TimeoutError) as exc:
+            # 抬额度重试流的读超时：统一成 RaccoonTimeout 交给调用方收尾
+            raise rc.RaccoonTimeout("上游正文超时（抬额度重试）：%s" % exc)
         except rc.RaccoonError as exc:
             self._write_stream_error(exc)
             return True
@@ -1164,7 +1258,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 escalated = True
                 stream2, account, _model2 = rc.open_chat(
                     cfg, escalated_body(ctx["body"]), ctx["session_key"],
-                    turn_title=ctx["turn_title"])
+                    turn_title=ctx["turn_title"], deadline=ctx.get("deadline"))
                 stream2 = guard_stream(stream2, ctx["body"], cfg)
                 with stream2:
                     result = aggregate_stream(stream2, model)
@@ -1225,7 +1319,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # 非流式客户端改走同源 /llm/v1 的非流式（见 rc._chat_url）
                 body["stream"] = False
             stream, account, served_model = rc.open_chat(
-                cfg, body, session_key, turn_title=turn_title)
+                cfg, body, session_key, turn_title=turn_title,
+                deadline=started + CHAT_DEADLINE_SECONDS)
             stream = guard_stream(stream, body, cfg)
         except rc.RaccoonError as exc:
             _leave_chat()
@@ -1239,7 +1334,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise
         ctx = {"cfg": cfg, "body": body, "payload": chat_payload,
                "session_key": session_key, "turn_title": turn_title,
-               "started": started}
+               "started": started, "deadline": started + CHAT_DEADLINE_SECONDS}
         if want_stream:
             return self._messages_stream(stream, account, served_model, ctx)
         return self._messages_nonstream(stream, account, served_model, ctx)
@@ -1255,6 +1350,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for key, val in self._cors_headers().items():
             self.send_header(key, val)
         self.end_headers()
+        self._headers_sent = True
         self.close_connection = True
         status = 200
         error = ""
@@ -1273,8 +1369,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 hold=hold):
                             # `:` 开头的保活注释帧由翻译层原样透传：深度思考静默时
                             # Anthropic 面不能零字节，否则中间层按空闲断连
-                            self.wfile.write(event)
-                            self.wfile.flush()
+                            self._write_frame(event)
                             emitted = True
                     break
                 except (socket.timeout, TimeoutError) as exc:
@@ -1296,9 +1391,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._retry_messages(ctx, model, guard, hold)
             elif "tail" in hold:
                 for event in hold["tail"]:
-                    self.wfile.write(event)
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+                    self._write_frame(event)
+        except (_ClientGone, BrokenPipeError, ConnectionResetError):
             error = "client disconnected"
         except rc.RaccoonError as exc:
             status = getattr(exc, "status", 502) or 502
@@ -1336,7 +1430,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             stream2, _acct2, _model2 = rc.open_chat(
                 cfg, escalated_body(ctx["body"]), ctx["session_key"],
-                turn_title=ctx["turn_title"])
+                turn_title=ctx["turn_title"], deadline=ctx.get("deadline"))
             stream2 = guard_stream(stream2, ctx["body"], cfg)
         except rc.RaccoonError as exc:
             self._write_messages_error(exc)
@@ -1348,8 +1442,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         _observe_frames(_suppressed_frames(stream2), box, guard),
                         model=model,
                         continue_index=int(hold.get("next_index") or 0)):
-                    self.wfile.write(event)
-                    self.wfile.flush()
+                    self._write_frame(event)
+        except (socket.timeout, TimeoutError) as exc:
+            # 抬额度重试流的读超时：统一成 RaccoonTimeout 交给调用方收尾
+            raise rc.RaccoonTimeout("上游正文超时（抬额度重试）：%s" % exc)
         except rc.RaccoonError as exc:
             self._write_messages_error(exc)
             return
