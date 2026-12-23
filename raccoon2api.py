@@ -89,6 +89,11 @@ _CHAT_SEM = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_CHAT))
 _USAGE_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
 
+# 反代转发头：带任一即视为「经过反代」，不能再享受环回免鉴权
+_PROXY_FORWARD_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP")
+# 管理面写操作的 CSRF 头：跨站表单无法设置自定义头
+_ADMIN_CSRF_HEADER = "X-Raccoon-Admin"
+
 
 class _LiveUsage(object):
     """进程内 60 秒环形桶：RPM / TPM / 当前并发。不读日志、不带账号标识。"""
@@ -530,6 +535,81 @@ def suppress_reasoning_frame(raw):
     return b"\n".join(out)
 
 
+_DONE_FRAME = b"data: [DONE]\n\n"
+
+
+def _is_done_frame(frame):
+    """是否是上游流的终止帧 `data: [DONE]`（要扣住，不能提前下发）。"""
+    try:
+        return bytes(frame).strip() == b"data: [DONE]"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _observe_frames(stream, box, guard):
+    """旁路扫描原始 OpenAI 帧：统计正文/finish/usage 并喂 loop guard，帧本身原样透出。
+
+    Anthropic 面的翻译层只产出事件，判定「正文空 + finish=length」和复读守卫都得
+    看原始帧，所以在进翻译层之前套一层旁路。
+    """
+    for frame in stream:
+        content, reasoning, fin, usage = scan_frame(frame)
+        if usage:
+            box["usage"].update(usage)
+        if fin:
+            box["finish"] = fin
+        if content:
+            box["saw_content"] = True
+        if guard is not None and (content or reasoning):
+            if guard.feed(content) or guard.feed(reasoning):
+                raise rc.RaccoonServerError(
+                    "上游输出出现复读，已中止（loop guard）", status=502)
+        yield frame
+
+
+def _suppressed_frames(stream):
+    """抬额度重试流：丢掉 reasoning（客户端已经看过第一轮思考）。"""
+    for frame in stream:
+        yield suppress_reasoning_frame(frame)
+
+
+def _allow_insecure():
+    """逃生开关：`RACCOON_ALLOW_INSECURE=1` 时退回旧的宽松行为（仅供排障）。"""
+    return str(os.environ.get("RACCOON_ALLOW_INSECURE", "")).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _merge_masked_slots(submitted):
+    """面板回填的脱敏代理地址不得覆盖落盘明文。
+
+    `/admin/state` 只回 `scheme://user:***@host:port`；面板没改就原样提交回来，
+    这时按槽位 id 沿用已存的明文地址。只有用户重新输入了完整地址才替换；
+    改了地址却仍留着脱敏口令的，直接报错而不是静默丢掉用户的修改。
+    """
+    marker = ":%s@" % raccoon_settings.PROXY_MASK
+    stored = {}
+    for slot in raccoon_settings.proxy_slots(DATA_DIR):
+        stored[str(slot.get("id") or "")] = slot
+    out = []
+    for raw in submitted:
+        if not isinstance(raw, dict):
+            out.append(raw)
+            continue
+        entry = dict(raw)
+        url = str(entry.get("url") or "")
+        if marker in url:
+            slot_id = str(entry.get("id") or "").strip()
+            current = stored.get(slot_id)
+            if current is None:
+                raise ValueError("代理槽地址仍是脱敏形态，请重新输入完整代理地址")
+            if url != raccoon_settings.mask_proxy_url(current["url"]):
+                raise ValueError("代理槽 %s 的地址被改动但口令仍是脱敏形态，"
+                                 "请重新输入完整代理地址" % (slot_id or "?"))
+            entry["url"] = current["url"]
+        out.append(entry)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # HTTP Handler
 # ---------------------------------------------------------------------------
@@ -581,7 +661,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return {
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Headers": ("Authorization, Content-Type, X-Session-Id, "
-                                             "X-Conversation-Id, X-API-Key, anthropic-version"),
+                                             "X-Conversation-Id, X-API-Key, anthropic-version, "
+                                             + _ADMIN_CSRF_HEADER),
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         }
 
@@ -633,6 +714,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         host = str(self.client_address[0] or "")
         return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
 
+    def _has_forwarded_headers(self):
+        """请求是否经过反代：带任一代理转发头就不能再当「本机直连」信任。
+
+        线上 Caddy → 127.0.0.1:8792，网关看到的 client_address 永远是 127.0.0.1，
+        只看环回等于把公网请求当本机放行（同 doubao internal/server/handler.go:260-264）。
+        """
+        return any(name in self.headers for name in _PROXY_FORWARD_HEADERS)
+
+    def _is_trusted_loopback(self):
+        """环回直连且没经过反代；逃生开关打开时退回旧行为。"""
+        if _allow_insecure():
+            return self._is_loopback()
+        return self._is_loopback() and not self._has_forwarded_headers()
+
+    def _admin_write_guard(self):
+        """管理面写操作（POST）的 CSRF 防护；返回 (status, message) 或 None。
+
+        浏览器里的跨站表单（`enctype="text/plain"`）能直接 POST 到
+        `http://127.0.0.1:8788/admin/...` 却带不上自定义头，所以要求
+        `Content-Type: application/json` + `X-Raccoon-Admin` 头。
+        """
+        if _allow_insecure():
+            return None
+        ctype = str(self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return 415, "管理面写操作只接受 Content-Type: application/json"
+        if not str(self.headers.get(_ADMIN_CSRF_HEADER) or "").strip():
+            return 403, "缺少 %s 请求头（防跨站表单）" % _ADMIN_CSRF_HEADER
+        return None
+
     def _admin_ok(self):
         """管理面：面板会话 cookie / Bearer 管理口令 / 未设口令时的环回。"""
         if _session_valid(_cookie_value(self.headers, "rc_session")):
@@ -641,7 +752,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if ADMIN_PASSWORD and auth.lower().startswith("bearer "):
             if hmac.compare_digest(auth[7:].strip(), ADMIN_PASSWORD):
                 return True
-        if not ADMIN_PASSWORD and self._is_loopback():
+        if not ADMIN_PASSWORD and self._is_trusted_loopback():
             return True
         return False
 
@@ -682,6 +793,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path, _, _query = self.path.partition("?")
         path = path.rstrip("/") or "/"
         try:
+            if path.startswith("/admin/"):
+                guard = self._admin_write_guard()
+                if guard is not None:
+                    # body 没读，直接关连接，避免 keep-alive 把残留 body 当成下一个请求行
+                    self.close_connection = True
+                    return self._error(guard[0], guard[1])
             if path == "/admin/login":
                 return self._admin_login()
             if path == "/admin/logout":
@@ -770,7 +887,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             payload = {}
         password = str((payload or {}).get("password") or "")
         if not ADMIN_PASSWORD:
-            if self._is_loopback():
+            if self._is_trusted_loopback():
                 return self._json(200, {"ok": True, "message": "未设置管理口令，环回免登录"})
             return self._error(403, "未设置管理口令，仅允许本机访问；请设置 RACCOON_ADMIN_PASSWORD")
         if not hmac.compare_digest(password, ADMIN_PASSWORD):
@@ -883,6 +1000,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         saw_content = False
         finish = ""
         escalated = False
+        held_done = None
         auto_retry = bool(getattr(stream, "auto_retry", False))
         attempts = 0
         try:
@@ -894,6 +1012,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 # 保活注释帧（_HeartbeatRaw 补的），原样转发给下游
                                 self.wfile.write(frame)
                                 self.wfile.flush()
+                                continue
+                            if _is_done_frame(frame):
+                                # 终止帧先扣住：正文空 + finish=length 时还要抬额度重试，
+                                # [DONE] 一旦下发，认它的客户端就收尾，重试内容全丢
+                                held_done = frame
                                 continue
                             content, reasoning, fin, usage = scan_frame(frame)
                             if usage:
@@ -920,11 +1043,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     auto_retry = True
                     stream, account, model = self._reopen_chat(ctx, account, attempts)
                     guard = new_guard(cfg)
+            terminated = False
             if (not saw_content and finish == "length" and not escalated
                     and cfg.get("reasoning_escalation", True)):
                 # 思考吃光额度：正文空 + finish=length，抬额度重试一次
                 escalated = True
-                self._retry_stream(ctx, model, guard)
+                held_done = None  # 第一段的终止帧作废，重试流结束后统一收尾
+                terminated = self._retry_stream(ctx, model, guard)
+            if not terminated:
+                # 只有一次终止帧，且一定在重试内容之后
+                self.wfile.write(held_done or _DONE_FRAME)
+                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             error = "client disconnected"
         except rc.RaccoonError as exc:
@@ -959,7 +1088,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return guard_stream(stream, ctx["body"], cfg), acct, model
 
     def _retry_stream(self, ctx, model, guard):
-        """抬额度重试：丢弃重试流里的 reasoning（客户端已经看过第一轮思考）。"""
+        """抬额度重试：丢弃重试流里的 reasoning（客户端已经看过第一轮思考）。
+
+        返回 True 表示已经自己写过终止帧（错误路径），调用方不要再补 [DONE]。
+        """
         cfg = ctx["cfg"]
         try:
             stream2, _acct2, _model2 = rc.open_chat(
@@ -968,12 +1100,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stream2 = guard_stream(stream2, ctx["body"], cfg)
         except rc.RaccoonError as exc:
             self._write_stream_error(exc)
-            return
+            return True
         saw_content = False
         finish = ""
         try:
             with stream2:
                 for frame in stream2:
+                    if _is_done_frame(frame):
+                        continue  # 终止帧由调用方统一收尾
                     frame = suppress_reasoning_frame(frame)
                     content, _reasoning, fin, _usage = scan_frame(frame)
                     if fin:
@@ -987,11 +1121,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.flush()
         except rc.RaccoonError as exc:
             self._write_stream_error(exc)
-            return
+            return True
         if not saw_content and finish == "length":
             self._write_stream_error(rc.RaccoonServerError(
                 "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），请换非思考模型或调大 max_tokens"
                 % int(rc.ESCALATED_MAX_TOKENS), status=502))
+            return True
+        return False
 
     def _chat_nonstream(self, stream, account, model, ctx):
         cfg = ctx["cfg"]
@@ -1109,6 +1245,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._messages_nonstream(stream, account, served_model, ctx)
 
     def _messages_stream(self, stream, account, model, ctx):
+        cfg = ctx["cfg"]
+        guard = new_guard(cfg)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1120,37 +1258,105 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         status = 200
         error = ""
+        escalated = False
+        auto_retry = bool(getattr(stream, "auto_retry", False))
+        attempts = 0
+        emitted = False
+        box = {"saw_content": False, "finish": "", "usage": {}}
+        hold = {}
         try:
-            with stream:
-                for event in ra.translate_stream(stream, model=model):
-                    if event.startswith(b":"):
-                        self.wfile.write(event)
-                        self.wfile.flush()
-                        continue
+            while True:
+                try:
+                    with stream:
+                        for event in ra.translate_stream(
+                                _observe_frames(stream, box, guard), model=model,
+                                hold=hold):
+                            # `:` 开头的保活注释帧由翻译层原样透传：深度思考静默时
+                            # Anthropic 面不能零字节，否则中间层按空闲断连
+                            self.wfile.write(event)
+                            self.wfile.flush()
+                            emitted = True
+                    break
+                except (socket.timeout, TimeoutError) as exc:
+                    # 已经给客户端吐过事件就没法原地重来（重开会重发 message_start）
+                    if emitted or attempts >= 2:
+                        raise rc.RaccoonTimeout(
+                            "上游正文超时（已重试 %d 次）：%s" % (attempts, exc),
+                            account_uid=getattr(account, "uid", None))
+                    attempts += 1
+                    auto_retry = True
+                    stream, account, model = self._reopen_chat(ctx, account, attempts)
+                    guard = new_guard(cfg)
+                    box = {"saw_content": False, "finish": "", "usage": {}}
+                    hold = {}
+            if ("tail" in hold and not box["saw_content"] and box["finish"] == "length"
+                    and not escalated and cfg.get("reasoning_escalation", True)):
+                # 思考吃光额度：终止帧还扣在 hold 里，先抬额度重试再收尾
+                escalated = True
+                self._retry_messages(ctx, model, guard, hold)
+            elif "tail" in hold:
+                for event in hold["tail"]:
                     self.wfile.write(event)
-                    self.wfile.flush()
+                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             error = "client disconnected"
         except rc.RaccoonError as exc:
             status = getattr(exc, "status", 502) or 502
             error = str(exc)[:200]
-            try:
-                self.wfile.write((
-                    "event: error\ndata: " + json.dumps(
-                        {"type": "error", "error": {"type": "api_error",
-                                                    "message": str(exc)}},
-                        ensure_ascii=False) + "\n\n").encode("utf-8"))
-                self.wfile.write(b"event: message_stop\ndata: "
-                                 b"{\"type\":\"message_stop\"}\n\n")
-                self.wfile.flush()
-            except Exception:  # noqa: BLE001
-                pass
+            self._write_messages_error(exc)
         finally:
             _leave_chat()
             record_usage({"ts": int(ctx["started"]), "kind": "messages",
                           "model": model, "account": getattr(account, "uid", ""),
                           "stream": True, "status": status, "error": error,
+                          "escalated": escalated, "auto_retry": auto_retry,
+                          "usage": box["usage"],
                           "elapsed_ms": int((time.time() - ctx["started"]) * 1000)})
+
+    def _write_messages_error(self, exc):
+        try:
+            self.wfile.write((
+                "event: error\ndata: " + json.dumps(
+                    {"type": "error", "error": {"type": "api_error",
+                                                "message": str(exc)}},
+                    ensure_ascii=False) + "\n\n").encode("utf-8"))
+            self.wfile.write(b"event: message_stop\ndata: "
+                             b"{\"type\":\"message_stop\"}\n\n")
+            self.wfile.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _retry_messages(self, ctx, model, guard, hold):
+        """Anthropic 面抬额度重试：接在同一段消息后面（不重发 message_start）。
+
+        第一段的 `message_delta` / `message_stop` 还扣在 `hold["tail"]` 里作废，
+        重试流用自己的收尾；块序号从 `hold["next_index"]` 接着排。
+        """
+        cfg = ctx["cfg"]
+        try:
+            stream2, _acct2, _model2 = rc.open_chat(
+                cfg, escalated_body(ctx["body"]), ctx["session_key"],
+                turn_title=ctx["turn_title"])
+            stream2 = guard_stream(stream2, ctx["body"], cfg)
+        except rc.RaccoonError as exc:
+            self._write_messages_error(exc)
+            return
+        box = {"saw_content": False, "finish": "", "usage": {}}
+        try:
+            with stream2:
+                for event in ra.translate_stream(
+                        _observe_frames(_suppressed_frames(stream2), box, guard),
+                        model=model,
+                        continue_index=int(hold.get("next_index") or 0)):
+                    self.wfile.write(event)
+                    self.wfile.flush()
+        except rc.RaccoonError as exc:
+            self._write_messages_error(exc)
+            return
+        if not box["saw_content"] and box["finish"] == "length":
+            self._write_messages_error(rc.RaccoonServerError(
+                "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），请换非思考模型或调大 max_tokens"
+                % int(rc.ESCALATED_MAX_TOKENS), status=502))
 
     def _messages_nonstream(self, stream, account, model, ctx):
         try:
@@ -1243,7 +1449,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "api_key_set": bool(API_KEY),
                 "admin_password_set": bool(ADMIN_PASSWORD),
                 "raccoon": rc.masked_config(DATA_DIR),
-                "proxy_slots": raccoon_settings.proxy_slots(DATA_DIR),
+                "proxy_slots": [
+                    dict(slot, url=raccoon_settings.mask_proxy_url(slot.get("url")))
+                    for slot in raccoon_settings.proxy_slots(DATA_DIR)],
                 "model_reasoning_efforts": raccoon_settings.model_reasoning_efforts(DATA_DIR),
                 "checkin_delay": list(raccoon_settings.checkin_delay_range(DATA_DIR)),
                 "base_url": rc.ORIGIN,
@@ -1305,7 +1513,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 rc.invalidate_models()
             rc.invalidate_overview()
             if "proxy_slots" in payload and isinstance(payload["proxy_slots"], list):
-                slots = raccoon_settings.set_proxy_slots(DATA_DIR, payload["proxy_slots"])
+                # 面板回填的脱敏地址（user:***@host:port）按槽位 id 沿用落盘明文
+                slots = raccoon_settings.set_proxy_slots(
+                    DATA_DIR, _merge_masked_slots(payload["proxy_slots"]))
                 rc.drop_missing_bindings(DATA_DIR, slots)
             if isinstance(payload.get("model_reasoning_efforts"), dict):
                 raccoon_settings.set_model_reasoning_efforts(
@@ -1418,6 +1628,21 @@ def main(argv=None):
         log("警告：未设置 API Key，/v1/* 免鉴权（公网部署请设 RACCOON_API_KEY）")
     if not ADMIN_PASSWORD:
         log("提示：未设置管理口令，管理面仅本机(环回)可访问")
+
+    if _allow_insecure():
+        log("!! 警告：RACCOON_ALLOW_INSECURE=1 已关闭 fail-closed 保护"
+            "（启动自检 / 环回免鉴权 / 管理面 CSRF 校验），仅供排障，线上请勿开启")
+    else:
+        loopback = HOST in ("127.0.0.1", "::1", "localhost") or HOST.startswith("127.")
+        missing = [name for name, val in (("RACCOON_API_KEY", API_KEY),
+                                         ("RACCOON_ADMIN_PASSWORD", ADMIN_PASSWORD))
+                   if not val]
+        if missing and not loopback:
+            log("拒绝启动：监听非回环地址 %s，但未设置 %s。"
+                "暴露到网络时不能免鉴权——请补齐环境变量，或改回 --host 127.0.0.1；"
+                "确实需要裸奔时设 RACCOON_ALLOW_INSECURE=1。"
+                % (HOST, "、".join(missing)))
+            return 2
 
     scheduler = None
     if not args.no_scheduler:

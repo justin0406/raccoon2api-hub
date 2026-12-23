@@ -4423,6 +4423,10 @@ def _conversation_session_id(uid, body):
 
     官方桌面端（niyou #171 / 601d870）的 chat 指纹要求这一形状；账号轮询/
     会话亲和仍由 session_key 与 pool.bind_session 单独决定，不绑死同一账号。
+
+    key 只留 uid + 首条 user 消息的 SHA-256 前 32 位：首条消息带 base64 图片
+    （上限 16MB）或大 system prompt 时，完整 JSON 当 key 会让 256 条映射常驻
+    数百 MB，把 407MB 的机器直接撑爆。value 形状不变（仍是 sess-0-<8hex>）。
     """
     first_user = None
     try:
@@ -4432,7 +4436,7 @@ def _conversation_session_id(uid, body):
                 break
     except Exception:
         first_user = None
-    key = "%s|%s" % (uid, first_user or "default")
+    key = "%s|%s" % (uid, hashlib.sha256((first_user or "default").encode()).hexdigest()[:32])
     now = time.time()
     with _SESSION_IDS_LOCK:
         entry = _SESSION_IDS.get(key)

@@ -100,11 +100,19 @@ def stop_gateway(httpd):
 
 
 def call(base, method, path, body=None, headers=None, raw=None,
-         content_type="application/json", timeout=30):
-    """发一个请求，返回 (status, headers, body_bytes)。"""
+         content_type="application/json", timeout=30, admin_csrf=True):
+    """发一个请求，返回 (status, headers, body_bytes)。
+
+    管理面写操作默认带上 `Content-Type: application/json` + `X-Raccoon-Admin`
+    （网关的 CSRF 闸门要求）；要测「缺头 / 非 JSON」的拒绝路径时传 admin_csrf=False。
+    """
     url = base + path
     data = None
     hdrs = dict(headers or {})
+    if admin_csrf and method == "POST" and path.startswith("/admin/"):
+        hdrs.setdefault("X-Raccoon-Admin", "1")
+        if raw is None:
+            hdrs.setdefault("Content-Type", "application/json")
     if raw is not None:
         data = raw
         hdrs.setdefault("Content-Type", content_type)

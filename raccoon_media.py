@@ -17,15 +17,17 @@
 """
 
 import base64
+import http.client
 import ipaddress
 import socket
-import urllib.error
 import urllib.parse
-import urllib.request
 
 MAX_INPUT_IMAGE_BYTES = 8 * 1024 * 1024
 INPUT_IMAGE_TIMEOUT_SECONDS = 30
 _INPUT_READ_CEILING = MAX_INPUT_IMAGE_BYTES + 1024
+
+# CGNAT（运营商级 NAT）不是公网可达地址，ipaddress 默认不当它是 private
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 _MIME_BY_EXTENSION = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -44,13 +46,25 @@ def is_public_ip(text):
         address = ipaddress.ip_address(str(text).split("%")[0])
     except ValueError:
         return False
+    # IPv4-mapped / 6to4：先还原成内嵌的 IPv4 再判，否则 ::ffff:100.64.0.1 会漏过去
+    for attr in ("ipv4_mapped", "sixtofour"):
+        inner = getattr(address, attr, None)
+        if inner is not None:
+            address = inner
+            break
+    if address.version == 4 and address in _CGNAT_NET:
+        return False
     return not (address.is_private or address.is_loopback or address.is_link_local
                 or address.is_reserved or address.is_multicast
                 or address.is_unspecified)
 
 
-def assert_public_url(url, label="输入图"):
-    """校验 http(s) URL 指向公网地址；不合法直接抛 RaccoonBadRequest。"""
+def _validated_target(url, label="输入图"):
+    """解析并校验目标；返回 (parsed, port, 已校验的 IP)。
+
+    返回的 IP 就是随后建连用的地址：校验与下载必须是同一次 DNS 解析，
+    否则短 TTL 的 DNS rebinding（第一次公网、第二次 127.0.0.1）能把校验绕过去。
+    """
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https"):
         raise _bad_request(
@@ -66,23 +80,41 @@ def assert_public_url(url, label="输入图"):
         raise _bad_request("%s URL 解析失败（%s）：%s" % (label, host, exc))
     if not infos:
         raise _bad_request("%s URL 解析不到地址：%s" % (label, host))
-    for info in infos:
-        address = info[4][0]
+    addresses = [info[4][0] for info in infos]
+    for address in addresses:
         if not is_public_ip(address):
             raise _bad_request(
                 "%s URL 指向非公网地址 %s，已拒绝（防 SSRF）：%s"
                 % (label, address, url))
+    return parsed, port, addresses[0]
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """禁掉 3xx 跟随。"""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+def assert_public_url(url, label="输入图"):
+    """校验 http(s) URL 指向公网地址；不合法直接抛 RaccoonBadRequest。"""
+    _validated_target(url, label)
 
 
-def _no_redirect_opener():
-    return urllib.request.build_opener(_NoRedirect)
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """连到已校验的 IP，不再做第二次 DNS 解析（防 DNS rebinding）。"""
+
+    def __init__(self, host, port, connect_ip, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._connect_ip = connect_ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._connect_ip, self.port), self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """同上；TLS 仍按主机名做 SNI 与证书校验，只是 TCP 连到钉住的 IP。"""
+
+    def __init__(self, host, port, connect_ip, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._connect_ip = connect_ip
+
+    def connect(self):
+        sock = socket.create_connection((self._connect_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 def sniff_image_mime(data, fallback="image/png"):
@@ -128,37 +160,48 @@ def decoded_base64_length(text):
 
 
 def _read_input_image(url, timeout=INPUT_IMAGE_TIMEOUT_SECONDS):
-    assert_public_url(url)
-    request = urllib.request.Request(url, method="GET")
+    parsed, port, addr = _validated_target(url)
+    host = parsed.hostname
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    if parsed.scheme == "https":
+        conn = _PinnedHTTPSConnection(host, port, addr, timeout)
+    else:
+        conn = _PinnedHTTPConnection(host, port, addr, timeout)
     try:
-        with _no_redirect_opener().open(request, timeout=timeout) as response:
-            status = getattr(response, "status", 200)
-            if status >= 300:
-                raise _bad_request(
-                    "输入图 URL 返回了重定向或错误（HTTP %d），已拒绝跟随：%s"
-                    % (status, url))
-            declared = response.headers.get("Content-Length")
-            if declared is not None:
-                try:
-                    if int(declared) > _INPUT_READ_CEILING:
-                        raise _bad_request(
-                            "输入图 %.1f MB，超过 %.0f MB 上限"
-                            % (int(declared) / 1048576.0,
-                               MAX_INPUT_IMAGE_BYTES / 1048576.0))
-                except ValueError:
-                    pass
-            data = response.read(_INPUT_READ_CEILING + 1)
-            content_type = response.headers.get("Content-Type")
-    except urllib.error.HTTPError as exc:
-        if 300 <= exc.code < 400:
+        # http.client 天然不跟随 3xx；Host 头由它按 host[:port] 自动补
+        conn.request("GET", path, headers={"Accept": "image/*,*/*",
+                                          "Connection": "close"})
+        response = conn.getresponse()
+        status = response.status
+        if 300 <= status < 400:
             raise _bad_request("输入图 URL 返回重定向（HTTP %d），已拒绝跟随：%s"
-                               % (exc.code, url))
-        raise _bad_request("下载输入图失败（HTTP %d）：%s" % (exc.code, url))
+                               % (status, url))
+        if status >= 400:
+            raise _bad_request("下载输入图失败（HTTP %d）：%s" % (status, url))
+        declared = response.getheader("Content-Length")
+        if declared is not None:
+            try:
+                if int(declared) > _INPUT_READ_CEILING:
+                    raise _bad_request(
+                        "输入图 %.1f MB，超过 %.0f MB 上限"
+                        % (int(declared) / 1048576.0,
+                           MAX_INPUT_IMAGE_BYTES / 1048576.0))
+            except ValueError:
+                pass
+        data = response.read(_INPUT_READ_CEILING + 1)
+        content_type = response.getheader("Content-Type")
     except Exception as exc:
         import raccoon_client
         if isinstance(exc, raccoon_client.RaccoonBadRequest):
             raise
         raise _bad_request("下载输入图失败：%s" % (exc,))
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
     return data, content_type
 
 

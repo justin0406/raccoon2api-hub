@@ -5,12 +5,19 @@ services:
     container_name: raccoon2api-hub
     restart: unless-stopped
     ports:
-      - "8788:8788"
+      # 只绑环回：要对外提供服务请放在反代（Caddy/Nginx）后面
+      - "127.0.0.1:8788:8788"
     environment:
-      RACCOON_API_KEY: "${RACCOON_API_KEY:-}"
-      RACCOON_ADMIN_PASSWORD: "${RACCOON_ADMIN_PASSWORD:-}"
+      # 不给空默认：漏配就直接启动失败，而不是把 /v1/* 和管理面一起裸奔
+      RACCOON_API_KEY: "${RACCOON_API_KEY:?required}"
+      RACCOON_ADMIN_PASSWORD: "${RACCOON_ADMIN_PASSWORD:?required}"
       RACCOON_DATA_DIR: /data
       RACCOON_HOST: 0.0.0.0
       RACCOON_PORT: "8788"
     volumes:
       - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1787,3 +1787,337 @@ class UpstreamSignalsAndHeadersTest(unittest.TestCase):
         h = rc._auth_headers(self._acct(client_device_id="dev-rac-001"), {})
         self.assertEqual(h.get("X-Client-Device-ID"), "dev-rac-001")
         self.assertNotIn("X-Client-Device-ID", rc._auth_headers(self._acct(), {}))
+
+
+# ---------------------------------------------------------------------------
+# P0 回归：流式终止帧 / tool_call 分片 / 保活帧 / 会话 key / SSRF / 设置权限
+# ---------------------------------------------------------------------------
+
+
+class AnthropicToolCallFragmentTest(unittest.TestCase):
+    """P0-2：同一 tool_call 的第二个参数分片必须先有 content_block_start。"""
+
+    @staticmethod
+    def _frame(delta, finish=None):
+        return ("data: " + json.dumps(
+            {"id": "1", "choices": [{"index": 0, "delta": delta,
+                                     "finish_reason": finish}]},
+            ensure_ascii=False) + "\n\n").encode("utf-8")
+
+    def _events(self, frames):
+        out = b"".join(ra.translate_stream(frames, model="m", message_id="msg_x"))
+        return [e for e in H.sse_frames(out) if isinstance(e, dict)]
+
+    def _assert_blocks_well_formed(self, events):
+        open_index = None
+        for event in events:
+            kind = event.get("type")
+            if kind == "content_block_start":
+                self.assertIsNone(open_index, "块还开着就又 start：%r" % event)
+                open_index = event["index"]
+            elif kind == "content_block_delta":
+                self.assertEqual(open_index, event["index"],
+                                 "delta 落在未打开的块上：%r" % event)
+            elif kind == "content_block_stop":
+                self.assertEqual(open_index, event["index"], "stop 块不匹配：%r" % event)
+                open_index = None
+        self.assertIsNone(open_index, "流结束时还有块没关")
+
+    def test_second_fragment_keeps_same_block_open(self):
+        frames = [
+            self._frame({"tool_calls": [{"index": 0, "id": "c1", "function": {
+                "name": "f", "arguments": "{\"a\":"}}]}),
+            self._frame({"tool_calls": [{"index": 0, "function": {
+                "arguments": "1}"}}]}),
+            self._frame({}, finish="tool_calls"),
+            b"data: [DONE]\n\n",
+        ]
+        events = self._events(frames)
+        self._assert_blocks_well_formed(events)
+        blocks = [(e["type"], e["index"]) for e in events
+                  if e["type"] in ("content_block_start", "content_block_delta",
+                                   "content_block_stop")]
+        self.assertEqual(blocks, [("content_block_start", 0),
+                                  ("content_block_delta", 0),
+                                  ("content_block_delta", 0),
+                                  ("content_block_stop", 0)])
+        args = "".join(e["delta"]["partial_json"] for e in events
+                       if e["type"] == "content_block_delta")
+        self.assertEqual(args, '{"a":1}')
+
+    def test_interleaved_fragment_reopens_same_slot(self):
+        frames = [
+            self._frame({"tool_calls": [{"index": 0, "id": "c1", "function": {
+                "name": "f", "arguments": "{\"a\":"}}]}),
+            self._frame({"content": "顺口说一句"}),
+            self._frame({"tool_calls": [{"index": 0, "function": {
+                "arguments": "1}"}}]}),
+            self._frame({}, finish="tool_calls"),
+        ]
+        events = self._events(frames)
+        self._assert_blocks_well_formed(events)
+        tool_starts = [e for e in events
+                       if e["type"] == "content_block_start"
+                       and e["content_block"]["type"] == "tool_use"]
+        self.assertEqual(len(tool_starts), 2, "交错后必须补一个同 slot 的 start")
+        self.assertEqual(tool_starts[0]["index"], tool_starts[1]["index"])
+        self.assertEqual(tool_starts[1]["content_block"]["id"], "c1")
+        self.assertEqual(tool_starts[1]["content_block"]["name"], "f")
+
+
+class AnthropicStreamPlumbingTest(unittest.TestCase):
+    """P0-3：保活注释帧原样透传；终止帧可扣住以便抬额度重试后续接同一段消息。"""
+
+    def test_keepalive_frames_pass_through(self):
+        frames = [
+            b": keep-alive\n\n",
+            ('data: {"id":"1","choices":[{"index":0,"delta":{"content":"你"},'
+             '"finish_reason":null}]}\n\n').encode("utf-8"),
+            b": keep-alive\n\n",
+            b"data: [DONE]\n\n",
+        ]
+        out = b"".join(ra.translate_stream(frames, model="m"))
+        self.assertEqual(out.count(b": keep-alive"), 2)
+        self.assertEqual(H.anthropic_text(H.sse_frames(out)), "你")
+
+    def test_hold_tail_then_continue_same_message(self):
+        first = [
+            ('data: {"id":"1","choices":[{"index":0,"delta":'
+             '{"reasoning_content":"想"},"finish_reason":"length"}]}\n\n').encode("utf-8"),
+            b"data: [DONE]\n\n",
+        ]
+        hold = {}
+        out = b"".join(ra.translate_stream(first, model="m", hold=hold))
+        self.assertNotIn(b"message_stop", out)
+        self.assertNotIn(b"message_delta", out)
+        self.assertEqual(len(hold["tail"]), 2)
+        self.assertEqual(hold["next_index"], 1)
+        retry = [
+            ('data: {"id":"1","choices":[{"index":0,"delta":{"content":"答案"},'
+             '"finish_reason":"stop"}]}\n\n').encode("utf-8"),
+            b"data: [DONE]\n\n",
+        ]
+        out2 = b"".join(ra.translate_stream(retry, model="m",
+                                            continue_index=hold["next_index"]))
+        self.assertNotIn(b"message_start", out2)
+        self.assertIn(b"message_stop", out2)
+        events = [e for e in H.sse_frames(out + out2) if isinstance(e, dict)]
+        types = [e["type"] for e in events]
+        self.assertEqual(types.count("message_start"), 1)
+        self.assertEqual(types.count("message_stop"), 1)
+        starts = [e["index"] for e in events if e["type"] == "content_block_start"]
+        self.assertEqual(starts, [0, 1])
+
+
+class SessionIdKeyTest(unittest.TestCase):
+    """P0-4：会话映射的 key 不能是整条首条消息（MB 级 × 256 条会 OOM）。"""
+
+    def setUp(self):
+        rc._SESSION_IDS.clear()
+
+    def test_key_is_hashed_and_bounded(self):
+        blob = "A" * (2 * 1024 * 1024)
+        body = {"messages": [{"role": "user", "content": [
+            {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64," + blob}}]}]}
+        sid = rc._conversation_session_id("10086", body)
+        self.assertRegex(sid, r"^sess-0-[0-9a-f]{8}$")
+        (key,) = list(rc._SESSION_IDS)
+        self.assertTrue(key.startswith("10086|"))
+        self.assertLess(len(key), 128)
+        self.assertEqual(sid, rc._conversation_session_id("10086", body))
+        other = rc._conversation_session_id(
+            "10086", {"messages": [{"role": "user", "content": "别的会话"}]})
+        self.assertNotEqual(sid, other)
+
+
+class MediaSsrfTest(unittest.TestCase):
+    """P0-7：SSRF 判定表 + 钉住已校验 IP 下载（不再二次解析）。"""
+
+    def test_is_public_ip_table(self):
+        import raccoon_media
+        cases = [
+            ("127.0.0.1", False), ("10.0.0.1", False), ("172.16.0.1", False),
+            ("192.168.1.1", False), ("169.254.169.254", False),
+            ("100.64.0.1", False), ("100.127.255.255", False),
+            ("::1", False), ("::ffff:127.0.0.1", False),
+            ("::ffff:100.64.0.1", False), ("fe80::1", False),
+            ("2002:7f00:1::1", False),
+            ("8.8.8.8", True), ("1.1.1.1", True), ("2606:4700::1111", True),
+        ]
+        for text, expected in cases:
+            self.assertEqual(raccoon_media.is_public_ip(text), expected, text)
+
+    def test_non_public_and_non_http_urls_rejected(self):
+        import raccoon_media
+        for url in ("http://127.0.0.1:8788/admin/state",
+                    "http://169.254.169.254/latest/meta-data/",
+                    "http://100.64.0.1/x.png",
+                    "file:///etc/passwd"):
+            with self.assertRaises(rc.RaccoonBadRequest, msg=url):
+                raccoon_media.assert_public_url(url)
+
+    def _serve(self, responder):
+        import http.server
+        import threading
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                responder(self)
+
+            def log_message(self, *args):
+                pass
+
+        class _Server(http.server.ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                pass  # 客户端提前断开（体积上限用例）是预期行为，别刷栈
+
+        srv = _Server(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def _pinned(self, port):
+        import urllib.parse
+        from unittest import mock
+
+        import raccoon_media
+        return mock.patch.object(
+            raccoon_media, "_validated_target",
+            lambda url, label="输入图": (urllib.parse.urlsplit(url), port, "127.0.0.1"))
+
+    def test_redirect_is_not_followed(self):
+        import raccoon_media
+
+        def responder(handler):
+            handler.send_response(302)
+            handler.send_header("Location", "http://127.0.0.1:8788/admin/state")
+            handler.end_headers()
+
+        port = self._serve(responder)
+        with self._pinned(port):
+            with self.assertRaises(rc.RaccoonBadRequest) as ctx:
+                raccoon_media.resolve_input_image("http://evil.example/x.png")
+        self.assertIn("重定向", str(ctx.exception))
+
+    def test_size_cap_enforced(self):
+        import raccoon_media
+        payload = b"\x89PNG" + b"0" * (raccoon_media.MAX_INPUT_IMAGE_BYTES + 4096)
+
+        def responder(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "image/png")
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+
+        port = self._serve(responder)
+        with self._pinned(port):
+            with self.assertRaises(rc.RaccoonBadRequest) as ctx:
+                raccoon_media.resolve_input_image("http://evil.example/big.png")
+        self.assertIn("上限", str(ctx.exception))
+
+    def test_download_dials_validated_ip_not_hostname(self):
+        import raccoon_media
+        seen = {}
+        body = b"\x89PNG\r\n\x1a\n" + b"1" * 32
+
+        def responder(handler):
+            seen["host"] = handler.headers.get("Host")
+            seen["path"] = handler.path
+            handler.send_response(200)
+            handler.send_header("Content-Type", "image/png")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+
+        port = self._serve(responder)
+        with self._pinned(port):
+            out = raccoon_media.resolve_input_image("http://evil.example/pin.png?x=1")
+        # evil.example 根本解析不了：能下到图说明连的是钉住的 IP，没有二次解析
+        self.assertTrue(out.startswith("data:image/png;base64,"))
+        self.assertEqual(seen["host"].split(":")[0], "evil.example")
+        self.assertEqual(seen["path"], "/pin.png?x=1")
+
+
+class SettingsPermissionTest(unittest.TestCase):
+    """P0-8：settings.json 含代理口令，必须 0600 落盘；对外只回脱敏地址。"""
+
+    def test_save_creates_0600_even_when_tmp_is_loose(self):
+        import stat
+        tmp = H.new_data_dir("raccoon-settings-")
+        path = raccoon_settings.save(tmp.name, {"proxy_slots": [{"url": "http://u:p@h:1"}]})
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        os.chmod(path + ".tmp", 0o644)
+        path = raccoon_settings.save(tmp.name, {"proxy_slots": []})
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_mask_proxy_url(self):
+        self.assertEqual(raccoon_settings.mask_proxy_url("http://u:p@h:8080"),
+                         "http://u:***@h:8080")
+        self.assertEqual(raccoon_settings.mask_proxy_url("socks5://h:1080"),
+                         "socks5://h:1080")
+        self.assertEqual(raccoon_settings.mask_proxy_url("http://u@h:1"),
+                         "http://u@h:1")
+        self.assertNotIn("secret",
+                         raccoon_settings.mask_proxy_url("http://u:secret@h:8080"))
+
+
+class _StopMain(Exception):
+    pass
+
+
+class _StubHTTPServer(object):
+    def __init__(self, addr, handler):
+        self.server_address = addr
+
+    def serve_forever(self):
+        raise _StopMain()
+
+    def server_close(self):
+        pass
+
+
+class MainFailFastTest(unittest.TestCase):
+    """P0-6：监听非回环且缺凭据时拒绝启动；回环与逃生开关保持旧行为。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-main-")
+        self._saved = (gw.HOST, gw.PORT, gw.API_KEY, gw.ADMIN_PASSWORD, gw.DATA_DIR,
+                       os.environ.get("RACCOON_DATA_DIR"),
+                       os.environ.get("RACCOON_ALLOW_INSECURE"))
+
+    def tearDown(self):
+        (gw.HOST, gw.PORT, gw.API_KEY, gw.ADMIN_PASSWORD, gw.DATA_DIR,
+         data_dir, insecure) = self._saved
+        for key, val in (("RACCOON_DATA_DIR", data_dir),
+                         ("RACCOON_ALLOW_INSECURE", insecure)):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+
+    def _run(self, host, insecure=None):
+        from unittest import mock
+        if insecure is None:
+            os.environ.pop("RACCOON_ALLOW_INSECURE", None)
+        else:
+            os.environ["RACCOON_ALLOW_INSECURE"] = insecure
+        argv = ["--host", host, "--port", "0", "--data-dir", self.tmp.name,
+                "--api-key", "", "--admin-password", "", "--no-scheduler"]
+        with mock.patch.object(gw, "ThreadingHTTPServer", _StubHTTPServer):
+            return gw.main(argv)
+
+    def test_refuses_non_loopback_without_credentials(self):
+        self.assertEqual(self._run("0.0.0.0"), 2)
+
+    def test_loopback_still_starts(self):
+        with self.assertRaises(_StopMain):
+            self._run("127.0.0.1")
+
+    def test_escape_hatch_allows_non_loopback(self):
+        with self.assertRaises(_StopMain):
+            self._run("0.0.0.0", insecure="1")

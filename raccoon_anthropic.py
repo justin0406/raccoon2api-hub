@@ -325,11 +325,19 @@ def _sse(event, data):
 
 
 def _iter_frames(frames):
-    """把 RaccoonStream 的字节帧拆成 OpenAI chunk dict（跳过心跳与非 data 行）。"""
+    """把 RaccoonStream 的字节帧拆成 OpenAI chunk dict。
+
+    `:` 开头的保活注释帧原样产出（bytes），交给上层透传——深度思考静默数十秒时
+    Anthropic 面不能零字节，否则 Caddy/CF/客户端会按空闲断连。非 data 行仍跳过。
+    """
     for raw in frames:
         if not raw:
             continue
-        for line in (raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode("utf-8")).split(b"\n"):
+        raw_bytes = raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode("utf-8")
+        if raw_bytes.startswith(b":"):
+            yield bytes(raw_bytes)
+            continue
+        for line in raw_bytes.split(b"\n"):
             line = line.strip()
             if not line.startswith(b"data:"):
                 continue
@@ -344,13 +352,24 @@ def _iter_frames(frames):
                 yield frame
 
 
-def translate_stream(frames, model="", message_id="msg_raccoon"):
-    """OpenAI SSE 帧 → Anthropic 事件流（bytes 生成器，保证以 message_stop 收尾）。"""
-    started = False
+def translate_stream(frames, model="", message_id="msg_raccoon", hold=None,
+                     continue_index=None):
+    """OpenAI SSE 帧 → Anthropic 事件流（bytes 生成器，保证以 message_stop 收尾）。
+
+    - `:` 开头的保活注释帧原样 yield，不翻译。
+    - `hold`：给一个 dict 时，收尾的 `message_delta` / `message_stop` 扣在
+      `hold["tail"]` 里不 yield，并把下一个块序号写进 `hold["next_index"]`。
+      网关据此先判定「正文空 + finish=length」再决定是否抬额度重试，避免像
+      OpenAI 面那样把终止帧先发给客户端。
+    - `continue_index`：非 None 表示这段消息已经开过（不再发 `message_start`），
+      块序号从这里接着排——抬额度重试要接在同一段消息后面，不能出现第二个
+      `message_start`。
+    """
+    started = continue_index is not None
     open_index = -1
     open_kind = ""
     tool_slots = {}
-    next_index = 0
+    next_index = int(continue_index or 0)
     stop_reason = ""
     usage = {"input_tokens": 0, "output_tokens": 0}
     pending_finish = ""
@@ -363,7 +382,11 @@ def translate_stream(frames, model="", message_id="msg_raccoon"):
             open_index = -1
             open_kind = ""
 
-    for frame in _iter_frames(frames):
+    for item in _iter_frames(frames):
+        if isinstance(item, (bytes, bytearray)):
+            yield bytes(item)  # 保活注释帧：原样透传
+            continue
+        frame = item
         if isinstance(frame.get("error"), dict):
             err = frame["error"]
             for _ in close_block():
@@ -437,26 +460,41 @@ def translate_stream(frames, model="", message_id="msg_raccoon"):
                     continue
                 key = int(call.get("index") or 0)
                 fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-                if key not in tool_slots:
+                slot = tool_slots.get(key)
+                if slot is None:
                     for _ in close_block():
                         yield _
                     slot_index = next_index
                     next_index += 1
-                    tool_slots[key] = slot_index
+                    slot = {"index": slot_index,
+                            "id": str(call.get("id") or "toolu_%d" % key),
+                            "name": str(fn.get("name") or "")}
+                    tool_slots[key] = slot
                     open_index = slot_index
                     open_kind = "tool_use"
                     yield _sse("content_block_start", {
                         "type": "content_block_start", "index": slot_index,
                         "content_block": {
                             "type": "tool_use",
-                            "id": str(call.get("id") or "toolu_%d" % key),
-                            "name": str(fn.get("name") or ""),
+                            "id": slot["id"],
+                            "name": slot["name"],
                             "input": {}}})
-                else:
+                elif open_index != slot["index"] or open_kind != "tool_use":
+                    # 上游把同一个 tool_call 的 arguments 拆成多帧（或与别的块交错）：
+                    # 规范要求每个 delta 之前必须先有 content_block_start，否则
+                    # Claude Code/SDK 会丢掉后半段参数，工具入参 JSON 残缺。
+                    # 只在当前打开的不是同一个 slot 时才 close，并补一个同构的 start。
                     for _ in close_block():
                         yield _
-                    open_index = tool_slots[key]
+                    open_index = slot["index"]
                     open_kind = "tool_use"
+                    yield _sse("content_block_start", {
+                        "type": "content_block_start", "index": slot["index"],
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": slot["id"],
+                            "name": slot["name"],
+                            "input": {}}})
                 args = fn.get("arguments")
                 if isinstance(args, str) and args:
                     yield _sse("content_block_delta", {
@@ -473,8 +511,15 @@ def translate_stream(frames, model="", message_id="msg_raccoon"):
                         "stop_sequence": None,
                         "usage": {"input_tokens": 0, "output_tokens": 0}}})
     stop_reason = _STOP_REASONS.get(pending_finish or "stop", "end_turn")
-    yield _sse("message_delta", {
+    tail = [_sse("message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-        "usage": {"output_tokens": usage["output_tokens"]}})
-    yield _sse("message_stop", {"type": "message_stop"})
+        "usage": {"output_tokens": usage["output_tokens"]}}),
+        _sse("message_stop", {"type": "message_stop"})]
+    if hold is not None:
+        # 终止帧先扣住：网关可能还要抬额度重试，message_stop 不能提前下发
+        hold["tail"] = tail
+        hold["next_index"] = next_index
+        return
+    for event in tail:
+        yield event

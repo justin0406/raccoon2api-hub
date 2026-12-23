@@ -105,7 +105,11 @@ def load(accounts_dir_):
 
 
 def save(accounts_dir_, data):
-    """原子写，崩溃不会留下半截文件；原文件损坏时拒绝覆盖并留 `.bak`。"""
+    """原子写，崩溃不会留下半截文件；原文件损坏时拒绝覆盖并留 `.bak`。
+
+    settings.json 里可能有代理口令（含 user:pass 的 URL），所以临时文件按 0600
+    创建再原子替换：既不出现「先 0644 再 chmod」的窗口，也不会被同机其他用户读走。
+    """
     with _LOCK:
         os.makedirs(accounts_dir_, exist_ok=True)
         path = settings_path(accounts_dir_)
@@ -120,8 +124,15 @@ def save(accounts_dir_, data):
             except OSError:
                 pass
         tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)  # 复用已存在的 .tmp（可能是旧 0644）时也强制 0600
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
         # 写完主动失效：不依赖 mtime 精度（FAT 只有 2s）
         _LOAD_CACHE.pop(path, None)
@@ -317,6 +328,31 @@ def normalize_proxy_url(url):
         host, port, user, password = parts[0], parts[1], parts[2], parts[3]
         return "%s://%s:%s@%s:%s" % (scheme, user, password, host, port)
     return "%s://%s" % (scheme, raw)
+
+
+PROXY_MASK = "***"
+
+
+def mask_proxy_url(url):
+    """给浏览器看的代理地址：有 userinfo 时把口令换成 `***`。
+
+    `/admin/state` 不能再把完整代理 URL（含 user:pass）回传给面板；面板只有在
+    用户重新输入完整地址时才会提交明文（见网关 `_merge_masked_slots`）。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    scheme, sep, rest = raw.partition("://")
+    if not sep:
+        scheme, rest = "", raw
+    userinfo, at, hostpart = rest.rpartition("@")
+    if not at:
+        return raw
+    user, colon, _password = userinfo.partition(":")
+    if not colon:
+        return "%s://%s@%s" % (scheme, user, hostpart) if sep else "%s@%s" % (user, hostpart)
+    masked = "%s:%s@%s" % (user, PROXY_MASK, hostpart)
+    return ("%s://%s" % (scheme, masked)) if sep else masked
 
 
 def _next_slot_id(existing):

@@ -1000,3 +1000,173 @@ class HourlyBudgetGatewayTest(GatewayBase):
         self.assertEqual(status, 429)
         self.assertIn("hourly_limit=1", json.dumps(data, ensure_ascii=False))
         self.assertEqual(len(self.chat_requests()), before)
+
+
+class StreamTerminatorTest(GatewayBase):
+    """P0-1：终止帧必须扣到最后发，抬额度重试的正文不能被 [DONE] 截掉。"""
+
+    def test_single_done_after_escalated_content(self):
+        self.state.empty_length_once = True
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        self.assertEqual(raw.count(b"data: [DONE]"), 1, "整段响应只能有一个终止帧")
+        self.assertTrue(raw.rstrip().endswith(b"data: [DONE]"))
+        self.assertLess(raw.index(self.state.chat_text.encode("utf-8")),
+                        raw.index(b"data: [DONE]"),
+                        "重试正文必须出现在 [DONE] 之前")
+        self.assertEqual(H.stream_text(H.sse_frames(raw)), self.state.chat_text)
+
+    def test_normal_stream_ends_with_single_done(self):
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True))
+        self.assertEqual(status, 200)
+        self.assertEqual(raw.count(b"data: [DONE]"), 1)
+        self.assertEqual(H.sse_frames(raw)[-1], "[DONE]")
+
+
+class AnthropicStreamHardeningTest(GatewayBase):
+    """P0-3：Anthropic 面也要 loop guard / 正文超时重开 / 抬额度 / 保活帧透传。"""
+
+    def body(self, stream=True, **over):
+        payload = {"model": "raccoon-8c4485", "max_tokens": 128,
+                   "messages": [{"role": "user", "content": "你好"}],
+                   "stream": stream}
+        payload.update(over)
+        return payload
+
+    def _frames(self, raw):
+        return [f for f in H.sse_frames(raw) if isinstance(f, dict)]
+
+    def test_keepalive_frames_reach_anthropic_client(self):
+        H.enable(self.data_dir, stream_heartbeat_seconds=0.3)
+        rc.invalidate_pool()
+        self.state.silence_after_first = 1.2
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
+        self.assertEqual(status, 200)
+        comments = [line for line in raw.split(b"\n") if line.startswith(b":")]
+        self.assertGreaterEqual(len(comments), 1, "静默期 Anthropic 面也要有保活帧")
+        frames = self._frames(raw)
+        self.assertEqual(frames[-1]["type"], "message_stop")
+        self.assertEqual(H.anthropic_text(frames), self.state.chat_text)
+
+    def test_escalation_continues_same_message(self):
+        self.state.empty_length_once = True
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
+        self.assertEqual(status, 200)
+        frames = self._frames(raw)
+        types = [f["type"] for f in frames]
+        self.assertEqual(types.count("message_start"), 1, "重试不能重发 message_start")
+        self.assertEqual(types.count("message_stop"), 1)
+        self.assertEqual(types[-1], "message_stop")
+        self.assertEqual(H.anthropic_text(frames), self.state.chat_text)
+        starts = [f["index"] for f in frames if f["type"] == "content_block_start"]
+        self.assertEqual(len(starts), len(set(starts)), "块序号不能重复")
+        self.assertEqual(int(self.state.last_body["max_tokens"]), rc.ESCALATED_MAX_TOKENS)
+
+    def test_loop_guard_aborts_anthropic_stream(self):
+        self.state.chat_text = "这是一行足够长的重复内容用于触发复读守卫\n" * 12
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
+        self.assertEqual(status, 200)
+        frames = self._frames(raw)
+        errors = [f for f in frames if f["type"] == "error"]
+        self.assertTrue(errors, "复读必须在 Anthropic 面被中止")
+        self.assertIn("复读", errors[0]["error"]["message"])
+        self.assertEqual(frames[-1]["type"], "message_stop")
+
+    def test_body_timeout_reopens_before_first_event(self):
+        H.enable(self.data_dir, body_timeout_seconds=0.4, stream_heartbeat_seconds=0)
+        rc.invalidate_pool()
+        self.state.stall_before_first = 1.0
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
+        self.assertEqual(status, 200)
+        frames = self._frames(raw)
+        self.assertEqual(H.anthropic_text(frames), self.state.chat_text)
+        self.assertEqual(len(self.chat_requests()), 2, "首帧超时后应重开一次")
+
+
+class AdminHardeningTest(GatewayBase):
+    """P0-5：带代理转发头就不认环回；管理面写操作要 JSON + 自定义头。"""
+
+    def test_proxy_headers_disable_loopback_bypass(self):
+        for header in ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP"):
+            status, _h, _data = H.call_json(self.base, "GET", "/admin/state",
+                                            headers={header: "1.2.3.4"})
+            self.assertEqual(status, 401, header)
+        status, _h, _data = H.call_json(self.base, "GET", "/admin/state")
+        self.assertEqual(status, 200, "纯本机直连仍放行")
+
+    def test_admin_login_rejects_proxied_loopback(self):
+        status, _h, _data = H.call_json(self.base, "POST", "/admin/login", body={},
+                                        headers={"X-Forwarded-For": "1.2.3.4"})
+        self.assertEqual(status, 403)
+
+    def test_write_rejects_non_json_content_type(self):
+        status, _h, _raw = H.call(self.base, "POST", "/admin/accounts/delete",
+                                  raw=b'{"uid":"10086"}', content_type="text/plain",
+                                  admin_csrf=False)
+        self.assertEqual(status, 415)
+        status, _h, data = H.call_json(self.base, "GET", "/admin/accounts")
+        self.assertEqual(len(data["accounts"]), 1, "跨站表单不得删号")
+
+    def test_write_rejects_missing_custom_header(self):
+        status, _h, _raw = H.call_json(self.base, "POST", "/admin/accounts/delete",
+                                       body={"uid": "10086"}, admin_csrf=False)
+        self.assertEqual(status, 403)
+        status, _h, data = H.call_json(self.base, "GET", "/admin/accounts")
+        self.assertEqual(len(data["accounts"]), 1)
+
+    def test_write_with_header_succeeds(self):
+        status, _h, _data = H.call_json(self.base, "POST", "/admin/accounts/note",
+                                        body={"uid": "10086", "note": "ok"})
+        self.assertEqual(status, 200)
+
+    def test_escape_hatch_restores_old_behavior(self):
+        os.environ["RACCOON_ALLOW_INSECURE"] = "1"
+        self.addCleanup(os.environ.pop, "RACCOON_ALLOW_INSECURE", None)
+        status, _h, _data = H.call_json(self.base, "GET", "/admin/state",
+                                        headers={"X-Forwarded-For": "1.2.3.4"})
+        self.assertEqual(status, 200)
+        status, _h, _data = H.call_json(self.base, "POST", "/admin/accounts/note",
+                                        body={"uid": "10086", "note": "x"},
+                                        admin_csrf=False)
+        self.assertEqual(status, 200)
+
+
+class AdminProxyMaskingTest(GatewayBase):
+    """P0-8：/admin/state 不回明文代理口令；回填脱敏地址不覆盖落盘明文。"""
+
+    def test_state_masks_and_round_trip_preserves_plaintext(self):
+        raccoon_settings.set_proxy_slots(self.data_dir, [
+            {"url": "http://user:secret@proxy.example:8080", "name": "出口"}])
+        status, _h, data = H.call_json(self.base, "GET", "/admin/state")
+        self.assertEqual(status, 200)
+        slot = data["proxy_slots"][0]
+        self.assertEqual(slot["url"], "http://user:***@proxy.example:8080")
+        self.assertNotIn("secret", json.dumps(data, ensure_ascii=False))
+
+        status, _h, _data = H.call_json(self.base, "POST", "/admin/settings",
+                                        body={"proxy_slots": [slot]})
+        self.assertEqual(status, 200)
+        self.assertEqual(raccoon_settings.proxy_slots(self.data_dir)[0]["url"],
+                         "http://user:secret@proxy.example:8080",
+                         "面板原样回填脱敏地址时不得覆盖落盘明文")
+
+        status, _h, _data = H.call_json(
+            self.base, "POST", "/admin/settings",
+            body={"proxy_slots": [dict(slot, url="http://user:new@proxy.example:8080")]})
+        self.assertEqual(status, 200)
+        self.assertEqual(raccoon_settings.proxy_slots(self.data_dir)[0]["url"],
+                         "http://user:new@proxy.example:8080",
+                         "用户重新输入完整地址时必须覆盖")
+
+    def test_edited_but_still_masked_url_is_rejected(self):
+        raccoon_settings.set_proxy_slots(self.data_dir, [
+            {"url": "http://user:secret@proxy.example:8080"}])
+        status, _h, _data = H.call_json(
+            self.base, "POST", "/admin/settings",
+            body={"proxy_slots": [{"id": "slot-1",
+                                   "url": "http://user:***@other.example:8080"}]})
+        self.assertEqual(status, 400, "改了地址却留着脱敏口令必须报错，不能静默丢弃")
+        self.assertEqual(raccoon_settings.proxy_slots(self.data_dir)[0]["url"],
+                         "http://user:secret@proxy.example:8080")
