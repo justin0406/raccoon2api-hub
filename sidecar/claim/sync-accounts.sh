@@ -6,6 +6,8 @@
 #
 # 失败时在远端账号目录留一个 `.sync-failed` 标记：侧车看到就延后本轮定时任务，
 # 而不是拿旧凭据把当天的槽位消耗掉（一次同步失败 = 当天全部账号漏领且无告警）。
+# 部署（2026-12-23 升级）：把本文件放到 aliyun-hk 的
+# /root/raccoon2api/sync-claim-accounts.sh（chmod 0755）；旧版不会写 .sync-failed。
 set -eu
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH

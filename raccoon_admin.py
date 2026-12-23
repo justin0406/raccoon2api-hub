@@ -1,0 +1,325 @@
+# -*- coding: utf-8 -*-
+"""概览、健康检查与管理操作。
+
+从 ``raccoon_client.py`` 的原有 ``# ----`` 分节机械搬移而来；行为与拆分前逐字等价。
+跨模块的模块级名字在运行时经门面代理（``raccoon_base._facade``）读取，
+保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
+"""
+
+import random
+import time
+import raccoon_settings
+
+from raccoon_base import _facade as _api
+
+
+# ---------------------------------------------------------------------------
+# 概览、健康检查与管理操作
+# ---------------------------------------------------------------------------
+
+def overview(config, force=False):
+    pool = _api.pool_for(config["accounts_dir"])
+    stats = pool.stats()
+    credit_remain = 0.0
+    for acct in pool.accounts:
+        c = acct.auth.get("credit")
+        if c is not None:
+            try:
+                credit_remain += float(c)
+            except (TypeError, ValueError):
+                pass
+    stats["credits"] = round(credit_remain, 2)
+    accounts = pool.list()
+    models = []
+    seen = set()
+    for acct in pool.accounts:
+        for item in acct.models or ():
+            mid = str(item.get("id") or "")
+            if mid and mid.lower() not in seen:
+                seen.add(mid.lower())
+                models.append({"id": mid, "name": item.get("name") or mid})
+    if not models:
+        models = [{"id": mid, "name": mid} for mid in _api.SEED_MODELS]
+    return {
+        "service": "raccoon",
+        "region": "cn",
+        "online": bool(config.get("enabled")),
+        "base_url": _api.ORIGIN,
+        "stats": stats,
+        "accounts": accounts,
+        "models": models,
+    }
+
+
+def health(config, force=False):
+    now = time.time()
+    if not force and (now - _api._HEALTH_CACHE["at"]) < 5.0 and _api._HEALTH_CACHE["value"]:
+        return dict(_api._HEALTH_CACHE["value"])
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    stats = pool.stats()
+    val = {
+        "ok": bool(config.get("enabled")),
+        "configured": bool(config.get("enabled")),
+        "accounts": stats["total"],
+        "healthy": stats["healthy"],
+        "needs_relogin": stats.get("needs_relogin", 0),
+        "base_url": _api.ORIGIN,
+    }
+    _api._HEALTH_CACHE.update({"at": now, "value": val})
+    return dict(val)
+
+
+def invalidate_overview():
+    _api._HEALTH_CACHE["at"] = 0.0
+
+
+def enable(config, uid):
+    if not _api.pool_for(config["accounts_dir"], trigger_auto=False).enable(uid):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "message": "已启用 %s" % uid}
+
+
+def disable(config, uid, reason="manual disable"):
+    if not _api.pool_for(config["accounts_dir"], trigger_auto=False).disable(uid, reason):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "message": "已停用 %s" % uid}
+
+
+def remove(config, uid):
+    if not _api.pool_for(config["accounts_dir"], trigger_auto=False).remove(uid):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "deleted": True, "message": "已删除 %s" % uid}
+
+
+def clear_cooldown(config, uid):
+    if not _api.pool_for(config["accounts_dir"], trigger_auto=False).clear_cooldown(uid):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "message": "已清冷却 %s" % uid}
+
+
+def set_note(config, uid, note):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    if not pool.set_note(uid, note):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "uid": uid, "note": pool.get(uid).note}
+
+
+def set_group(config, uid, group):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    if not pool.set_group(uid, group):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "uid": uid, "group": pool.get(uid).group}
+
+
+def set_weight(config, uid, weight):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    if not pool.set_weight(uid, weight):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "uid": uid, "weight": pool.get(uid).weight}
+
+
+def set_reserve_credits(config, uid, value):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    if not pool.set_reserve_credits(uid, value):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "uid": uid, "reserve_credits": pool.get(uid).reserve_credits}
+
+
+def set_disabled_models(config, uid, models):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    if not pool.set_disabled_models(uid, models):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "uid": uid, "disabled_models": list(pool.get(uid).disabled_models)}
+
+
+def set_tasks_enabled(config, uid, enabled):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    if not pool.set_tasks_enabled(uid, enabled):
+        raise _api.RaccoonNotFound("account not found")
+    _api.invalidate_overview()
+    return {"ok": True, "uid": uid, "tasks_enabled": bool(pool.get(uid).tasks_enabled)}
+
+
+def test_account(config, uid):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    acct = pool.get(uid)
+    if acct is None:
+        raise _api.RaccoonNotFound("account not found")
+    if acct.restricted():
+        return {"ok": False, "uid": acct.uid,
+                "message": "账号风控冷却中，已暂停所有上游请求"}
+    try:
+        _api._ensure_token(acct, config)
+        _, _, _, prof = _api.get_user_info(acct, config)
+        with acct._lock:
+            if prof.get("device_state"):
+                acct.auth["device_bound"] = prof["device_state"]
+                acct.auth["device_checked_at"] = _api._beijing_iso()
+                acct.auth = _api.save_auth(pool.accounts_dir, acct.auth)
+        models = _api.ensure_models(acct, config, force=True, timeout=15.0)
+        bal = _api.fetch_balance(acct, config, timeout=15.0)
+        pool.note_success(acct, count_hourly=False)
+        _api.invalidate_overview()
+        return {
+            "ok": True,
+            "uid": acct.uid,
+            "models": len(models),
+            "credits": bal["remain"],
+            "device_bound": prof.get("device_state") or "",
+            "message": "连接正常",
+        }
+    except _api.RaccoonError as exc:
+        return {"ok": False, "uid": acct.uid, "message": str(exc)[:300]}
+
+
+def refresh_credits(config, uids=None, timeout=None):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    uid_set = _api._normalize_uids(uids)
+    refreshed = 0
+    errors = []
+    for acct in list(pool.accounts):
+        if uid_set is not None:
+            if acct.uid not in uid_set:
+                continue
+        elif acct.disabled:
+            continue
+        if acct.restricted():
+            continue
+        try:
+            _api._ensure_token(acct, config, timeout=timeout)
+            _api.fetch_balance(acct, config, timeout=float(timeout) if timeout else 15.0)
+            refreshed += 1
+        except _api.RaccoonError as exc:
+            errors.append("%s: %s" % (acct.nickname, str(exc)[:160]))
+    _api.invalidate_overview()
+    return {
+        "ok": not errors,
+        "refreshed": refreshed,
+        "errors": errors[:3],
+        "message": "已刷新 %d 个小浣熊账号积分" % refreshed,
+    }
+
+
+def keepalive(config, uids=None, timeout=None):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    uid_set = _api._normalize_uids(uids)
+    refreshed = 0
+    errors = []
+    skew = float(config.get("refresh_skew_seconds", _api.REFRESH_SKEW))
+    if uid_set is not None:
+        accounts = [
+            acct for acct in list(pool.accounts)
+            if acct.uid in uid_set and not acct.disabled
+        ]
+    else:
+        accounts = [
+            acct for acct in list(pool.accounts)
+            if not acct.disabled and getattr(acct, "tasks_enabled", True)
+        ]
+    random.shuffle(accounts)
+    attempted = 0
+    for acct in accounts:
+        if acct.restricted():
+            continue
+        needs_net = (not acct.session_capped()
+                     and acct.can_refresh()
+                     and acct.needs_refresh(skew))
+        if needs_net:
+            if attempted > 0:
+                delay = raccoon_settings.sample_checkin_delay(config["accounts_dir"])
+                if delay > 0:
+                    time.sleep(delay)
+            attempted += 1
+        try:
+            if _api._ensure_token(acct, config, force=False, timeout=timeout):
+                refreshed += 1
+        except _api.RaccoonError as exc:
+            errors.append("%s: %s" % (acct.nickname, str(exc)[:160]))
+    _api.invalidate_overview()
+    checked_total = len(accounts) if uid_set is not None else len(pool.accounts)
+    return {
+        "ok": True,
+        "refreshed": refreshed,
+        "errors": errors[:3],
+        "message": "已检查 %d 个账号，续期 %d 个" % (checked_total, refreshed),
+    }
+
+
+def set_all(config, enabled, uids=None, reason=""):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    uid_set = _api._normalize_uids(uids)
+    targets = [
+        acct for acct in list(pool.accounts)
+        if uid_set is None or acct.uid in uid_set
+    ]
+    updated = 0
+    for acct in targets:
+        if enabled:
+            if pool.enable(acct.uid):
+                updated += 1
+        else:
+            if pool.disable(acct.uid, reason=reason or "manual disable"):
+                updated += 1
+    _api.invalidate_overview()
+    return {
+        "ok": True,
+        "enabled": bool(enabled),
+        "updated": updated,
+        "total": len(targets),
+        "message": ("已启用 %d 个小浣熊账号" if enabled else "已停用 %d 个小浣熊账号") % updated,
+    }
+
+
+def apply_proxy_slots(accounts_dir, slots=None):
+    _api.pool_for(accounts_dir, trigger_auto=False).apply_proxy_slots(slots)
+
+
+def set_proxy_slot(config, uid, slot_id):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    acct = pool.get(uid)
+    if acct is None:
+        raise _api.RaccoonNotFound("account not found")
+    slot_id = str(slot_id or "").strip()
+    with acct._lock:
+        acct.proxy_slot = slot_id
+        acct.auth["proxySlot"] = slot_id
+        acct.auth = _api.save_auth(pool.accounts_dir, acct.auth)
+    pool.apply_proxy_slots()
+    _api.invalidate_overview()
+    return {
+        "ok": True,
+        "uid": acct.uid,
+        "proxy_slot": acct.proxy_slot,
+        "proxy": acct.proxy,
+        "message": "出口已更新",
+    }
+
+
+def drop_missing_bindings(accounts_dir, slots):
+    valid = {entry["id"] for entry in (slots or ())}
+    pool = _api.pool_for(accounts_dir, trigger_auto=False)
+    changed = 0
+    for acct in list(pool.accounts):
+        if acct.proxy_slot and acct.proxy_slot not in valid:
+            with acct._lock:
+                acct.proxy_slot = ""
+                acct.auth.pop("proxySlot", None)
+                acct.auth.pop("proxy_slot", None)
+                acct.auth = _api.save_auth(accounts_dir, acct.auth)
+            changed += 1
+    pool.apply_proxy_slots(slots)
+    return changed
+
+
+# ---- 自「原分节」分节迁入 ----
+_HEALTH_CACHE = {"at": 0.0, "value": {}}
+

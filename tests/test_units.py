@@ -2121,3 +2121,122 @@ class MainFailFastTest(unittest.TestCase):
     def test_escape_hatch_allows_non_loopback(self):
         with self.assertRaises(_StopMain):
             self._run("0.0.0.0", insecure="1")
+
+
+# ---------------------------------------------------------------------------
+# raccoon_client 拆分后的门面契约 / 正文 deadline / settings 唯一临时文件
+# ---------------------------------------------------------------------------
+
+class ClientSplitFacadeTest(unittest.TestCase):
+    """拆分后 raccoon_client 仍是完整门面；绑定在门面上的 monkeypatch 仍生效。"""
+
+    def test_reexports_and_identity(self):
+        import raccoon_errors
+        import raccoon_http
+        self.assertIs(rc.RaccoonError, raccoon_errors.RaccoonError)
+        self.assertIs(rc.RaccoonTimeout, raccoon_errors.RaccoonTimeout)
+        self.assertIs(rc.RaccoonContextLimit, raccoon_errors.RaccoonContextLimit)
+        for name in ("RaccoonPool", "RaccoonAccount", "pool_for", "invalidate_pool",
+                     "open_chat", "load_config", "load_auths", "RaccoonStream",
+                     "build_chat_body", "checkin", "overview", "save_auth",
+                     "desktop_import", "_opener", "_http", "_HeartbeatRaw"):
+            self.assertTrue(hasattr(rc, name), name)
+        self.assertIs(rc._opener, raccoon_http._opener)
+        self.assertEqual(len(rc.__all__), len(set(rc.__all__)))
+        self.assertIn("RaccoonPool", rc.__all__)
+        self.assertIn("open_chat", rc.__all__)
+        for name in rc.__all__:
+            self.assertTrue(hasattr(rc, name), name)
+
+    def test_errors_module_is_zero_dependency(self):
+        import ast
+        import inspect
+        import raccoon_errors
+        tree = ast.parse(inspect.getsource(raccoon_errors))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(alias.name.startswith("raccoon"), alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertFalse((node.module or "").startswith("raccoon"),
+                                 node.module)
+        for name in ("RaccoonError", "RaccoonUnavailable", "RaccoonBusy",
+                     "RaccoonAuthError", "RaccoonBadRequest", "RaccoonContextLimit",
+                     "RaccoonNotFound", "RaccoonConflict", "RaccoonUpstreamError",
+                     "RaccoonRestricted", "RaccoonRejected", "RaccoonServerError",
+                     "RaccoonTimeout"):
+            self.assertTrue(issubclass(getattr(raccoon_errors, name),
+                                       raccoon_errors.RaccoonError), name)
+
+    def test_patching_facade_reaches_submodule_calls(self):
+        from unittest import mock
+        calls = []
+
+        def fake(method, url, *a, **kw):
+            calls.append((method, url))
+            return 200, json.dumps({"code": 0, "data": {"ok": True}}).encode("utf-8")
+
+        with mock.patch.object(rc, "_http", fake):
+            out = rc._json_http("GET", "https://example.invalid/x", {})
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(calls, [("GET", "https://example.invalid/x")])
+
+
+class StreamDeadlineTest(unittest.TestCase):
+    class _Raw(object):
+        def __init__(self, lines):
+            self._lines = list(lines)
+            self.closed = False
+
+        def readline(self):
+            return self._lines.pop(0) if self._lines else b""
+
+        def close(self):
+            self.closed = True
+
+    class _Pool(object):
+        def release(self, acct):
+            pass
+
+        def note_success(self, acct, **kw):
+            pass
+
+    def test_expired_deadline_raises_raccoon_timeout_on_first_read(self):
+        stream = rc.RaccoonStream(
+            self._Raw([b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n']),
+            "m", object(), self._Pool(), deadline=time.time() - 1)
+        with self.assertRaises(rc.RaccoonTimeout):
+            list(stream)
+
+    def test_future_deadline_keeps_stream_readable(self):
+        stream = rc.RaccoonStream(
+            self._Raw([b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+                       b"data: [DONE]\n\n"]),
+            "m", object(), self._Pool(), deadline=time.time() + 30)
+        frames = list(stream)
+        self.assertTrue(any(b'"content": "hi"' in f for f in frames))
+        self.assertEqual(frames[-1], b"data: [DONE]\n\n")
+
+    def test_heartbeat_raw_expired_deadline_raises_raccoon_timeout(self):
+        raw = rc._HeartbeatRaw(self._Raw([b""]), interval=0.01,
+                               deadline=time.time() - 1)
+        try:
+            with self.assertRaises(rc.RaccoonTimeout):
+                raw.readline()
+        finally:
+            raw.close()
+
+
+class SettingsTmpNameTest(unittest.TestCase):
+    def test_save_ignores_stale_fixed_tmp_and_cleans_unique_tmp(self):
+        tmp = H.new_data_dir("raccoon-settings-")
+        path = raccoon_settings.save(tmp.name, {"a": 1})
+        stale = path + ".tmp"
+        with open(stale, "w", encoding="utf-8") as fh:
+            fh.write("stale")
+        raccoon_settings.save(tmp.name, {"a": 2})
+        with open(stale, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "stale", "固定 .tmp 不再被 save 使用")
+        leftovers = [n for n in os.listdir(tmp.name)
+                     if n.startswith("settings.json.tmp.")]
+        self.assertEqual(leftovers, [])

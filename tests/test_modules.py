@@ -815,3 +815,103 @@ class GatewayUsageTest(unittest.TestCase):
         handler.send_response = _boom
         handler._send(500, b"{}")
         handler._error(500, "boom")
+
+
+class _FacadeDeadlineWiringTest(unittest.TestCase):
+    """open_chat 把请求 deadline 传给 _client_chat_once（从而覆盖流式正文）。"""
+
+    def test_deadline_forwarded_to_chat_once(self):
+        pool = _StubPool([_StubAccount()])
+        seen = {}
+
+        class _Stream(object):
+            pass
+
+        def fake(acct, body, cfg, model, **kw):
+            seen["deadline"] = kw.get("deadline")
+            return _Stream()
+
+        with mock.patch.object(rc, "pool_for", lambda *a, **k: pool), \
+                mock.patch.object(rc, "_ensure_token", lambda *a, **k: False), \
+                mock.patch.object(rc, "_client_chat_once", side_effect=fake):
+            deadline = time.time() + 30
+            stream, _acct, _model = rc.open_chat(
+                {"accounts_dir": "."}, {"model": "m"}, deadline=deadline)
+        self.assertIsNotNone(stream)
+        self.assertEqual(seen.get("deadline"), deadline)
+
+
+class SidecarStatusAuthTest(unittest.TestCase):
+    """GET /status：设了 CLAIM_TOKEN 要带头；没设只允许回环。"""
+
+    def _get(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1",
+                                          self.server.server_address[1], timeout=10)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def _get_with_token(self, path, token):
+        conn = http.client.HTTPConnection("127.0.0.1",
+                                          self.server.server_address[1], timeout=10)
+        try:
+            conn.request("GET", path, headers={"X-Claim-Token": token})
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def setUp(self):
+        self._log = cs.log
+        cs.log = lambda message: None
+        self.addCleanup(lambda: setattr(cs, "log", self._log))
+        self.tmp = tempfile.TemporaryDirectory(prefix="raccoon-sidecar-status-")
+        self.addCleanup(self.tmp.cleanup)
+        acc_dir = os.path.join(self.tmp.name, "accounts")
+        os.makedirs(acc_dir, exist_ok=True)
+        self.app = cs.Sidecar(state_file=os.path.join(self.tmp.name, "state.json"),
+                              accounts_dir=acc_dir,
+                              debug_dir=os.path.join(self.tmp.name, "debug"),
+                              clock=lambda: _FIXED_NOW, prober=_probe_claimable,
+                              runner=lambda path, uid: {"ok": True})
+        self.server = cs.ThreadingHTTPServer(("127.0.0.1", 0), cs.Handler)
+        self.server.app = self.app
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True,
+                                       kwargs={"poll_interval": 0.02})
+        self.thread.start()
+        self.addCleanup(self._stop)
+        saved = cs.CLAIM_TOKEN
+        self.addCleanup(lambda: setattr(cs, "CLAIM_TOKEN", saved))
+
+    def _stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_status_requires_header_when_token_set(self):
+        cs.CLAIM_TOKEN = "secret"
+        status, _ = self._get("/status")
+        self.assertEqual(status, 401)
+        status, _ = self._get_with_token("/status", "nope")
+        self.assertEqual(status, 401)
+        status, body = self._get_with_token("/status", "secret")
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body.decode("utf-8")).get("ok"))
+
+    def test_status_loopback_only_when_token_unset(self):
+        cs.CLAIM_TOKEN = ""
+        status, body = self._get("/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body.decode("utf-8")).get("ok"))
+        # 非回环来源在没有 token 时必须被拒
+        self.assertFalse(cs._is_loopback_client("10.0.0.7"))
+        self.assertTrue(cs._is_loopback_client("127.0.0.1"))
+        self.assertTrue(cs._is_loopback_client("::1"))
+        self.assertTrue(cs._is_loopback_client("::ffff:127.0.0.1"))
+
+    def test_health_stays_unauthenticated(self):
+        cs.CLAIM_TOKEN = "secret"
+        status, _ = self._get("/health")
+        self.assertEqual(status, 200)

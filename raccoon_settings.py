@@ -16,6 +16,7 @@ import json
 import os
 import random
 import re
+import secrets
 import shutil
 import threading
 import urllib.parse
@@ -142,17 +143,27 @@ def save(accounts_dir_, data):
                 shutil.copy2(path, path + ".bak")
             except OSError:
                 pass
-        tmp = path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # 唯一临时名 + O_EXCL：固定 `settings.json.tmp` 会被并发 save 互相 O_TRUNC，
+        # 也可能踩到遗留的 0644 文件；现在每次都用 pid/tid/随机后缀新建自己的 0600 临时文件。
+        tmp = "%s.tmp.%d.%d.%s" % (path, os.getpid(), threading.get_ident(),
+                                   secrets.token_hex(6))
         try:
-            os.fchmod(fd, 0o600)  # 复用已存在的 .tmp（可能是旧 0644）时也强制 0600
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         _fsync_dir(accounts_dir_)
         # 写完主动失效：不依赖 mtime 精度（FAT 只有 2s）
         _LOAD_CACHE.pop(path, None)

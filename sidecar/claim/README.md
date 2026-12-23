@@ -14,18 +14,35 @@
 # aliyun-hk：立即同步账号副本（cron 每天 07:50 自动跑）
 ssh aliyun-hk '/root/raccoon2api/sync-claim-accounts.sh'
 
-# cst-hk：状态 / 健康 / 日志
-ssh cst-hk 'curl -s http://127.0.0.1:8793/status; docker logs --tail 30 raccoon-claim'
+# cst-hk：状态 / 健康 / 日志（设置了 CLAIM_TOKEN 后 /status 也要带 X-Claim-Token）
+ssh cst-hk 'curl -s -H "X-Claim-Token: <CLAIM_TOKEN>" http://127.0.0.1:8793/status; docker logs --tail 30 raccoon-claim'
 
 # cst-hk：只探测，不启动浏览器
-ssh cst-hk 'curl -s -X POST http://127.0.0.1:8793/claim -H "Content-Type: application/json" -d "{\"dry_run\":true}"'
+ssh cst-hk 'curl -s -X POST http://127.0.0.1:8793/claim -H "X-Claim-Token: <CLAIM_TOKEN>" -H "Content-Type: application/json" -d "{\"dry_run\":true}"'
 
 # cst-hk：手动触发单账号（force=true 忽略当日已处理记录，谨慎用）
-ssh cst-hk 'curl -s -m 180 -X POST http://127.0.0.1:8793/claim -H "Content-Type: application/json" -d "{\"uid\":\"8457879\",\"force\":true}"'
+ssh cst-hk 'curl -s -m 180 -X POST http://127.0.0.1:8793/claim -H "X-Claim-Token: <CLAIM_TOKEN>" -H "Content-Type: application/json" -d "{\"uid\":\"8457879\",\"force\":true}"'
 
 # cst-hk：更新 compose / 镜像
 ssh cst-hk 'cd /root/raccoon-claim && docker compose pull && docker compose up -d'
 ```
+
+## 升级侧车（2026-12-23 版：CLAIM_TOKEN 鉴权 / status 鉴权 / CLAIM_BIND 默认回环）
+
+新镜像已由 CI 推到 `ghcr.io/justin0406/raccoon2api-hub-claim:latest`（cst-hk 无 watchtower，
+不会自动升级，需要手动 `docker compose pull && docker compose up -d`）。升级前先把 compose 改好：
+
+1. 生成一个随机 token（例如 `openssl rand -hex 24`），只写进 cst-hk 的
+   `/root/raccoon-claim/compose.yml` 的 `environment: CLAIM_TOKEN: "<值>"`
+   （**不要**提交真实值到仓库；容器内仍必须保留 `CLAIM_BIND: 0.0.0.0`，宿主端口仍只发布
+   `127.0.0.1:8793`）。
+2. `cd /root/raccoon-claim && docker compose pull && docker compose up -d`。
+3. 手动 `/claim` 与 `/status` 要带 `X-Claim-Token: <值>`；`/health` 仍无鉴权供 healthcheck。
+   每日 08:05 的定时自动领取不走 HTTP，**不受** `CLAIM_TOKEN` 影响；未设 token 时 `/claim`
+   关闭、`/status` 仅允许回环来源。
+4. 账号同步脚本的新版在同步失败时会写远端 `.sync-failed` 标记（侧车据此延后本轮定时任务）。
+   需把本目录 `sync-accounts.sh` 部署到 aliyun-hk 的 `/root/raccoon2api/sync-claim-accounts.sh`
+   （旧版不会写标记）。
 
 ## 2026-12-22 实测记录
 

@@ -1170,3 +1170,63 @@ class AdminProxyMaskingTest(GatewayBase):
         self.assertEqual(status, 400, "改了地址却留着脱敏口令必须报错，不能静默丢弃")
         self.assertEqual(raccoon_settings.proxy_slots(self.data_dir)[0]["url"],
                          "http://user:secret@proxy.example:8080")
+
+
+# ---------------------------------------------------------------------------
+# 请求级 deadline 贯穿流式正文（不再只覆盖 open_chat 拿到流之前）
+# ---------------------------------------------------------------------------
+
+class StreamBodyDeadlineTest(GatewayBase):
+    """CHAT_DEADLINE_SECONDS 到点后，正文阶段也必须 RaccoonTimeout 收尾。"""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_deadline = gw.CHAT_DEADLINE_SECONDS
+        self.addCleanup(lambda: setattr(gw, "CHAT_DEADLINE_SECONDS",
+                                        self._saved_deadline))
+
+    def _arm(self, seconds=0.6):
+        gw.CHAT_DEADLINE_SECONDS = seconds
+        H.enable(self.data_dir, body_timeout_seconds=30, stream_timeout_seconds=30,
+                 stream_heartbeat_seconds=0.2)
+        rc.invalidate_pool()
+        self.state.silence_after_first = 3.0
+
+    def test_openai_stream_body_deadline_writes_error_frame(self):
+        self._arm()
+        started = time.time()
+        status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
+                                 body=dict(CHAT, stream=True), timeout=20)
+        elapsed = time.time() - started
+        self.assertEqual(status, 200)
+        self.assertLess(elapsed, 2.5, "到 deadline 就该收尾，不应等上游 3s 静默结束")
+        frames = H.sse_frames(raw)
+        errors = [f for f in frames if isinstance(f, dict)
+                  and isinstance(f.get("error"), dict)]
+        self.assertTrue(errors, "deadline 超时必须写 SSE 错误帧，不能静默截断")
+        self.assertIn("总预算", errors[0]["error"]["message"])
+        self.assertEqual(frames[-1], "[DONE]")
+        rows = []
+        usage_path = os.path.join(self.data_dir, "usage.jsonl")
+        if os.path.exists(usage_path):
+            with open(usage_path, encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertTrue(rows, "到点收尾也要记 usage")
+        self.assertEqual(rows[-1].get("status"), 504)
+        self.assertIn("总预算", rows[-1].get("error") or "")
+
+    def test_anthropic_stream_body_deadline_writes_error_event(self):
+        self._arm()
+        body = {"model": "raccoon-8c4485", "max_tokens": 128, "stream": True,
+                "messages": [{"role": "user", "content": "你好"}]}
+        started = time.time()
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=body,
+                                 timeout=20)
+        elapsed = time.time() - started
+        self.assertEqual(status, 200)
+        self.assertLess(elapsed, 2.5)
+        frames = [f for f in H.sse_frames(raw) if isinstance(f, dict)]
+        errors = [f for f in frames if f.get("type") == "error"]
+        self.assertTrue(errors, "Anthropic 面 deadline 超时也要写 error 事件")
+        self.assertIn("总预算", errors[0]["error"]["message"])
+        self.assertEqual(frames[-1].get("type"), "message_stop")

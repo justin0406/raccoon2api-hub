@@ -25,6 +25,9 @@ services:
       CLAIM_STATE_DIR: /state
       CLAIM_BIND: 0.0.0.0
       CLAIM_PORT: "8793"
+      # 手动 /claim 与 /status 的共享密钥（X-Claim-Token）；未设时 /claim 关闭、
+      # /status 仅回环。升级到带 CLAIM_TOKEN 鉴权的镜像后按 README 配一个随机值。
+      # CLAIM_TOKEN: "<random>"
       CLAIM_AUTO: "1"
       CLAIM_SCHEDULE_TIMES: "08:05"
       CLAIM_SCHEDULE_WINDOW_MINUTES: "10"

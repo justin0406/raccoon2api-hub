@@ -84,7 +84,8 @@ MAX_CONCURRENT_CHAT = int(os.environ.get("RACCOON_MAX_CONCURRENT_CHAT", "32"))
 # 客户端 socket 超时：慢客户端既不读也不关时，写调用最多阻塞这么久就按「客户端断开」收尾，
 # 不会永久占住 handler 线程 + 账号 active_concurrent + chat 名额。
 CLIENT_SOCKET_TIMEOUT = int(os.environ.get("RACCOON_CLIENT_TIMEOUT", "120"))
-# 单个请求从进入 handler 到拿到上游流的总墙钟预算（含换号 / 限流退避 / 等待名额）。
+# 单个请求从进入 handler 到读完上游响应（流式正文）的总墙钟预算
+# （含换号 / 限流退避 / 等待名额）；到点由 RaccoonStream 抛 RaccoonTimeout(504) 收尾。
 CHAT_DEADLINE_SECONDS = float(os.environ.get("RACCOON_CHAT_DEADLINE_SECONDS", "180"))
 # usage.jsonl 超过这个体积就轮转成 usage.jsonl.1，避免只追加不轮转把磁盘写满。
 USAGE_ROTATE_BYTES = int(os.environ.get("RACCOON_USAGE_ROTATE_BYTES", 8 * 1024 * 1024))
@@ -610,6 +611,111 @@ def _suppressed_frames(stream):
         yield suppress_reasoning_frame(frame)
 
 
+# ---------------------------------------------------------------------------
+# 流式会话公共骨架（OpenAI chat 面 / Anthropic messages 面共用）
+# ---------------------------------------------------------------------------
+
+class StreamSession(object):
+    """一次下游 SSE 会话的公共骨架：响应头 → 读帧 → guard → 写下游 → 释放。
+
+    OpenAI chat 面把上游帧原样（扣住 [DONE]）写下游；Anthropic messages 面还要经
+    ``ra.translate_stream`` 把同一批帧翻译成 ``content_block_*`` 事件。两者的帧语义
+    与抬额度重试差别很大，但公共生命周期完全一致，收敛在这里：
+
+    * ``start()`` —— 200 + text/event-stream 响应头（两个面逐字节相同）；
+    * ``consume()`` —— 读完一次上游流；空闲超时时按既有策略重开（尚未下发内容时
+      第 1 次同账号、第 2 次换号，已重试 2 次则抛 ``RaccoonTimeout``）；
+    * ``serve()`` —— 外层 try/except/finally：客户端断开、``RaccoonError`` 映射、
+      ``_leave_chat()`` 释放名额与 usage 落账。
+
+    帧翻译、loop guard 的反馈与「思考吃光额度」抬额度重试仍由两个面各自的回调实现。
+    """
+
+    def __init__(self, handler, kind, stream, account, model, ctx):
+        self.handler = handler
+        self.kind = kind
+        self.stream = stream
+        self.account = account
+        self.model = model
+        self.ctx = ctx
+        self.cfg = ctx["cfg"]
+        self.guard = new_guard(self.cfg)
+        self.attempts = 0
+        self.auto_retry = bool(getattr(stream, "auto_retry", False))
+        self.status = 200
+        self.error = ""
+        self.escalated = False
+
+    def start(self):
+        """写 SSE 响应头（两个面完全相同）。"""
+        h = self.handler
+        h.send_response(200)
+        h.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        h.send_header("Cache-Control", "no-cache")
+        h.send_header("Connection", "close")
+        h.send_header("X-Accel-Buffering", "no")
+        for key, val in h._cors_headers().items():
+            h.send_header(key, val)
+        h.end_headers()
+        h._headers_sent = True
+        h.close_connection = True
+
+    def write(self, frame):
+        self.handler._write_frame(frame)
+
+    def consume(self, produce, has_output, timeout_message, on_reopen=None):
+        """读完一次上游流；空闲超时且尚未下发内容时按既有策略重开。
+
+        ``produce(session)`` 在 ``with session.stream`` 里读帧并写下游；
+        ``has_output()`` 表示已经给客户端吐过内容（不能再重开）；
+        ``on_reopen()`` 让协议面清掉自己跨尝试的状态（guard 由这里统一重置）。
+        """
+        while True:
+            try:
+                with self.stream:
+                    produce(self)
+                return
+            except (socket.timeout, TimeoutError) as exc:
+                if has_output() or self.attempts >= 2:
+                    raise rc.RaccoonTimeout(
+                        "%s（已重试 %d 次）：%s" % (timeout_message, self.attempts, exc),
+                        account_uid=getattr(self.account, "uid", None))
+                self.attempts += 1
+                self.auto_retry = True
+                self.stream, self.account, self.model = self.handler._reopen_chat(
+                    self.ctx, self.account, self.attempts)
+                self.guard = new_guard(self.cfg)
+                if on_reopen is not None:
+                    on_reopen()
+
+    def serve(self, body, usage):
+        """跑协议面的 body 并统一收尾（错误帧、_leave_chat、usage 落账）。
+
+        ``usage`` 为 dict 或返回 dict 的可调用对象（Anthropic 面重开会替换容器）。
+        """
+        try:
+            body(self)
+        except (_ClientGone, BrokenPipeError, ConnectionResetError):
+            self.error = "client disconnected"
+        except rc.RaccoonError as exc:
+            self.status = getattr(exc, "status", 502) or 502
+            self.error = str(exc)[:200]
+            if self.kind == "chat":
+                self.handler._write_stream_error(exc)
+            else:
+                self.handler._write_messages_error(exc)
+        finally:
+            _leave_chat()
+            record_usage({
+                "ts": int(self.ctx["started"]), "kind": self.kind,
+                "model": self.model, "account": getattr(self.account, "uid", ""),
+                "stream": True, "status": self.status, "error": self.error,
+                "escalated": self.escalated, "auto_retry": self.auto_retry,
+                "usage": usage() if callable(usage) else usage,
+                "elapsed_ms": int((time.time() - self.ctx["started"]) * 1000),
+            })
+
+
 def _allow_insecure():
     """逃生开关：`RACCOON_ALLOW_INSECURE=1` 时退回旧的宽松行为（仅供排障）。"""
     return str(os.environ.get("RACCOON_ALLOW_INSECURE", "")).strip().lower() in (
@@ -1075,89 +1181,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
     def _chat_stream(self, stream, account, model, ctx):
-        cfg = ctx["cfg"]
-        guard = new_guard(cfg)
-        usage_box = {}
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        for key, val in self._cors_headers().items():
-            self.send_header(key, val)
-        self.end_headers()
-        self._headers_sent = True
-        self.close_connection = True
-        status = 200
-        error = ""
-        saw_content = False
-        finish = ""
-        escalated = False
-        held_done = None
-        auto_retry = bool(getattr(stream, "auto_retry", False))
-        attempts = 0
-        try:
-            while True:
-                try:
-                    with stream:
-                        for frame in stream:
-                            if frame.startswith(b":"):
-                                # 保活注释帧（_HeartbeatRaw 补的），原样转发给下游
-                                self._write_frame(frame)
-                                continue
-                            if _is_done_frame(frame):
-                                # 终止帧先扣住：正文空 + finish=length 时还要抬额度重试，
-                                # [DONE] 一旦下发，认它的客户端就收尾，重试内容全丢
-                                held_done = frame
-                                continue
-                            content, reasoning, fin, usage = scan_frame(frame)
-                            if usage:
-                                usage_box.update(usage)
-                            if fin:
-                                finish = fin
-                            if content:
-                                saw_content = True
-                            if guard is not None and (content or reasoning):
-                                if guard.feed(content) or guard.feed(reasoning):
-                                    raise rc.RaccoonServerError(
-                                        "上游输出出现复读，已中止（loop guard）",
-                                        status=502)
-                            self._write_frame(frame)
-                    break
-                except (socket.timeout, TimeoutError) as exc:
-                    # 无正文超时才重开：已经给客户端吐过内容就没法原地重来
-                    if saw_content or attempts >= 2:
-                        raise rc.RaccoonTimeout(
-                            "上游正文超时（已重试 %d 次）：%s" % (attempts, exc),
-                            account_uid=getattr(account, "uid", None))
-                    attempts += 1
-                    auto_retry = True
-                    stream, account, model = self._reopen_chat(ctx, account, attempts)
-                    guard = new_guard(cfg)
+        session = StreamSession(self, "chat", stream, account, model, ctx)
+        session.start()
+        state = {
+            "box": {"saw_content": False, "finish": "", "usage": {}},
+            "held_done": None,
+        }
+
+        def body(sess):
+            def produce(s):
+                # 读帧 → 旁路统计 + loop guard（_observe_frames）→（扣住 [DONE] 后）写下游
+                for frame in _observe_frames(s.stream, state["box"], s.guard):
+                    if frame.startswith(b":"):
+                        # 保活注释帧（_HeartbeatRaw 补的），原样转发给下游
+                        s.write(frame)
+                        continue
+                    if _is_done_frame(frame):
+                        # 终止帧先扣住：正文空 + finish=length 时还要抬额度重试，
+                        # [DONE] 一旦下发，认它的客户端就收尾，重试内容全丢
+                        state["held_done"] = frame
+                        continue
+                    s.write(frame)
+
+            sess.consume(produce, lambda: state["box"]["saw_content"], "上游正文超时")
             terminated = False
-            if (not saw_content and finish == "length" and not escalated
-                    and cfg.get("reasoning_escalation", True)):
+            if (not state["box"]["saw_content"] and state["box"]["finish"] == "length"
+                    and not sess.escalated
+                    and sess.cfg.get("reasoning_escalation", True)):
                 # 思考吃光额度：正文空 + finish=length，抬额度重试一次
-                escalated = True
-                held_done = None  # 第一段的终止帧作废，重试流结束后统一收尾
-                terminated = self._retry_stream(ctx, model, guard)
+                sess.escalated = True
+                state["held_done"] = None  # 第一段终止帧作废，重试流结束后统一收尾
+                terminated = self._retry_stream(ctx, sess.model, sess.guard)
             if not terminated:
                 # 只有一次终止帧，且一定在重试内容之后
-                self._write_frame(held_done or _DONE_FRAME)
-        except (_ClientGone, BrokenPipeError, ConnectionResetError):
-            error = "client disconnected"
-        except rc.RaccoonError as exc:
-            status = getattr(exc, "status", 502) or 502
-            error = str(exc)[:200]
-            self._write_stream_error(exc)
-        finally:
-            _leave_chat()
-            record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
-                          "account": getattr(account, "uid", ""), "stream": True,
-                          "status": status, "error": error,
-                          "escalated": escalated, "auto_retry": auto_retry,
-                          "elapsed_ms": int((time.time() - ctx["started"]) * 1000),
-                          "usage": usage_box})
+                self._write_frame(state["held_done"] or _DONE_FRAME)
+
+        session.serve(body, lambda: state["box"]["usage"])
 
     def _reopen_chat(self, ctx, account, attempt):
         """正文超时重开：第 1 次同账号同模型，第 2 次换账号同模型。"""
@@ -1340,72 +1399,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._messages_nonstream(stream, account, served_model, ctx)
 
     def _messages_stream(self, stream, account, model, ctx):
-        cfg = ctx["cfg"]
-        guard = new_guard(cfg)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        for key, val in self._cors_headers().items():
-            self.send_header(key, val)
-        self.end_headers()
-        self._headers_sent = True
-        self.close_connection = True
-        status = 200
-        error = ""
-        escalated = False
-        auto_retry = bool(getattr(stream, "auto_retry", False))
-        attempts = 0
-        emitted = False
-        box = {"saw_content": False, "finish": "", "usage": {}}
-        hold = {}
-        try:
-            while True:
-                try:
-                    with stream:
-                        for event in ra.translate_stream(
-                                _observe_frames(stream, box, guard), model=model,
-                                hold=hold):
-                            # `:` 开头的保活注释帧由翻译层原样透传：深度思考静默时
-                            # Anthropic 面不能零字节，否则中间层按空闲断连
-                            self._write_frame(event)
-                            emitted = True
-                    break
-                except (socket.timeout, TimeoutError) as exc:
-                    # 已经给客户端吐过事件就没法原地重来（重开会重发 message_start）
-                    if emitted or attempts >= 2:
-                        raise rc.RaccoonTimeout(
-                            "上游正文超时（已重试 %d 次）：%s" % (attempts, exc),
-                            account_uid=getattr(account, "uid", None))
-                    attempts += 1
-                    auto_retry = True
-                    stream, account, model = self._reopen_chat(ctx, account, attempts)
-                    guard = new_guard(cfg)
-                    box = {"saw_content": False, "finish": "", "usage": {}}
-                    hold = {}
+        session = StreamSession(self, "messages", stream, account, model, ctx)
+        session.start()
+        state = {
+            "emitted": False,
+            "box": {"saw_content": False, "finish": "", "usage": {}},
+            "hold": {},
+        }
+
+        def reset():
+            state["emitted"] = False
+            state["box"] = {"saw_content": False, "finish": "", "usage": {}}
+            state["hold"] = {}
+
+        def body(sess):
+            def produce(s):
+                for event in ra.translate_stream(
+                        _observe_frames(s.stream, state["box"], s.guard),
+                        model=s.model, hold=state["hold"]):
+                    # `:` 开头的保活注释帧由翻译层原样透传：深度思考静默时
+                    # Anthropic 面不能零字节，否则中间层按空闲断连
+                    s.write(event)
+                    state["emitted"] = True
+
+            sess.consume(produce, lambda: state["emitted"], "上游正文超时",
+                         on_reopen=reset)
+            box = state["box"]
+            hold = state["hold"]
             if ("tail" in hold and not box["saw_content"] and box["finish"] == "length"
-                    and not escalated and cfg.get("reasoning_escalation", True)):
+                    and not sess.escalated
+                    and sess.cfg.get("reasoning_escalation", True)):
                 # 思考吃光额度：终止帧还扣在 hold 里，先抬额度重试再收尾
-                escalated = True
-                self._retry_messages(ctx, model, guard, hold)
+                sess.escalated = True
+                self._retry_messages(ctx, sess.model, sess.guard, hold)
             elif "tail" in hold:
                 for event in hold["tail"]:
                     self._write_frame(event)
-        except (_ClientGone, BrokenPipeError, ConnectionResetError):
-            error = "client disconnected"
-        except rc.RaccoonError as exc:
-            status = getattr(exc, "status", 502) or 502
-            error = str(exc)[:200]
-            self._write_messages_error(exc)
-        finally:
-            _leave_chat()
-            record_usage({"ts": int(ctx["started"]), "kind": "messages",
-                          "model": model, "account": getattr(account, "uid", ""),
-                          "stream": True, "status": status, "error": error,
-                          "escalated": escalated, "auto_retry": auto_retry,
-                          "usage": box["usage"],
-                          "elapsed_ms": int((time.time() - ctx["started"]) * 1000)})
+
+        session.serve(body, lambda: state["box"]["usage"])
 
     def _write_messages_error(self, exc):
         try:

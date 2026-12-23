@@ -11,6 +11,7 @@ live under CLAIM_STATE_DIR (/state).
 Endpoints (bound to container port 8793, published on host loopback only):
   GET  /health  -> liveness + scheduler state
   GET  /status  -> last run + today's per-account state
+                   (X-Claim-Token when CLAIM_TOKEN is set; loopback-only when it is not)
   POST /claim   -> {"uid": "...", "force": false, "dry_run": false} (all accounts if uid omitted)
 
 Schedule: CLAIM_SCHEDULE_TIMES (default "08:05", comma separated, Beijing time),
@@ -18,6 +19,7 @@ CLAIM_SCHEDULE_WINDOW_MINUTES (default 20), CLAIM_AUTO=0 disables auto schedule.
 """
 import datetime
 import hmac
+import ipaddress
 import json
 import os
 import random
@@ -47,7 +49,8 @@ ACCOUNTS_DIR = os.environ.get("CLAIM_ACCOUNTS_DIR", "/data/raccoon")
 STATE_DIR = os.environ.get("CLAIM_STATE_DIR", "/state")
 CLAIM_SCRIPT = os.environ.get("CLAIM_SCRIPT", "/app/raccoon_claim_slider.py")
 PORT = int(os.environ.get("CLAIM_PORT", "8793"))
-BIND = os.environ.get("CLAIM_BIND", "0.0.0.0")
+# 代码默认只监听回环：容器里访问需要一个显式的 CLAIM_BIND=0.0.0.0（compose 已写）。
+BIND = os.environ.get("CLAIM_BIND", "127.0.0.1")
 AUTO = os.environ.get("CLAIM_AUTO", "1") != "0"
 SCHEDULE_TIMES = [t.strip() for t in os.environ.get("CLAIM_SCHEDULE_TIMES", "08:05").split(",") if t.strip()]
 SCHEDULE_WINDOW_MIN = max(1, int(os.environ.get("CLAIM_SCHEDULE_WINDOW_MINUTES", "20")))
@@ -86,6 +89,17 @@ def beijing_today():
 def log(msg):
     sys.stdout.write("[%s] %s\n" % (now_bj().strftime("%H:%M:%S"), msg))
     sys.stdout.flush()
+
+
+def _is_loopback_client(host):
+    """client_address[0] 是否回环；IPv4-mapped IPv6（::ffff:127.0.0.1）也算。"""
+    try:
+        ip = ipaddress.ip_address(str(host or "").split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
 
 
 def _bill_day(item):
@@ -773,11 +787,27 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _status_authorized(self):
+        """与 /claim 同一个 CLAIM_TOKEN；未配置 token 时只允许回环来源。"""
+        if CLAIM_TOKEN:
+            provided = str(self.headers.get("X-Claim-Token") or "")
+            return hmac.compare_digest(provided.encode("utf-8"),
+                                       CLAIM_TOKEN.encode("utf-8"))
+        return _is_loopback_client(self.client_address[0])
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/health":
             return self._json(200, self.server.app.health())
         if path == "/status":
+            if not self._status_authorized():
+                if CLAIM_TOKEN:
+                    return self._json(401, {"ok": False,
+                                            "error": "invalid X-Claim-Token"})
+                return self._json(403, {
+                    "ok": False,
+                    "error": "CLAIM_TOKEN not configured; /status allowed from loopback only",
+                })
             return self._json(200, self.server.app.status())
         return self._json(404, {"ok": False, "error": "not found"})
 
@@ -834,7 +864,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     if not CLAIM_TOKEN:
-        log("WARNING: CLAIM_TOKEN not set -> POST /claim is disabled (scheduled runs unaffected)")
+        log("WARNING: CLAIM_TOKEN not set -> POST /claim is disabled and GET /status is "
+            "loopback-only (scheduled runs unaffected)")
     try:
         need = int(float(PROTO_BUDGET)) + int(float(GOTO_TIMEOUT)) + 60
     except (TypeError, ValueError):

@@ -68,6 +68,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | `RACCOON_MAX_PAYLOAD_BYTES` | 16 MiB | 请求体上限（按实际读取字节数计，chunked 也拦得住） |
 | `RACCOON_MAX_IMAGE_PAYLOAD_BYTES` | 64 MiB | 生图/改图请求体上限 |
 | `RACCOON_MAX_CONCURRENT_CHAT` | 32 | 网关侧并发闸门（信号量） |
+| `RACCOON_CHAT_DEADLINE_SECONDS` | 180 | 单个对话请求的总墙钟预算（换号/退避 + 读完流式正文）；到点以 `RaccoonTimeout`(504) 收尾，长思考流可调大 |
 | `RACCOON_KEEPALIVE_INTERVAL` | 1800s | 保活续期间隔（必须 ≤ `refresh_skew_seconds`） |
 | `RACCOON_CREDITS_INTERVAL` | 3600s | 积分刷新间隔 |
 | `RACCOON_CHECKIN_INTERVAL` | 21600s | 签到兜底间隔（仅 `credits_auto_claim=true` 时生效） |
@@ -124,7 +125,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 池 | `credit_cooldown_seconds` | 43200 | 欠费冷却 |
 | 池 | `auth_cooldown_seconds` / `auth_cooldown_max_seconds` | 60 / 1800 | 认证失败冷却 |
 | 池 | `refresh_skew_seconds` | 21600 | 提前续期窗口 |
-| 超时 | `timeout_seconds` / `stream_timeout_seconds` / `image_timeout_seconds` | 30 / 600 / 300 | 流式是 socket 超时，不设总超时 |
+| 超时 | `timeout_seconds` / `stream_timeout_seconds` / `image_timeout_seconds` | 30 / 600 / 300 | 这三项是 socket / 单次读超时；对话流式正文另受 `RACCOON_CHAT_DEADLINE_SECONDS` 的请求总预算约束（到点 504 RaccoonTimeout 收尾） |
 | 流式 | `stream_heartbeat_seconds` | 15 | 上游静默超过 N 秒补一条 SSE 注释保活帧 `: keep-alive`（0 = 关闭）；只在首帧之后发，不切断 JSON 行 |
 | 流式 | `body_timeout_seconds` | 300 | 上游正文超时：流式是首帧后相邻数据空闲上限，非流式是读完正文的总预算（0 = 关闭，回落到 `stream_timeout_seconds`）；**无正文超时先同账号重试一次、再换账号一次**，usage 打 `auto_retry`，面板显示「自动重试」 |
 | 告警 | `alert_webhook_url` | 空 | 账号级风控/封禁（200108/200109）推送到 webhook，留空关闭 |
@@ -139,7 +140,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 97 个用例
+python3 tests/run_all.py        # 全量（342 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```
@@ -152,7 +153,19 @@ python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 
 ```
 raccoon2api.py        网关（HTTP 面、鉴权、路由、流式转发、面板托管）
-raccoon_client.py     上游客户端 + 账号池 + 错误分类 + 生图
+raccoon_client.py     上游客户端门面（显式 __all__ 重导出全部既有名字）
+raccoon_errors.py     异常类型（零依赖）
+raccoon_base.py       常量/默认值/通用工具 + 门面代理
+raccoon_http.py       HTTP opener/transport 与错误精准分类
+raccoon_config.py     配置读写与账号文件读写
+raccoon_pool.py       账号与账号池
+raccoon_auth.py       续期 / IAM / 用户资料 / 可信设备
+raccoon_oauth.py      登录、凭证导入、桌面端扫描
+raccoon_catalog.py    模型目录
+raccoon_stream.py     对话构建 / SSE 读取 / 流式包装 / open_chat
+raccoon_image.py      生图 / 改图
+raccoon_points.py     积分 / 流水 / 每日签到
+raccoon_admin.py      概览 / 健康检查 / 管理操作
 raccoon_msg_norm.py   消息/工具/角色规整
 raccoon_settings.py   settings.json 原子读写、代理槽、思考档位
 raccoon_sanitize.py   客户端身份/计费指纹清洗
