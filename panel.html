@@ -1489,7 +1489,11 @@ function renderModelSummary() {
   const cat = MODEL_DATA.catalog || {};
   const fetched = cat.fetched_at ? fmtTs(cat.fetched_at) : '尚未拉取';
   $('mdCat').textContent = '目录更新 ' + fetched + ' · ' + (cat.accounts ?? (MODEL_DATA.accounts || []).length) + ' 账号';
-  $('mdNote').textContent = MODEL_DATA.default_model ? '默认模型 ' + MODEL_DATA.default_model : '';
+  const aliasN = (MODEL_DATA.image_aliases || []).length;
+  $('mdNote').textContent = [
+    MODEL_DATA.default_model ? '默认模型 ' + MODEL_DATA.default_model : '',
+    aliasN ? '图像别名 ' + aliasN + ' 个' : '',
+  ].filter(Boolean).join(' · ');
 }
 
 function renderModels() {
