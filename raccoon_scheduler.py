@@ -54,7 +54,9 @@ class Scheduler(object):
         if cfg is None:
             return
         res = rc.keepalive(cfg, timeout=self._task_timeout())
-        if res.get("refreshed") or res.get("errors"):
+        if not res.get("ok", True):
+            self._log("小浣熊自动保活异常：%s" % (res.get("message") or "未知错误"))
+        elif res.get("refreshed") or res.get("errors"):
             self._log("保活：续期 %s 个，错误 %s" % (res.get("refreshed"),
                                                  len(res.get("errors") or [])))
 

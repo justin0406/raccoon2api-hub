@@ -177,7 +177,8 @@ def _classify_error(status, body_text):
     if _api._service_error_signal(lower):
         # 200901–200905 是上游自身服务错误：即使外层是 401/403 也不能踢账号下线
         return "server"
-    if _api._restricted_signal(lower):
+    if (_api._restricted_signal(lower)
+            or (status in (403, 429) and _api._risk_control_code(body_text))):
         return "restricted"
     if status >= 400 and _api._content_filter_signal(lower):
         # 明确审核码：账号无辜，不回显被拒正文（与 403 拒答同一出口）
@@ -191,6 +192,10 @@ def _classify_error(status, body_text):
     if _api._session_dead_signal(lower):
         # 业务码 200001/200003/200009 可能挂在 400/200 信封里，不只 401/403
         return "session_dead"
+    if status in (403, 429) and _api._limiter_signal(lower):
+        # 403/429 + 短时排队限流信号（200113/200103/limiter_request_error /
+        # request exceed max time）：走普通限流退避，不能按登录失效惩罚账号
+        return "soft_rate"
     if status in (401, 403):
         return "session_dead"
     if status == 429:
@@ -220,7 +225,7 @@ def _classify_stream_text(raw):
         return "busy"
     if _api._service_error_signal(raw):
         return "server"
-    if _api._restricted_signal(lower):
+    if _api._restricted_signal(lower) or _api._risk_control_code(raw):
         return "restricted"
     if _api._content_filter_signal(lower) and not _api._session_dead_signal(lower):
         return "rejected"
@@ -263,6 +268,31 @@ def _error_text(raw):
         if code not in (None, "", 0, "0"):
             return "code=%s" % code
     return text.strip()[:500]
+
+
+def _error_code(raw):
+    """从 JSON 错误体（顶层或 error/data 内）取业务码；取不到返回空串。"""
+    if isinstance(raw, dict):
+        parsed = raw
+    else:
+        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return ""
+    if not isinstance(parsed, dict):
+        return ""
+    for container in (parsed,
+                      parsed.get("error") if isinstance(parsed.get("error"), dict) else None,
+                      parsed.get("data") if isinstance(parsed.get("data"), dict) else None):
+        if not isinstance(container, dict):
+            continue
+        code = container.get("code")
+        if code in (None, "", 0, "0"):
+            code = container.get("error_code")
+        if code not in (None, "", 0, "0"):
+            return str(code)
+    return ""
 
 
 def _raise_classified(kind, status, message, code=None):
@@ -334,7 +364,7 @@ def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="",
     if status >= 400:
         msg = _api._error_text(raw)
         kind = _api._classify_error(status, text)
-        code = parsed.get("code") if isinstance(parsed, dict) else None
+        code = _api._error_code(raw) or None
         _api._raise_classified(kind, status, msg or ("HTTP %d" % status), code=code)
     if not isinstance(parsed, dict):
         raise _api.RaccoonServerError("小浣熊返回了无法解析的响应：%s" % text[:200], status=502)
@@ -355,7 +385,5 @@ def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="",
         _api._raise_classified(kind, status, msg, code=str(biz_code))
     data = parsed.get("data")
     return data if isinstance(data, dict) else parsed
-
-
 
 

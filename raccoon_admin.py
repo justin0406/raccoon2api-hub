@@ -209,10 +209,22 @@ def refresh_credits(config, uids=None, timeout=None):
     }
 
 
+def _classify_keepalive_error(exc):
+    if isinstance(exc, _api.RaccoonAuthError):
+        return "auth_rejected", False
+    status = getattr(exc, "status", None)
+    if isinstance(exc, _api.RaccoonUnavailable) or status is None or status >= 500:
+        return "uncertain", True
+    return "error", False
+
+
 def keepalive(config, uids=None, timeout=None):
     pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
     uid_set = _api._normalize_uids(uids)
     refreshed = 0
+    failed = 0
+    auth_rejected = 0
+    uncertain = 0
     errors = []
     skew = float(config.get("refresh_skew_seconds", _api.REFRESH_SKEW))
     if uid_set is not None:
@@ -243,14 +255,46 @@ def keepalive(config, uids=None, timeout=None):
             if _api._ensure_token(acct, config, force=False, timeout=timeout):
                 refreshed += 1
         except _api.RaccoonError as exc:
-            errors.append("%s: %s" % (acct.nickname, str(exc)[:160]))
+            failed += 1
+            kind, token_state_uncertain = _classify_keepalive_error(exc)
+            if kind == "auth_rejected":
+                auth_rejected += 1
+            elif kind == "uncertain":
+                uncertain += 1
+            errors.append({
+                "uid": getattr(acct, "uid", ""),
+                "label": (getattr(acct, "nickname", "")
+                          or getattr(acct, "uid", "") or "unknown"),
+                "kind": kind,
+                "token_state_uncertain": token_state_uncertain,
+                "status": getattr(exc, "status", None),
+                "message": str(exc).strip() or exc.__class__.__name__,
+            })
     _api.invalidate_overview()
     checked_total = len(accounts) if uid_set is not None else len(pool.accounts)
+    ok = (failed == 0)
+    if ok:
+        message = "已检查 %d 个账号，续期 %d 个" % (checked_total, refreshed)
+    else:
+        parts = [
+            "已检查 %d 个账号，续期 %d 个，失败 %d 个"
+            % (checked_total, refreshed, failed)
+        ]
+        if auth_rejected:
+            parts.append("拒签需重登 %d 个" % auth_rejected)
+        if uncertain:
+            parts.append("网络/服务端结果不确定 %d 个" % uncertain)
+        parts.append("首个错误（%s）：%s"
+                     % (errors[0]["label"], errors[0]["message"]))
+        message = "，".join(parts)
     return {
-        "ok": True,
+        "ok": ok,
         "refreshed": refreshed,
-        "errors": errors[:3],
-        "message": "已检查 %d 个账号，续期 %d 个" % (checked_total, refreshed),
+        "failed": failed,
+        "auth_rejected": auth_rejected,
+        "uncertain": uncertain,
+        "errors": errors,
+        "message": message,
     }
 
 
@@ -322,4 +366,3 @@ def drop_missing_bindings(accounts_dir, slots):
 
 # ---- 自「原分节」分节迁入 ----
 _HEALTH_CACHE = {"at": 0.0, "value": {}}
-

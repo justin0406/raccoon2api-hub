@@ -1626,8 +1626,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cfg = rc.load_config(DATA_DIR)
         uid = str(payload.get("uid") or "").strip()
         uids = payload.get("uids")
-        if isinstance(uids, str):
-            uids = [uids]
+        if uids is not None and (not isinstance(uids, list) or not uids):
+            return self._error(400, "uids must be a non-empty list")
 
         if path == "/admin/settings":
             patch = payload.get("raccoon") if isinstance(payload.get("raccoon"), dict) else payload

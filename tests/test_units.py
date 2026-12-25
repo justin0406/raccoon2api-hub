@@ -96,6 +96,45 @@ class ClassifyErrorTest(unittest.TestCase):
             rc._classify_error(429, '{"code":200103,"message":"limiter_request_error"}'),
             "soft_rate")
 
+    def test_403_and_429_limiter_signals_are_soft_rate(self):
+        """403/429 带短时限流信号走 soft_rate，不能按 session_dead 扣认证失败。"""
+        for body in (
+            '{"code":200113,"message":"短时间内使用量较高"}',
+            '{"code":200103,"message":"limiter_request_error"}',
+            '{"message":"request exceed max time"}',
+        ):
+            self.assertEqual(rc._classify_error(403, body), "soft_rate", body)
+            self.assertEqual(rc._classify_error(429, body), "soft_rate", body)
+        self.assertEqual(rc._classify_error(401, '{"code":200113}'), "session_dead")
+
+    def test_risk_wording_only_is_restricted(self):
+        self.assertEqual(rc._classify_error(403, '{"message":"检测到异常调用"}'),
+                         "restricted")
+        self.assertEqual(rc._classify_stream_text('{"message":"检测到异常调用"}'),
+                         "restricted")
+
+    def test_error_code_extracts_top_level_and_nested(self):
+        self.assertEqual(rc._error_code('{"code":200109}'), "200109")
+        self.assertEqual(rc._error_code('{"error":{"code":200108}}'), "200108")
+        self.assertEqual(rc._error_code('{"data":{"error_code":"200113"}}'), "200113")
+        self.assertEqual(rc._error_code({"data": {"code": 200113}}), "200113")
+        self.assertEqual(rc._error_code("not-json"), "")
+        self.assertEqual(rc._error_code('{"code":0}'), "")
+
+    def test_json_http_carries_nested_code_and_soft_rate(self):
+        from unittest import mock
+        raw = b'{"code":200113,"message":"short window"}'
+        with mock.patch.object(rc, "_http", lambda *a, **k: (403, raw)):
+            with self.assertRaises(rc.RaccoonUpstreamError) as ctx:
+                rc._json_http("GET", "https://example.invalid/x", {})
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertEqual(ctx.exception.code, "200113")
+        raw = b'{"data":{"code":"200108"},"message":"x"}'
+        with mock.patch.object(rc, "_http", lambda *a, **k: (403, raw)):
+            with self.assertRaises(rc.RaccoonRestricted) as ctx:
+                rc._json_http("GET", "https://example.invalid/x", {})
+        self.assertEqual(ctx.exception.code, "200108")
+
     def test_param_error_wins_over_restricted_words(self):
         # 参数错优先，避免把 400 的普通报错误判成风控
         kind = rc._classify_error(400, '{"error":{"message":"max_tokens range must be [1, 4096]"}}')
@@ -112,6 +151,93 @@ class ClassifyErrorTest(unittest.TestCase):
         body = '{"error":{"code":1000007,"message":"account balance error","type":"invalid_request_error"}}'
         self.assertEqual(rc._classify_error(400, body), "plan_limit")
         self.assertEqual(rc._classify_stream_text(body), "plan_limit")
+
+
+class UidScopeValidationTest(unittest.TestCase):
+    def test_normalize_uids_scope(self):
+        self.assertIsNone(rc._normalize_uids(None))
+        self.assertEqual(rc._normalize_uids([]), set())
+        self.assertEqual(rc._normalize_uids([" u1 ", "", "u1"]), {"u1"})
+        self.assertEqual(rc._normalize_uids(("u1",)), {"u1"})
+        for bad in ("u1", {"uid": "u1"}, 3):
+            with self.assertRaises(rc.RaccoonBadRequest):
+                rc._normalize_uids(bad)
+
+    def test_set_all_empty_uids_is_noop_and_bad_type_rejected(self):
+        from unittest import mock
+        acct = mock.Mock(uid="u-1", disabled=False, tasks_enabled=True)
+        pool = mock.Mock(accounts=[acct])
+        pool.enable.return_value = True
+        pool.disable.return_value = True
+        with mock.patch.object(rc, "pool_for", return_value=pool), \
+                mock.patch.object(rc, "invalidate_overview", return_value=None):
+            res = rc.set_all({"accounts_dir": "/tmp/raccoon-unused"}, False, uids=[])
+            self.assertEqual(res["updated"], 0)
+            pool.disable.assert_not_called()
+            with self.assertRaises(rc.RaccoonBadRequest):
+                rc.set_all({"accounts_dir": "/tmp/raccoon-unused"}, False, uids="abc")
+
+
+class KeepaliveReportTest(unittest.TestCase):
+    def test_keepalive_reports_failures_and_uncertain_states(self):
+        from unittest import mock
+
+        def mk(uid, label):
+            acct = mock.Mock()
+            acct.uid = uid
+            acct.nickname = label
+            acct.disabled = False
+            acct.tasks_enabled = True
+            acct.restricted.return_value = False
+            acct.session_capped.return_value = False
+            acct.can_refresh.return_value = False
+            acct.needs_refresh.return_value = False
+            return acct
+
+        ok = mk("rc-ok", "acct-ok")
+        bad_auth = mk("rc-auth", "acct-auth")
+        bad_net = mk("rc-net", "acct-net")
+        bad_502 = mk("rc-502", "acct-502")
+        bad_429 = mk("rc-429", "acct-429")
+        pool = mock.Mock()
+        pool.accounts = [ok, bad_auth, bad_net, bad_502, bad_429]
+
+        def fake_ensure(acct, config, force=False, timeout=None):
+            if acct.uid == "rc-ok":
+                return True
+            if acct.uid == "rc-auth":
+                raise rc.RaccoonAuthError("invalid refresh token", status=401)
+            if acct.uid == "rc-net":
+                raise rc.RaccoonUnavailable("connection reset")
+            if acct.uid == "rc-429":
+                raise rc.RaccoonUpstreamError("limited", status=429, code="200113")
+            raise rc.RaccoonServerError("HTTP 502", status=502)
+
+        with mock.patch.object(rc, "pool_for", return_value=pool), \
+                mock.patch.object(rc, "_ensure_token", side_effect=fake_ensure), \
+                mock.patch.object(rc, "invalidate_overview", return_value=None):
+            res = rc.keepalive({"accounts_dir": "/tmp/raccoon-unused"})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["refreshed"], 1)
+        self.assertEqual(res["failed"], 4)
+        self.assertEqual(res["auth_rejected"], 1)
+        self.assertEqual(res["uncertain"], 2)
+        self.assertEqual(len(res["errors"]), 4)
+        kinds = sorted(item["kind"] for item in res["errors"])
+        self.assertEqual(kinds, ["auth_rejected", "error", "uncertain", "uncertain"])
+        self.assertTrue(all("uid" in item and "label" in item
+                            and "token_state_uncertain" in item
+                            and "status" in item and "message" in item
+                            for item in res["errors"]))
+        by_uid = {item["uid"]: item for item in res["errors"]}
+        self.assertTrue(by_uid["rc-net"]["token_state_uncertain"])
+        self.assertTrue(by_uid["rc-502"]["token_state_uncertain"])
+        self.assertFalse(by_uid["rc-429"]["token_state_uncertain"])
+        self.assertEqual(by_uid["rc-429"]["kind"], "error")
+        self.assertIn("失败 4 个", res["message"])
+        self.assertIn("拒签需重登 1 个", res["message"])
+        self.assertIn("网络/服务端结果不确定 2 个", res["message"])
+        self.assertIn("首个错误", res["message"])
 
 
 class ResolveModelTest(unittest.TestCase):

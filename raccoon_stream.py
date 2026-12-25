@@ -1027,7 +1027,8 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
         msg = _api._error_text(err_raw) or ("HTTP %d" % exc.code)
         kind = _api._classify_error(exc.code, err_text)
         _api._raise_classified(kind, exc.code, msg,
-                          code=_api._risk_control_code(err_text) or None)
+                          code=(_api._error_code(err_raw)
+                                or _api._risk_control_code(err_text) or None))
     except (urllib.error.URLError, socket.timeout, TimeoutError,
             ConnectionError, OSError) as exc:
         reason = getattr(exc, "reason", None) or exc
@@ -1057,7 +1058,8 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
                 403 if kind == "rejected" else (
                     429 if kind in ("plan_limit", "soft_rate") else 502),
                 _api._error_text(raw_str.encode("utf-8")),
-                code=_api._risk_control_code(raw_str) or None)
+                code=(_api._error_code(wrapped)
+                      or _api._risk_control_code(raw_str) or None))
         if wrapped is None:
             raise _api.RaccoonServerError("上游非流式响应无法解析", status=502)
         return _api.RaccoonStream(wrapped, requested_model, acct, acct.pool,
@@ -1091,7 +1093,8 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
                 429 if kind in ("plan_limit", "soft_rate") else (
                     401 if kind == "session_dead" else 502))
             _api._raise_classified(kind, status, _api._error_text(raw_str.encode("utf-8")),
-                              code=_api._risk_control_code(raw_str) or None)
+                              code=(_api._error_code(first_obj)
+                                    or _api._risk_control_code(raw_str) or None))
     raw = _api._HeartbeatRaw(
         _api._ReplayRaw(peeked, resp),
         float(cfg.get("stream_heartbeat_seconds", 15.0)), deadline=deadline)

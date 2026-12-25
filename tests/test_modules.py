@@ -298,6 +298,16 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(seen["keepalive"], raccoon_scheduler.TASK_HTTP_TIMEOUT)
         self.assertEqual(seen["credits"], raccoon_scheduler.TASK_HTTP_TIMEOUT)
 
+    def test_keepalive_failure_is_logged(self):
+        sched = self._scheduler()
+        sched._config = lambda: {"accounts_dir": self.tmp.name}
+        fake = {"ok": False, "refreshed": 0, "failed": 1,
+                "message": "已检查 1 个账号，续期 0 个，失败 1 个"}
+        with mock.patch.object(rc, "keepalive", return_value=fake):
+            sched._keepalive()
+        self.assertTrue(any("小浣熊自动保活异常" in line and "失败 1 个" in line
+                            for line in self.logs), self.logs)
+
 
 # ---------------------------------------------------------------------------
 # raccoon_settings

@@ -717,6 +717,32 @@ class AdminTest(GatewayBase):
         _s, _h, data = H.call_json(self.base, "GET", "/admin/accounts", headers=self.auth)
         self.assertEqual(data["accounts"], [])
 
+    def test_admin_uids_must_be_non_empty_array_or_omitted(self):
+        paths = ("/admin/accounts/checkin", "/admin/keepalive",
+                 "/admin/credits/refresh", "/admin/accounts/set-all")
+        for path in paths:
+            for bad in ([], "abc", {"uid": "10086"}, 1):
+                status, _h, data = H.call_json(self.base, "POST", path,
+                                               body={"uids": bad}, headers=self.auth)
+                self.assertEqual(status, 400, (path, bad, data))
+        _s, _h, data = H.call_json(self.base, "GET", "/admin/accounts",
+                                   headers=self.auth)
+        self.assertFalse(data["accounts"][0]["disabled"])
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/set-all",
+                                       body={"enabled": False, "uids": ["10086"]},
+                                       headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(data.get("updated"), 1)
+        _s, _h, data = H.call_json(self.base, "GET", "/admin/accounts",
+                                   headers=self.auth)
+        self.assertTrue(data["accounts"][0]["disabled"])
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/set-all",
+                                       body={"enabled": True}, headers=self.auth)
+        self.assertEqual(status, 200)
+        _s, _h, data = H.call_json(self.base, "GET", "/admin/accounts",
+                                   headers=self.auth)
+        self.assertFalse(data["accounts"][0]["disabled"])
+
     def test_usage_endpoint(self):
         self.chat(stream=False)
         status, _h, data = H.call_json(self.base, "GET", "/admin/usage?limit=50",

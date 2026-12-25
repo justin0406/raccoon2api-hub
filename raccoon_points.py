@@ -350,10 +350,12 @@ def _checkin_account(acct, cfg=None, timeout=15.0):
 
 
 def _normalize_uids(uids):
-    if not isinstance(uids, (list, tuple, set)):
+    if uids is None:
         return None
-    out = {str(u or "").strip() for u in uids if str(u or "").strip()}
-    return out or None
+    if (isinstance(uids, str)
+            or not isinstance(uids, (list, tuple, set, frozenset))):
+        raise _api.RaccoonBadRequest("uids must be a list")
+    return {str(u or "").strip() for u in uids if str(u or "").strip()}
 
 
 def checkin(config, uid="", uids=None):
@@ -522,4 +524,3 @@ AUTO_CHECKIN_MAX_ATTEMPTS = 3
 
 # ---- 自「原分节」分节迁入 ----
 AUTO_CHECKIN_RETRY_GAP = 3600.0
-

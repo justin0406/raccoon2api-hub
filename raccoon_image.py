@@ -228,7 +228,8 @@ def _post_image(config, path, raw_body, content_type, turn_title="", allowed_acc
                         continue
                     kind = _api._classify_error(status, text)
                     _api._raise_classified(kind, status, _api._error_text(raw) or ("HTTP %d" % status),
-                                      code=_api._risk_control_code(text) or None)
+                                      code=(_api._error_code(text)
+                                            or _api._risk_control_code(text) or None))
                 break
             parsed = json.loads(text)
             if not isinstance(parsed, dict):
@@ -347,5 +348,4 @@ def edit_image(config, payload, allowed_accounts=None):
     turn_title = str(payload.get("title") or "").strip()
     return _api._post_image(config, _api.EP_IMAGES_EDIT, raw_body, content_type,
                        turn_title=turn_title, allowed_accounts=allowed_accounts)
-
 
