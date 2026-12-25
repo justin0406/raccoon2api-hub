@@ -689,6 +689,45 @@ class AdminTest(GatewayBase):
         self.assertTrue(data["admin_password_set"])
         self.assertIn("overview", data)
         self.assertEqual(data["default_model"], rc.DEFAULT_MODEL)
+        self.assertEqual(data["scheduler"]["enabled"], False)
+
+    def test_state_exposes_scheduler_status(self):
+        class _FakeScheduler(object):
+            def status(self):
+                return {"enabled": True, "tasks": {"keepalive": {"interval": 1800.0}}}
+
+        old = gw.SCHEDULER
+        gw.SCHEDULER = _FakeScheduler()
+        try:
+            status, _h, data = H.call_json(self.base, "GET", "/admin/state",
+                                           headers=self.auth)
+        finally:
+            gw.SCHEDULER = old
+        self.assertEqual(status, 200)
+        self.assertTrue(data["scheduler"]["enabled"])
+        self.assertIn("keepalive", data["scheduler"]["tasks"])
+
+    def test_admin_models_returns_full_catalog_fields(self):
+        status, _h, data = H.call_json(self.base, "GET", "/admin/models",
+                                       headers=self.auth)
+        self.assertEqual(status, 200)
+        by_id = {m["id"]: m for m in data["models"]}
+        entry = by_id["raccoon-8c4485"]
+        self.assertEqual(entry["context_window"], 131072)
+        self.assertEqual(entry["max_tokens"], 8192)
+        self.assertEqual(entry["credits"], "x1")
+        self.assertTrue(entry["capabilities"]["reasoning"])
+        free = by_id["sn-kimi-k3"]
+        self.assertEqual(free["credits"], "x0")
+        self.assertEqual(free["billing_status"], "limited_free")
+        self.assertEqual(free["free_note"], "限免活动")
+        self.assertFalse(free["visible"])
+        self.assertIn("fetched_at", data["catalog"])
+        self.assertEqual(data["default_model"], rc.DEFAULT_MODEL)
+        self.assertEqual(data["image_model"], rc.IMAGE_MODEL_ID)
+        acct = data["accounts"][0]
+        self.assertEqual(acct["uid"], "10086")
+        self.assertIn("raccoon-8c4485", acct["model_ids"])
 
     def test_settings_roundtrip(self):
         status, _h, _data = H.call_json(self.base, "POST", "/admin/settings",

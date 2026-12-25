@@ -308,6 +308,28 @@ class SchedulerTest(unittest.TestCase):
         self.assertTrue(any("小浣熊自动保活异常" in line and "失败 1 个" in line
                             for line in self.logs), self.logs)
 
+    def test_status_reports_task_runtime(self):
+        sched = self._scheduler()
+        with sched._lock:
+            sched._runtime = {"keepalive": {
+                "interval": 1800.0, "running": False, "last_run": 0.0,
+                "last_done": 0.0, "last_ok": None, "last_error": "",
+                "last_duration": 0.0, "next_run": 0.0,
+            }}
+        sched._run_once("keepalive", lambda: None)
+        rt = sched.status()["tasks"]["keepalive"]
+        self.assertTrue(rt["last_ok"])
+        self.assertFalse(rt["running"])
+        self.assertGreater(rt["last_done"], 0.0)
+
+        def boom():
+            raise RuntimeError("boom")
+
+        sched._run_once("keepalive", boom)
+        rt = sched.status()["tasks"]["keepalive"]
+        self.assertFalse(rt["last_ok"])
+        self.assertIn("boom", rt["last_error"])
+
 
 # ---------------------------------------------------------------------------
 # raccoon_settings

@@ -93,6 +93,8 @@ PANEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.htm
 
 _SESSION_SECRET = secrets.token_bytes(32)
 _SESSION_TTL = 12 * 3600
+#: 进程内定时任务实例（main() 启动后挂上；/admin/state 只读暴露运行态）
+SCHEDULER = None
 _CHAT_SEM = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_CHAT))
 _USAGE_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
@@ -1581,6 +1583,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     for slot in raccoon_settings.proxy_slots(DATA_DIR)],
                 "model_reasoning_efforts": raccoon_settings.model_reasoning_efforts(DATA_DIR),
                 "checkin_delay": list(raccoon_settings.checkin_delay_range(DATA_DIR)),
+                "scheduler": (SCHEDULER.status() if SCHEDULER is not None
+                              and hasattr(SCHEDULER, "status")
+                              else {"enabled": False, "tasks": {}}),
                 "base_url": rc.ORIGIN,
                 "image_model": rc.IMAGE_MODEL_ID,
                 "image_aliases": list(rc.IMAGE_ALIASES),
@@ -1605,6 +1610,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "stats": data.get("stats") or {},
                                     "models": data.get("models") or [],
                                     "base_url": rc.ORIGIN})
+        if path == "/admin/models":
+            # 面板模型页专用：完整目录字段（context_window / max_tokens / credits /
+            # billing_status / free_note / visible / 思考档位能力），不再从
+            # overview.models 的 {id,name} 二次裁剪；model_entries 会按需 ensure_models。
+            if not rc.configured_config(cfg):
+                return self._error(503, "小浣熊出口未启用：请在面板打开「启用」。")
+            entries = rc.model_entries(cfg)
+            pool = rc.pool_for(cfg["accounts_dir"], trigger_auto=False)
+            accounts = []
+            for acct in list(pool.accounts):
+                accounts.append({
+                    "uid": acct.uid,
+                    "nickname": acct.nickname or acct.uid,
+                    "disabled": bool(acct.disabled),
+                    "restricted": bool(acct.restricted()),
+                    "models": len(acct.models or []),
+                    "model_ids": [str(m.get("id") or "") for m in (acct.models or [])
+                                  if isinstance(m, dict) and m.get("id")],
+                    "disabled_models": list(acct.disabled_models or []),
+                    "models_fetched_at": acct.models_fetched_at or 0.0,
+                })
+            return self._json(200, {
+                "models": entries,
+                "catalog": rc.models_meta(cfg),
+                "accounts": accounts,
+                "default_model": rc.DEFAULT_MODEL,
+                "image_model": rc.IMAGE_MODEL_ID,
+                "image_aliases": list(rc.IMAGE_ALIASES),
+            })
         if path == "/admin/desktop/scan":
             return self._json(200, rc.desktop_scan(cfg))
         if path == "/admin/usage":
@@ -1732,7 +1766,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 # ---------------------------------------------------------------------------
 
 def main(argv=None):
-    global HOST, PORT, API_KEY, ADMIN_PASSWORD, DATA_DIR
+    global HOST, PORT, API_KEY, ADMIN_PASSWORD, DATA_DIR, SCHEDULER
     parser = argparse.ArgumentParser(description="商汤小浣熊 → OpenAI 兼容网关")
     parser.add_argument("--host", default=HOST)
     parser.add_argument("--port", type=int, default=PORT)
@@ -1776,6 +1810,7 @@ def main(argv=None):
         try:
             import raccoon_scheduler
             scheduler = raccoon_scheduler.start(DATA_DIR, log=log)
+            SCHEDULER = scheduler
         except Exception as exc:  # noqa: BLE001
             log("定时任务启动失败（不影响网关）：%r" % exc)
 
@@ -1787,6 +1822,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         log("收到中断，退出")
     finally:
+        SCHEDULER = None
         if scheduler is not None:
             scheduler.stop()
         httpd.server_close()

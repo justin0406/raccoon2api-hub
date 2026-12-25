@@ -40,6 +40,14 @@ class Scheduler(object):
         self._stop = threading.Event()
         self._threads = []
         self._workers = {}
+        self._lock = threading.Lock()
+        self._runtime = {}
+
+    def status(self):
+        """面板用只读运行态：每任务间隔/上次起止/结果/下次预计。"""
+        with self._lock:
+            tasks = {name: dict(info) for name, info in self._runtime.items()}
+        return {"enabled": True, "tasks": tasks}
 
     # ---- 任务体 -----------------------------------------------------------
 
@@ -90,16 +98,36 @@ class Scheduler(object):
             return TASK_HTTP_TIMEOUT
 
     def _run_once(self, name, fn):
+        ok = True
+        err = ""
+        started = time.time()
         try:
             fn()
         except rc.RaccoonError as exc:
+            ok = False
+            err = "失败：%s" % str(exc)[:200]
             self._log("定时任务 %s 失败：%s" % (name, str(exc)[:200]))
         except Exception as exc:  # noqa: BLE001 - 定时任务绝不能把网关带崩
+            ok = False
+            err = "异常：%r" % exc
             self._log("定时任务 %s 异常：%r" % (name, exc))
+        finally:
+            with self._lock:
+                rt = self._runtime.get(name)
+                if rt is not None:
+                    rt["running"] = False
+                    rt["last_ok"] = ok
+                    rt["last_error"] = err
+                    rt["last_duration"] = round(time.time() - started, 3)
+                    rt["last_done"] = time.time()
 
     def _loop(self, name, interval, fn):
         # 启动后先等一个随机相位，避免三个任务同时打上游
         first = min(interval, 5.0 + (hash(name) % 10))
+        with self._lock:
+            rt = self._runtime.get(name)
+            if rt is not None:
+                rt["next_run"] = time.time() + first
         if self._stop.wait(first):
             return
         worker = None
@@ -109,6 +137,11 @@ class Scheduler(object):
                 # 上一轮还卡着：本轮跳过，绝不再起一个（任务堆叠会打爆上游）
                 self._log("定时任务 %s 上一轮仍在运行，本轮跳过" % name)
             else:
+                with self._lock:
+                    rt = self._runtime.get(name)
+                    if rt is not None:
+                        rt["running"] = True
+                        rt["last_run"] = started
                 worker = threading.Thread(target=self._run_once, args=(name, fn),
                                           name="raccoon-%s-worker" % name, daemon=True)
                 self._workers[name] = worker
@@ -119,6 +152,10 @@ class Scheduler(object):
                               % (name, interval))
             elapsed = time.time() - started
             wait = max(MIN_INTERVAL, interval - elapsed)
+            with self._lock:
+                rt = self._runtime.get(name)
+                if rt is not None:
+                    rt["next_run"] = time.time() + wait
             if self._stop.wait(wait):
                 return
 
@@ -131,6 +168,13 @@ class Scheduler(object):
             ("checkin", _env_float("RACCOON_CHECKIN_INTERVAL",
                                    DEFAULT_CHECKIN_INTERVAL), self._checkin),
         ]
+        with self._lock:
+            self._runtime = {
+                name: {"interval": float(interval), "running": False,
+                       "last_run": 0.0, "last_done": 0.0, "last_ok": None,
+                       "last_error": "", "last_duration": 0.0, "next_run": 0.0}
+                for name, interval, _fn in tasks
+            }
         for name, interval, fn in tasks:
             thread = threading.Thread(target=self._loop, args=(name, interval, fn),
                                       name="raccoon-%s" % name, daemon=True)
