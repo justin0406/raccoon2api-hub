@@ -297,6 +297,31 @@ class ChatTest(GatewayBase):
         self.assertTrue(acct.view()["restricted"])
         self.assertAlmostEqual(acct.restricted_until - time.time(), 12 * 3600, delta=5)
 
+    def test_200114_model_service_denied_parks_account(self):
+        """403/200114「无权访问模型服务」：账号级限制停放，不按登录过期强刷重放。"""
+        self.state.chat_http_error = (403, {"code": 200114,
+                                            "message": "当前请求无权访问模型服务"})
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 429)
+        self.assertEqual((data.get("error") or {}).get("code"), "200114")
+        acct = self.pool().accounts[0]
+        self.assertTrue(acct.view()["restricted"])
+        self.assertEqual(acct.auth_err_count, 0)
+        diff = acct.restricted_until - time.time()
+        self.assertGreaterEqual(diff, 4 * 3600 - 5)
+        self.assertLessEqual(diff, 4 * 3600 + 600 + 5)
+        self.assertEqual(len(self.chat_requests()), 1)
+
+    def test_200114_stream_first_frame_parks_account(self):
+        self.state.sse_first_frame_error = {"code": 200114,
+                                            "message": "当前请求无权访问模型服务"}
+        status, _h, _raw = self.chat(stream=True)
+        self.assertEqual(status, 429)
+        acct = self.pool().accounts[0]
+        self.assertTrue(acct.view()["restricted"])
+        self.assertEqual(acct.auth_err_count, 0)
+        self.assertEqual(len(self.chat_requests()), 1)
+
     def test_usage_recorded(self):
         self.chat(stream=False)
         rows = gw.read_usage(10)

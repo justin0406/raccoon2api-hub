@@ -92,7 +92,8 @@ from raccoon_base import (
 from raccoon_http import (
     _OPENER_CACHE, _OPENER_LOCK, _DIRECT_OPENER, _opener,
     _quota_signal, _limiter_signal, _SERVICE_ERROR_RE, _service_error_signal,
-    _risk_control_code, _restricted_signal, _session_dead_signal, _rejection_signal,
+    _model_service_denied_signal, _risk_control_code, _restricted_signal,
+    _session_dead_signal, _rejection_signal,
     _content_filter_signal, _context_limit_signal, _param_error_signal, _queue_unavailable,
     _classify_error, _classify_stream_text, _error_text, _error_code, _raise_classified,
     _http, _json_http,

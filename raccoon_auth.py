@@ -61,6 +61,11 @@ def _refresh_once(acct, cfg, timeout=None):
     if _api._service_error_signal(text):
         raise _api.RaccoonServerError(
             "小浣熊续期服务暂时不可用：%s" % _api._error_text(raw), status=502, retryable=True)
+    if _api._model_service_denied_signal(text):
+        # 200114：账号级模型服务被拒，不是登录过期（不按 401 处理）
+        raise _api.RaccoonRestricted(
+            _api._error_text(raw) or "当前请求无权访问模型服务 [200114]",
+            status=403, code="200114")
     if "200113" in text:
         raise _api.RaccoonUpstreamError(
             "小浣熊续期短时限流：%s" % _api._error_text(raw), status=429, code="RATE_LIMIT")

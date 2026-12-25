@@ -92,6 +92,16 @@ def _risk_control_code(text):
     return ""
 
 
+def _model_service_denied_signal(text):
+    """200114「当前请求无权访问模型服务」：账号级模型服务被拒（不是登录过期）。
+
+    2026-12-23 起出现（magpie-community 0.1.44/0.1.45 #2917、Johorion 0.2.30、
+    wdvipa）：模型列表与全部对话都可能 403/200114，官方桌面端同样被拒。
+    """
+    raw = str(text or "")
+    return "200114" in raw or "无权访问模型服务" in raw
+
+
 def _restricted_signal(lower):
     """账号级风控（200108/200109）：必须先于通用 429 判定，否则会被当普通限流反复重试。"""
     for sig in ("200108", "200109", "非官方客户端", "临时限制使用",
@@ -177,6 +187,9 @@ def _classify_error(status, body_text):
     if _api._service_error_signal(lower):
         # 200901–200905 是上游自身服务错误：即使外层是 401/403 也不能踢账号下线
         return "server"
+    if _api._model_service_denied_signal(body_text):
+        # 200114 当前请求无权访问模型服务：账号级模型服务被拒，不是登录过期
+        return "model_denied"
     if (_api._restricted_signal(lower)
             or (status in (403, 429) and _api._risk_control_code(body_text))):
         return "restricted"
@@ -225,6 +238,8 @@ def _classify_stream_text(raw):
         return "busy"
     if _api._service_error_signal(raw):
         return "server"
+    if _api._model_service_denied_signal(raw):
+        return "model_denied"
     if _api._restricted_signal(lower) or _api._risk_control_code(raw):
         return "restricted"
     if _api._content_filter_signal(lower) and not _api._session_dead_signal(lower):
@@ -306,6 +321,11 @@ def _raise_classified(kind, status, message, code=None):
                               status=status or 403, code=code)
     if kind == "session_dead":
         raise _api.RaccoonAuthError(message, status=status or 401, code=code)
+    if kind == "model_denied":
+        # 200114：账号级模型服务被拒。不按登录过期强刷 token / 重放；
+        # 停放 TTL 走 note_restriction 的 restrict_ttl_seconds 兜底（默认 4h + jitter）。
+        raise _api.RaccoonRestricted(message or "当前请求无权访问模型服务 [200114]",
+                                     status=status or 403, code="200114")
     if kind == "restricted":
         risk_code = str(code or "")
         if risk_code not in _api.RISK_CONTROL_COOLDOWNS:
@@ -378,7 +398,7 @@ def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="",
         if kind == "none":
             kind = "client"
         status = {
-            "client": 400, "rejected": 403, "session_dead": 401,
+            "client": 400, "rejected": 403, "model_denied": 403, "session_dead": 401,
             "plan_limit": 429, "soft_rate": 429, "busy": 429,
             "restricted": 400, "not_found": 404,
         }.get(kind, 502)

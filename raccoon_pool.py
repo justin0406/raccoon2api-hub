@@ -910,7 +910,8 @@ class RaccoonPool(object):
         return delay
 
     def note_restriction(self, acct, message, ttl=None, code=None):
-        """账号级风控：200108=12h / 200109=4h，落盘；其它措辞回落可配 TTL。
+        """账号级限制/风控：200108=12h / 200109=4h，落盘；其它（含 200114 无权访问
+        模型服务）回落可配 TTL（restrict_ttl_seconds + jitter）。
 
         上游 #171 实测冷却期重试会续封，restricted_until 需跨重启保留；
         手工「解冷却」走 clear_cooldown，才清掉它。

@@ -56,7 +56,7 @@ class RaccoonUpstreamError(RaccoonError):
 
 
 class RaccoonRestricted(RaccoonError):
-    """账号级风控限制（200108/200109）：换模型无效，窗口内重试只会加深标记。"""
+    """账号级限制（200108/200109 风控、200114 无权访问模型服务）：换模型无效，窗口内重试只会加深标记。"""
 
 
 class RaccoonRejected(RaccoonError):

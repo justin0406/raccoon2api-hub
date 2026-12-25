@@ -113,7 +113,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 出站 | `chat_extra_fields` | `[]` | 白名单外额外放行的顶层字段 |
 | 稳定性 | `loop_guard` | true | 思考复读守卫 |
 | 稳定性 | `reasoning_escalation` | true | 正文空 + `finish=length` 时抬到 8192 重试一次 |
-| 稳定性 | `restrict_ttl_seconds` / `restrict_jitter_seconds` | 14400 / 600 | 仅无业务码的泛化风控措辞用这对兜底 TTL；识别 `200108` → 12h、`200109` → 4h 固定整号停手。`restricted_until` 写 `state.json`（跨重启），冷却期内 keepalive/签到/积分/目录刷新全停手；面板「解冷却」或 `clear_cooldown` 才手工清 |
+| 稳定性 | `restrict_ttl_seconds` / `restrict_jitter_seconds` | 14400 / 600 | 无业务码的泛化风控措辞与 `200114`（无权访问模型服务）用这对兜底 TTL；识别 `200108` → 12h、`200109` → 4h 固定整号停手。`restricted_until` 写 `state.json`（跨重启），冷却期内 keepalive/签到/积分/目录刷新全停手；面板「解冷却」或 `clear_cooldown` 才手工清 |
 | 生图 | `image_limiter_retries` / `image_limiter_wait_seconds` | 3 / 2 | 限流原地重试 |
 | 生图 | `image_timeout_retries` | 2 | 超时同号重试（不换号） |
 | 生图 | `image_cost_points` | 0 | 单张图预估积分；>0 时余额不够就**当场拒**（不发起上游调用）；留 0 则在首次生图成功后用余额差值自动校准 |
@@ -128,7 +128,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 超时 | `timeout_seconds` / `stream_timeout_seconds` / `image_timeout_seconds` | 30 / 600 / 300 | 这三项是 socket / 单次读超时；对话流式正文另受 `RACCOON_CHAT_DEADLINE_SECONDS` 的请求总预算约束（到点 504 RaccoonTimeout 收尾） |
 | 流式 | `stream_heartbeat_seconds` | 15 | 上游静默超过 N 秒补一条 SSE 注释保活帧 `: keep-alive`（0 = 关闭）；只在首帧之后发，不切断 JSON 行 |
 | 流式 | `body_timeout_seconds` | 300 | 上游正文超时：流式是首帧后相邻数据空闲上限，非流式是读完正文的总预算（0 = 关闭，回落到 `stream_timeout_seconds`）；**无正文超时先同账号重试一次、再换账号一次**，usage 打 `auto_retry`，面板显示「自动重试」 |
-| 告警 | `alert_webhook_url` | 空 | 账号级风控/封禁（200108/200109）推送到 webhook，留空关闭 |
+| 告警 | `alert_webhook_url` | 空 | 账号级风控/封禁（200108/200109/200114）推送到 webhook，留空关闭 |
 | 告警 | `alert_webhook_kind` | `json` | 载荷格式：`json`（原文）/ `feishu` / `wecom` |
 | 告警 | `alert_dedup_seconds` | 1800 | 同一 uid 同一事件的去重窗口 |
 | 其他 | `client_version` / `callback_base` / `client_dirs` | — | 客户端版本号、OAuth 回调基址、桌面端额外扫描目录 |
@@ -198,6 +198,7 @@ tests/                测试套件与假上游
 | 思考控制只走 `extra_body.thinking` | XcodeFish、misakano7545、xiuchuan666 | `_normalize_thinking`（`reasoning_effort` / `enable_thinking` / 顶层 `thinking` 统一翻译） |
 | `max_tokens` 范围从错误里读、只夹一次 | flying-dragon-ai、niyou、ShourGG | `_clamp_max_tokens` |
 | 账号级风控分档 + 整号停手 | flying-dragon-ai、ShourGG；niyou #171 修正 | `RaccoonRestricted` + `note_restriction`：200108 12h / 200109 4h，`restricted_until` 写 `state.json`；无业务码仍回落 `restrict_ttl_seconds` + jitter。冷却期内 keepalive/签到/积分/目录刷新不触网（旧「只放内存」做法已被 #171 取代） |
+| `200114` 账号级模型服务被拒分流 | magpie-community/plugins 0.1.44–0.1.45（#2917）、Johorion 0.2.30、wdvipa（2026-12-23~25） | `_classify_error` / `_classify_stream_text` 新增 `model_denied`：HTTP 403、HTTP 200 业务信封、流式首帧或续期响应带 `200114` /「无权访问模型服务」→ `RaccoonRestricted(code="200114")`，不按 `session_dead` 强刷 token / 重放；停放走 `restrict_ttl_seconds` + jitter（默认 4h），落盘 `restricted_until`，对话/生图换号 |
 | 设备绑定走 `/devices_current_bind` | flying-dragon-ai、BlackTor | `bind_device`（`100002` 已绑定算成功） |
 | 生图/改图完整实现 + 限流原地重试 | rsfree、niyou | `generate_image` / `edit_image` + `_post_image` 重试 |
 | 生图派发前预算预检（硬下限） | niyou（`9608508`，`remain - cost >= reserve`） | `_image_cost_block` + `_learn_image_cost` |

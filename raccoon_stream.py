@@ -1055,7 +1055,7 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
                 kind = "server"
             _api._raise_classified(
                 kind,
-                403 if kind == "rejected" else (
+                403 if kind in ("rejected", "model_denied") else (
                     429 if kind in ("plan_limit", "soft_rate") else 502),
                 _api._error_text(raw_str.encode("utf-8")),
                 code=(_api._error_code(wrapped)
@@ -1089,7 +1089,7 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
             kind = _api._classify_stream_text(raw_str)
             if kind == "none":
                 kind = "server"
-            status = 403 if kind == "rejected" else (
+            status = 403 if kind in ("rejected", "model_denied") else (
                 429 if kind in ("plan_limit", "soft_rate") else (
                     401 if kind == "session_dead" else 502))
             _api._raise_classified(kind, status, _api._error_text(raw_str.encode("utf-8")),

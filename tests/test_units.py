@@ -146,6 +146,36 @@ class ClassifyErrorTest(unittest.TestCase):
             rc._classify_stream_text('{"code":200108,"message":"非官方客户端"}'),
             "restricted")
 
+    def test_200114_is_model_service_denied_not_session_dead(self):
+        """200114「当前请求无权访问模型服务」：账号级模型服务被拒，不是登录过期。"""
+        body = '{"code":200114,"message":"当前请求无权访问模型服务"}'
+        self.assertEqual(rc._classify_error(403, body), "model_denied")
+        self.assertEqual(rc._classify_error(400, body), "model_denied")
+        self.assertEqual(rc._classify_stream_text(body), "model_denied")
+        self.assertNotEqual(rc._classify_error(403, body), "session_dead")
+        self.assertTrue(rc._model_service_denied_signal("当前请求无权访问模型服务"))
+        self.assertFalse(rc._model_service_denied_signal('{"code":200113}'))
+
+    def test_200114_raises_restricted_keeping_code(self):
+        from unittest import mock
+        raw = '{"code":200114,"message":"当前请求无权访问模型服务"}'.encode("utf-8")
+        with mock.patch.object(rc, "_http", lambda *a, **k: (403, raw)):
+            with self.assertRaises(rc.RaccoonRestricted) as ctx:
+                rc._json_http("GET", "https://example.invalid/x", {})
+        self.assertEqual(ctx.exception.code, "200114")
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertIn("无权访问模型服务", str(ctx.exception))
+        # HTTP 200 业务信封同样分流，不落到 client / session_dead
+        with mock.patch.object(rc, "_http", lambda *a, **k: (200, raw)):
+            with self.assertRaises(rc.RaccoonRestricted) as ctx:
+                rc._json_http("GET", "https://example.invalid/x", {})
+        self.assertEqual(ctx.exception.code, "200114")
+        self.assertEqual(ctx.exception.status, 403)
+        with self.assertRaises(rc.RaccoonRestricted) as ctx:
+            rc._raise_classified("model_denied", 403, "")
+        self.assertEqual(ctx.exception.code, "200114")
+        self.assertIn("200114", str(ctx.exception))
+
     def test_credit_exhausted_business_code_1000007(self):
         # 400 + code 1000007 是账号池余额不足（消息被转译时也要认业务码）
         body = '{"error":{"code":1000007,"message":"account balance error","type":"invalid_request_error"}}'
@@ -535,6 +565,12 @@ class RestrictionTest(unittest.TestCase):
         import time
         time.sleep(0.05)
         self.assertTrue(self.acct.healthy())
+
+    def test_200114_uses_configurable_restrict_ttl(self):
+        delay = self.pool.note_restriction(
+            self.acct, "当前请求无权访问模型服务", code="200114")
+        self.assertEqual(delay, 600.0)
+        self.assertTrue(self.acct.view()["restricted"])
 
     def test_risk_control_codes_and_cooldown_lengths(self):
         self.assertEqual(rc._risk_control_code('{"code":200109,"message":"x"}'), "200109")
@@ -1890,6 +1926,12 @@ class UpstreamSignalsAndHeadersTest(unittest.TestCase):
         self.assertEqual(exc.status, 429)
         exc = run(200, {"code": 200109, "message": "临时限制使用"})
         self.assertIsInstance(exc, rc.RaccoonRestricted)
+        exc = run(200, {"code": 200114, "message": "当前请求无权访问模型服务"})
+        self.assertIsInstance(exc, rc.RaccoonRestricted)
+        self.assertEqual(exc.code, "200114")
+        exc = run(403, {"code": 200114, "message": "当前请求无权访问模型服务"})
+        self.assertIsInstance(exc, rc.RaccoonRestricted)
+        self.assertNotIsInstance(exc, rc.RaccoonAuthError)
         exc = run(200, {"code": 299999, "message": "unknown business code"})
         self.assertIsInstance(exc, rc.RaccoonUpstreamError)
         self.assertNotIsInstance(exc, rc.RaccoonAuthError)
