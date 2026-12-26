@@ -58,6 +58,7 @@ import raccoon_compact_guard as rcg
 import raccoon_loopguard
 import raccoon_media
 import raccoon_settings
+import raccoon_stay
 
 VERSION = "1.0.0"
 
@@ -985,6 +986,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                         "data_dir": DATA_DIR})
             if path == "/auth/callback":
                 return self._oauth_callback_get(params)
+            if path == "/claim/stay.user.js":
+                body = raccoon_stay.render(self._public_origin()).encode("utf-8")
+                return self._send(200, body, "application/javascript; charset=utf-8",
+                                  {"Cache-Control": "no-store",
+                                   "X-Content-Type-Options": "nosniff"})
             if path.startswith("/claim/bm/"):
                 return self._claim_bookmark(path[len("/claim/bm/"):])
             if path in ("/v1/models", "/models"):
@@ -1682,6 +1688,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, {"rows": rows, "summary": usage_summary(rows),
                                     "live": _LIVE.snapshot()})
         return self._error(404, "unknown admin endpoint: %s" % path)
+
+    def _public_origin(self):
+        """外部访问来源（用于渲染 Stay 用户脚本里的网关地址）。"""
+        proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto not in ("http", "https"):
+            proto = "https" if hasattr(self.connection, "getpeercert") else "http"
+        host = str(self.headers.get("Host") or "").strip()
+        if not host or any(ch in host for ch in "\r\n /\\"):
+            try:
+                host = "127.0.0.1:%d" % self.server.server_address[1]
+            except Exception:
+                host = "localhost"
+        return "%s://%s" % (proto, host)
 
     def _claim_bookmark(self, ticket):
         """免登录领取书签：一次性票据换该账号 access_token（只给官方页跨域读）。

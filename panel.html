@@ -653,9 +653,14 @@ a.tag { text-decoration: none; cursor: pointer; }
             <a id="bmLink" class="bm-link" href="#" draggable="true" title="拖到书签栏；在官方领取页点击它即可代入当前账号 Cookie">小浣熊领取</a>
             <span class="hint">把按钮拖到书签栏（或右键复制链接地址，手工新建书签）。</span>
           </div>
+          <div class="flex" style="margin-top:12px">
+            <button id="btnCopyStay" class="xs">复制 Stay 脚本</button>
+            <a class="hint" id="stayDownload" href="/claim/stay.user.js" download="raccoon_claim.user.js">下载 .user.js</a>
+            <span class="hint">Stay（Safari）/ Tampermonkey / Violentmonkey 通用；装上后官方页自动代入 Cookie，无需点书签。</span>
+          </div>
           <ol class="bm-steps">
             <li>在面板点「领取」（顶部横幅或账号行）→ 自动打开官方领取页。</li>
-            <li>在官方页点一下书签栏的「小浣熊领取」→ 自动写入该账号 Cookie 并刷新，无需登录。</li>
+            <li>在官方页点一下书签栏的「小浣熊领取」（已装 Stay 脚本则自动完成）→ 写入该账号 Cookie 并刷新，无需登录。</li>
             <li>点页面「领取积分」过验证码 → 回到面板自动回读确认。</li>
           </ol>
         </div>
@@ -1130,7 +1135,7 @@ function renderClaimBar(rows) {
     ? (manual[0].nickname || manual[0].uid)
     : `${manual.length} 个账号`;
   $('claimText').textContent =
-    `${who} 今日 ${pts} 积分待领取：点「领取」→ 官方页点书签「小浣熊领取」→ 点「领取积分」过验证码 → 本页自动确认`;
+    `${who} 今日 ${pts} 积分待领取：点「领取」→ Stay 脚本自动 / 书签「小浣熊领取」代入 Cookie → 点「领取积分」过验证码 → 本页自动确认`;
   const url = (manual[0].checkin || {}).claim_url || CLAIM_PAGE_FALLBACK;
   $('claimLink').href = url;
   $('claimLink').dataset.claim = manual[0].uid;
@@ -1223,6 +1228,21 @@ function renderBookmarklet() {
   if (el) el.href = buildBookmarkletHref();
 }
 
+function copyText(text, done) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else fallbackCopy(text, done);
+}
+
+$('btnCopyStay').addEventListener('click', async () => {
+  try {
+    const res = await fetch('/claim/stay.user.js', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const text = await res.text();
+    copyText(text, () => toast('已复制 Stay 脚本：在 Stay / 油猴里新建脚本并粘贴保存'));
+  } catch (e) { toast('获取脚本失败：' + e.message, true); }
+});
+
 async function openClaim(uid) {
   if (!uid) return;
   // 先同步开空白窗（保住用户手势，避免弹窗拦截），拿到票据后再导航
@@ -1238,7 +1258,7 @@ async function openClaim(uid) {
       return;
     }
     startClaimWatch(uid);
-    toast('已打开官方领取页：点书签栏「小浣熊领取」代入 Cookie → 点「领取积分」→ 过验证码');
+    toast('已打开官方领取页：已装 Stay 脚本会自动代入 Cookie；否则点书签「小浣熊领取」→ 点「领取积分」→ 过验证码');
   } catch (e) {
     try { if (w) w.close(); } catch (err) {}
     window.open(claimUrlOf(uid), '_blank', 'noopener');

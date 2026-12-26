@@ -852,6 +852,24 @@ class AdminTest(GatewayBase):
                          "https://xiaohuanxiong.com")
         self.assertIn("过期", again["error"])
 
+    def test_stay_userscript_rendered_with_request_origin(self):
+        status, hdrs, raw = H.call(self.base, "GET", "/claim/stay.user.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", hdrs.get("Content-Type", ""))
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+        text = raw.decode("utf-8")
+        for marker in ("// ==UserScript==", "@match        https://xiaohuanxiong.com/*",
+                       "@run-at       document-start", "@grant        none", "@noframes"):
+            self.assertIn(marker, text)
+        self.assertIn("var GATEWAY = '" + self.base + "'", text)
+        self.assertIn("/claim/bm/", text)
+        self.assertNotIn("__GATEWAY_ORIGIN__", text)
+        # 反代协议：X-Forwarded-Proto https → 脚本内网关地址用 https
+        status, _h, raw2 = H.call(self.base, "GET", "/claim/stay.user.js",
+                                  headers={"X-Forwarded-Proto": "https"})
+        hostpart = self.base.split("://", 1)[1]
+        self.assertIn("var GATEWAY = 'https://" + hostpart + "'", raw2.decode("utf-8"))
+
     def test_claim_ticket_expiry_and_auth(self):
         status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
                                        body={"uid": "10086"}, headers=self.auth)
