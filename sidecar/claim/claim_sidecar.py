@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 ORIGIN = "https://xiaohuanxiong.com"
 BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 DEFAULT_UA = (
@@ -72,8 +72,9 @@ MAX_BODY_BYTES = 65536
 MAX_ATTEMPTS_PER_UID_PER_DAY = max(1, int(os.environ.get("CLAIM_MAX_ATTEMPTS_PER_UID", "5")))
 # 一批跑超过这么久就放弃剩余账号并释放锁（看门狗）。
 BATCH_WATCHDOG_SECONDS = max(60, int(os.environ.get("CLAIM_BATCH_WATCHDOG_SECONDS", "1800")))
-# 只有这两种结局才刹车：其它失败（超时 / 脚本错误）不该让后面的账号全部漏领。
-BRAKE_OUTCOMES = ("captcha", "auth_required")
+# 批次策略（v0.1.1）：单号失败（captcha / auth_required / 超时 / 脚本错误）只记 failures
+# 并继续尝试下一个账号；2026-12-26 08:05 首号 3 次滑块被拒 (1000201) 后「失败即停」
+# 曾让第二个号连试都没试。看门狗与批次级异常仍会中止剩余账号。
 # 账号同步脚本失败时在账号目录留下的标记：侧车看到就延后本轮定时任务。
 SYNC_FAILED_MARKER = ".sync-failed"
 
@@ -664,13 +665,8 @@ class Sidecar:
                     rec.get("elapsed_ms"), str(rec.get("message"))[:160]))
                 if not rec.get("ok") and rec.get("outcome") not in ("done", "claimed"):
                     summary["failures"] = int(summary.get("failures") or 0) + 1
-                    if rec.get("outcome") in BRAKE_OUTCOMES:
-                        # 只有验证码 / 登录失效才刹车：超时、脚本错误之类的失败
-                        # 不该让后面的账号全部漏领。
-                        summary["ok"] = False
-                        summary["outcome"] = "stopped_after_failure"
-                        summary["stopped_uid"] = uid
-                        break
+                    # 单号验证码失败 / 需重登 / 超时 / 脚本错误都只记 failures，
+                    # 不再刹车：后面的账号仍按计划尝试（看门狗与批次级异常除外）。
                 if idx < len(accounts) - 1:
                     delay = (self.account_delay if self.account_delay is not None
                              else random.uniform(4.0, 8.0))
@@ -738,8 +734,9 @@ class Sidecar:
                         res = self.run_batch(trigger="schedule", schedule_key=key)
                         if res.get("outcome") == "busy":
                             continue
-                        log("scheduled run finished: outcome=%s accounts=%d" % (
-                            res.get("outcome"), len(res.get("accounts") or [])))
+                        log("scheduled run finished: outcome=%s accounts=%d failures=%d" % (
+                            res.get("outcome"), len(res.get("accounts") or []),
+                            int(res.get("failures") or 0)))
             except Exception as exc:  # noqa: BLE001
                 log("scheduler error: %r" % (exc,))
             self.stop_event.wait(15)

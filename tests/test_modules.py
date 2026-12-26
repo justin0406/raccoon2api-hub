@@ -542,7 +542,42 @@ class SidecarBatchTest(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res.get("failures"), 1)
 
-    def test_captcha_still_brakes(self):
+    def test_captcha_failure_does_not_stop_remaining_accounts(self):
+        for uid in ("1001", "1002"):
+            self._write_account(uid)
+
+        def runner(path, uid):
+            self.calls.append(uid)
+            if uid == "1001":
+                return {"ok": False, "outcome": "captcha", "message": "slider failed"}
+            return {"ok": True, "outcome": "claimed", "credit": 300}
+
+        app = self._app(runner=runner)
+        res = app.run_batch()
+        self.assertEqual(self.calls, ["1001", "1002"],
+                         "单号滑块失败只记失败，不能让后面的账号全部漏领")
+        self.assertEqual(res["outcome"], "completed")
+        self.assertEqual(res.get("failures"), 1)
+        self.assertEqual(res["accounts"][0]["outcome"], "captcha")
+        self.assertEqual(res["accounts"][1]["outcome"], "claimed")
+
+    def test_auth_required_failure_does_not_stop_remaining_accounts(self):
+        for uid in ("1001", "1002"):
+            self._write_account(uid)
+
+        def runner(path, uid):
+            self.calls.append(uid)
+            if uid == "1001":
+                return {"ok": False, "outcome": "auth_required", "message": "login"}
+            return {"ok": True, "outcome": "claimed", "credit": 300}
+
+        app = self._app(runner=runner)
+        res = app.run_batch()
+        self.assertEqual(self.calls, ["1001", "1002"])
+        self.assertEqual(res.get("failures"), 1)
+        self.assertEqual(res["accounts"][1]["outcome"], "claimed")
+
+    def test_all_accounts_captcha_fail_still_completes_batch(self):
         for uid in ("1001", "1002"):
             self._write_account(uid)
 
@@ -552,9 +587,10 @@ class SidecarBatchTest(unittest.TestCase):
 
         app = self._app(runner=runner)
         res = app.run_batch()
-        self.assertEqual(self.calls, ["1001"])
-        self.assertEqual(res["outcome"], "stopped_after_failure")
-        self.assertEqual(res["stopped_uid"], "1001")
+        self.assertEqual(self.calls, ["1001", "1002"])
+        self.assertEqual(res["outcome"], "completed")
+        self.assertEqual(res.get("failures"), 2)
+        self.assertNotIn("stopped_after_failure", res.get("outcome"))
 
     def test_watchdog_gives_up_remaining_accounts(self):
         for uid in ("1001", "1002", "1003"):

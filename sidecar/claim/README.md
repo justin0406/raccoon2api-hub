@@ -3,7 +3,7 @@
 独立于网关的每日积分领取容器：**cst-hk 跑浏览器**（2C/1974MB，Docker 26.1.5 + Compose v5.8.1，2026-12-22 安装），**aliyun-hk 只做账号只读副本同步与网关**。
 
 - 镜像：`ghcr.io/justin0406/raccoon2api-hub-claim:latest`（linux/amd64，Python 3.11 + Playwright 1.60 + Chromium）
-- 代码：`claim_sidecar.py`（HTTP `127.0.0.1:8793`：`/health`、`/status`、`POST /claim`；只读 `/data/raccoon`，状态在 `/state`，串行、单账号失败即停）+ `tools/claim_slider/raccoon_claim_slider.py`（官方页面 UI，`captcha_param` 只在页面回调内提交）
+- 代码：`claim_sidecar.py`（HTTP `127.0.0.1:8793`：`/health`、`/status`、`POST /claim`；只读 `/data/raccoon`，状态在 `/state`，串行、单号失败记录后继续下一个账号）+ `tools/claim_slider/raccoon_claim_slider.py`（官方页面 UI，`captcha_param` 只在页面回调内提交）
 - cst-hk 目录 `/root/raccoon-claim/`：`compose.yml`（本目录 `compose.yml`）、`accounts/`（10001:10001 / 700，同步来的凭据副本）、`state/`（state.json、失败截图、原型日志）
 - 默认每天 **08:05（Asia/Shanghai）** 自动跑一轮（`CLAIM_SCHEDULE_WINDOW_MINUTES=10`）；`CLAIM_BROWSER_CHANNEL=chromium`（完整 Chromium 新无头）
 - aliyun-hk 侧：`/root/raccoon2api/sync-claim-accounts.sh` + root cron `50 7 * * *`（cron 已 `active`），通过 `/root/.ssh/id_ed25519_cst_hk`（cst-hk `authorized_keys` 带 `from="47.83.16.159"`）用 tar-over-ssh 覆盖同步账号 JSON（`state.json` / `provider-catalog.json` 除外），不写网关数据目录
@@ -43,6 +43,13 @@ ssh cst-hk 'cd /root/raccoon-claim && docker compose pull && docker compose up -
 4. 账号同步脚本的新版在同步失败时会写远端 `.sync-failed` 标记（侧车据此延后本轮定时任务）。
    需把本目录 `sync-accounts.sh` 部署到 aliyun-hk 的 `/root/raccoon2api/sync-claim-accounts.sh`
    （旧版不会写标记）。
+
+## 2026-12-26：单号失败不再刹车（v0.1.1）
+
+当天 08:05 定时轮：`8364375` 三次滑块均 `1000201 captcha_invalid`，旧版 `stopped_after_failure`
+让 `8457879` 完全没被尝试（两号当日都保持 `claimable`、各待领 300）。改为单号失败（`captcha` /
+`auth_required` / `超时` / 脚本错误）只记 `failures` 并继续下一个账号；`outcome` 仍为 `completed`，
+批次级异常与看门狗（`watchdog_timeout`）仍会中止剩余账号。`/health` 的 `version` 升为 `0.1.1`。
 
 ## 2026-12-22 实测记录
 
