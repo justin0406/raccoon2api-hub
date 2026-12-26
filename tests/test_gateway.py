@@ -826,6 +826,50 @@ class AdminTest(GatewayBase):
                                        body={}, headers=self.auth)
         self.assertEqual(status, 200)
 
+    def test_claim_ticket_issues_single_use_bookmark_token(self):
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                       body={"uid": "10086"}, headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        ticket = data["ticket"]
+        self.assertTrue(ticket)
+        self.assertEqual(data["url"], rc.CLAIM_PAGE + "#rc_ticket=" + ticket)
+        self.assertGreater(data["expires_in"], 0)
+        # 书签在官方页上下文调用：无管理鉴权也能用票据换 token，但 CORS 必须精确限官方页
+        status, hdrs, got = H.call_json(self.base, "GET", "/claim/bm/" + ticket)
+        self.assertEqual(status, 200)
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["uid"], "10086")
+        self.assertTrue(got["token"])
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"),
+                         "https://xiaohuanxiong.com")
+        self.assertIn("no-store", hdrs.get("Cache-Control", ""))
+        # 单次消费：同一票据第二次失效，错误响应也带 CORS（书签才能读到原因）
+        status, hdrs, again = H.call_json(self.base, "GET", "/claim/bm/" + ticket)
+        self.assertEqual(status, 404)
+        self.assertFalse(again["ok"])
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"),
+                         "https://xiaohuanxiong.com")
+        self.assertIn("过期", again["error"])
+
+    def test_claim_ticket_expiry_and_auth(self):
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                       body={"uid": "10086"}, headers=self.auth)
+        ticket = data["ticket"]
+        gw._CLAIM_TICKETS[ticket]["exp"] = time.time() - 1
+        status, hdrs, got = H.call_json(self.base, "GET", "/claim/bm/" + ticket)
+        self.assertEqual(status, 404)
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"),
+                         "https://xiaohuanxiong.com")
+        # 无管理会话不能签发票据
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                     body={"uid": "10086"})
+        self.assertEqual(status, 401)
+        # 不存在账号 → 404
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                     body={"uid": "nope"}, headers=self.auth)
+        self.assertEqual(status, 404)
+
     def test_test_endpoint(self):
         status, _h, data = H.call_json(self.base, "POST", "/admin/test",
                                        body={}, headers=self.auth)

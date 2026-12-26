@@ -95,6 +95,13 @@ _SESSION_SECRET = secrets.token_bytes(32)
 _SESSION_TTL = 12 * 3600
 #: 进程内定时任务实例（main() 启动后挂上；/admin/state 只读暴露运行态）
 SCHEDULER = None
+#: 免登录领取书签的一次性票据：短 TTL、单次消费、绑定 uid；/claim/bm/<ticket>
+#: 只在官方页（https://xiaohuanxiong.com）跨域读取，绝不能改成 Access-Control-Allow-Origin: *。
+CLAIM_TICKET_TTL = float(os.environ.get("RACCOON_CLAIM_TICKET_TTL", "300"))
+CLAIM_BOOKMARK_ORIGIN = "https://xiaohuanxiong.com"
+_CLAIM_TICKETS = {}
+_CLAIM_TICKETS_LOCK = threading.Lock()
+_CLAIM_TICKETS_MAX = 256
 _CHAT_SEM = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_CHAT))
 _USAGE_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
@@ -724,6 +731,29 @@ def _allow_insecure():
         "1", "true", "yes", "on")
 
 
+def _issue_claim_ticket(uid, ttl=None):
+    """签发一次性领取票据（内存态、短 TTL、单次消费）；返回 (ticket, ttl)。"""
+    ttl = CLAIM_TICKET_TTL if ttl is None else float(ttl)
+    now = time.time()
+    ticket = secrets.token_urlsafe(24)
+    with _CLAIM_TICKETS_LOCK:
+        for key in [k for k, v in _CLAIM_TICKETS.items() if float(v.get("exp") or 0) <= now]:
+            _CLAIM_TICKETS.pop(key, None)
+        while len(_CLAIM_TICKETS) >= _CLAIM_TICKETS_MAX:
+            _CLAIM_TICKETS.pop(next(iter(_CLAIM_TICKETS)), None)
+        _CLAIM_TICKETS[ticket] = {"uid": str(uid), "exp": now + ttl}
+    return ticket, ttl
+
+
+def _consume_claim_ticket(ticket):
+    """取出并作废票据；过期/不存在返回空串。"""
+    with _CLAIM_TICKETS_LOCK:
+        rec = _CLAIM_TICKETS.pop(str(ticket or ""), None)
+    if not rec or float(rec.get("exp") or 0) <= time.time():
+        return ""
+    return str(rec.get("uid") or "")
+
+
 def _merge_masked_slots(submitted):
     """面板回填的脱敏代理地址不得覆盖落盘明文。
 
@@ -955,6 +985,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                         "data_dir": DATA_DIR})
             if path == "/auth/callback":
                 return self._oauth_callback_get(params)
+            if path.startswith("/claim/bm/"):
+                return self._claim_bookmark(path[len("/claim/bm/"):])
             if path in ("/v1/models", "/models"):
                 if not self._api_key_ok():
                     return self._error(401, "invalid api key", "authentication_error")
@@ -1651,6 +1683,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "live": _LIVE.snapshot()})
         return self._error(404, "unknown admin endpoint: %s" % path)
 
+    def _claim_bookmark(self, ticket):
+        """免登录领取书签：一次性票据换该账号 access_token（只给官方页跨域读）。
+
+        浏览器不能从本域给 xiaohuanxiong.com 写 cookie（RFC 6265），所以书签必须
+        在官方页上下文里执行：把票据放 URL hash / window.name 传入，再由书签 fetch
+        本接口拿 token 写 document.cookie。票据单次消费、短 TTL、绑定 uid；响应 CORS
+        精确限定 https://xiaohuanxiong.com。
+        """
+        cors = {"Access-Control-Allow-Origin": CLAIM_BOOKMARK_ORIGIN,
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer"}
+        uid = _consume_claim_ticket(ticket)
+        if not uid:
+            return self._json(404, {"ok": False,
+                                    "error": "领取票据无效或已过期，请回面板重新点「领取」"}, cors)
+        cfg = rc.load_config(DATA_DIR)
+        acct = rc.pool_for(cfg["accounts_dir"], trigger_auto=False).get(uid)
+        if acct is None:
+            return self._json(404, {"ok": False, "error": "账号不存在"}, cors)
+        token = acct.access_token() or ""
+        if not token:
+            return self._json(409, {"ok": False,
+                                    "error": "账号缺少 access_token，请重新导入或登录"}, cors)
+        return self._json(200, {"ok": True, "uid": uid, "token": token}, cors)
+
     # ---- 管理面 POST ------------------------------------------------------
 
     def _admin_post(self, path):
@@ -1719,6 +1776,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, rc.refresh_credits(cfg, uids=uids))
         if path == "/admin/accounts/checkin":
             return self._json(200, rc.checkin(cfg, uid, uids=uids))
+        if path == "/admin/accounts/claim-ticket":
+            if not uid:
+                return self._error(400, "uid required")
+            pool = rc.pool_for(cfg["accounts_dir"], trigger_auto=False)
+            acct = pool.get(uid)
+            if acct is None:
+                return self._error(404, "account not found")
+            rc._ensure_token(acct, cfg)
+            if not acct.access_token():
+                return self._error(409, "账号缺少 access_token，请重新导入或登录")
+            ticket, ttl = _issue_claim_ticket(uid)
+            return self._json(200, {
+                "ok": True, "uid": uid, "ticket": ticket,
+                "url": "%s#rc_ticket=%s" % (rc.CLAIM_PAGE, ticket),
+                "expires_in": int(ttl),
+            })
         if path == "/admin/accounts/set-all":
             return self._json(200, rc.set_all(
                 cfg, bool(payload.get("enabled")), uids=uids,

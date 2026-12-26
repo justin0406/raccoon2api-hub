@@ -356,6 +356,13 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .tag.bad { background: var(--bad-soft); color: var(--bad); }
 .tag.mute { background: var(--surface-2); color: var(--ink-3); border: 1px solid var(--line); }
 a.tag { text-decoration: none; cursor: pointer; }
+.bm-link {
+  display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border-radius: 8px;
+  background: var(--accent); color: var(--accent-ink); font-weight: 650; text-decoration: none;
+  border: 1px solid var(--accent); cursor: grab; user-select: none;
+  box-shadow: 0 2px 10px -4px color-mix(in srgb, var(--accent) 60%, transparent);
+}
+.bm-steps { margin: 10px 0 0; padding-left: 18px; color: var(--ink-3); font-size: 12px; line-height: 1.9; }
 
 /* ── 待领横幅 ─────────────────────────────────────────────────────── */
 #claimBar {
@@ -634,6 +641,23 @@ a.tag { text-decoration: none; cursor: pointer; }
             </tr></thead>
             <tbody id="acctBody"></tbody>
           </table>
+        </div>
+      </div>
+      <div class="box">
+        <header>
+          <h3>免登录领取书签</h3>
+          <span class="note">一次性票据 · 5 分钟有效 · 不保存账号密码</span>
+        </header>
+        <div class="pad">
+          <div class="flex">
+            <a id="bmLink" class="bm-link" href="#" draggable="true" title="拖到书签栏；在官方领取页点击它即可代入当前账号 Cookie">小浣熊领取</a>
+            <span class="hint">把按钮拖到书签栏（或右键复制链接地址，手工新建书签）。</span>
+          </div>
+          <ol class="bm-steps">
+            <li>在面板点「领取」（顶部横幅或账号行）→ 自动打开官方领取页。</li>
+            <li>在官方页点一下书签栏的「小浣熊领取」→ 自动写入该账号 Cookie 并刷新，无需登录。</li>
+            <li>点页面「领取积分」过验证码 → 回到面板自动回读确认。</li>
+          </ol>
         </div>
       </div>
     </section>
@@ -1106,7 +1130,7 @@ function renderClaimBar(rows) {
     ? (manual[0].nickname || manual[0].uid)
     : `${manual.length} 个账号`;
   $('claimText').textContent =
-    `${who} 今日 ${pts} 积分待领取：打开官方页面 → 点「领取积分」→ 过验证码 → 本页自动确认`;
+    `${who} 今日 ${pts} 积分待领取：点「领取」→ 官方页点书签「小浣熊领取」→ 点「领取积分」过验证码 → 本页自动确认`;
   const url = (manual[0].checkin || {}).claim_url || CLAIM_PAGE_FALLBACK;
   $('claimLink').href = url;
   $('claimLink').dataset.claim = manual[0].uid;
@@ -1175,11 +1199,52 @@ function startClaimWatch(uid) {
   w.timers.push(setTimeout(() => recheckClaim(uid, true), CLAIM_WATCH_MS));
 }
 
-function openClaim(uid) {
+// 免登录领取书签（在官方页上下文执行）：从 window.name / URL hash 取一次性票据，
+// 向本网关换该账号 access_token 写入 xiaohuanxiong.com 的 cookie 后刷新。
+function buildBookmarkletHref() {
+  const origin = location.origin;
+  const code = "(function(){"
+    + "var m=/[#&]rc_ticket=([A-Za-z0-9_-]+)/.exec(location.hash||''),n=window.name||'',"
+    + "t=(m&&m[1])||(n.indexOf('rc_ticket_')===0?n.slice(10):'');"
+    + "if(!t){alert('没有领取票据：请先在面板点「领取」打开本页，再点书签');return;}"
+    + "fetch('" + origin + "/claim/bm/'+encodeURIComponent(t)).then(function(r){return r.json();}).then(function(d){"
+    + "if(!d||!d.token){alert('领取票据无效或已过期：'+((d&&d.error)||'请回面板重新点「领取」'));return;}"
+    + "var v=d.token;"
+    + "document.cookie='xhx_token='+v+'; path=/; domain=.xiaohuanxiong.com; secure; samesite=lax';"
+    + "document.cookie='raccoon_token='+v+'; path=/; domain=.xiaohuanxiong.com; secure; samesite=lax';"
+    + "try{window.name=''}catch(e){};"
+    + "location.href='https://xiaohuanxiong.com/work/home';"
+    + "}).catch(function(e){alert('换取失败：'+e);});})()";
+  return 'javascript:' + encodeURIComponent(code);
+}
+
+function renderBookmarklet() {
+  const el = $('bmLink');
+  if (el) el.href = buildBookmarkletHref();
+}
+
+async function openClaim(uid) {
   if (!uid) return;
-  window.open(claimUrlOf(uid), '_blank', 'noopener');
-  startClaimWatch(uid);
-  toast('已打开官方页面：登录该账号 → 点「领取积分」→ 过验证码，回来后自动确认');
+  // 先同步开空白窗（保住用户手势，避免弹窗拦截），拿到票据后再导航
+  const w = window.open('about:blank', '_blank', 'width=1080,height=760');
+  try {
+    const res = await api('POST', '/admin/accounts/claim-ticket', { uid });
+    if (w) {
+      try { w.name = 'rc_ticket_' + res.ticket; } catch (e) {}
+      try { w.opener = null; } catch (e) {}
+      w.location.href = res.url;
+    } else if (!window.open(res.url, '_blank', 'noopener')) {
+      toast('弹窗被拦截，请允许本站弹出窗口后重试', true);
+      return;
+    }
+    startClaimWatch(uid);
+    toast('已打开官方领取页：点书签栏「小浣熊领取」代入 Cookie → 点「领取积分」→ 过验证码');
+  } catch (e) {
+    try { if (w) w.close(); } catch (err) {}
+    window.open(claimUrlOf(uid), '_blank', 'noopener');
+    startClaimWatch(uid);
+    toast('票据失败（' + e.message + '），已打开官方页，需手动登录', true);
+  }
 }
 
 function onClaimReturn() {
@@ -1847,6 +1912,7 @@ $('logout').addEventListener('click', async () => {
 
 async function boot() {
   applyTheme(savedTheme());
+  renderBookmarklet();
   try {
     showApp();
     await loadState();
