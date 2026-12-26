@@ -96,8 +96,9 @@ _SESSION_SECRET = secrets.token_bytes(32)
 _SESSION_TTL = 12 * 3600
 #: 进程内定时任务实例（main() 启动后挂上；/admin/state 只读暴露运行态）
 SCHEDULER = None
-#: 免登录领取书签的一次性票据：短 TTL、单次消费、绑定 uid；/claim/bm/<ticket>
-#: 只在官方页（https://xiaohuanxiong.com）跨域读取，绝不能改成 Access-Control-Allow-Origin: *。
+#: 免登录领取（Stay 用户脚本）的一次性票据：短 TTL、单次消费、绑定 uid；
+#: /claim/bm/<ticket> 只在官方页（https://xiaohuanxiong.com）跨域读取，
+#: 绝不能改成 Access-Control-Allow-Origin: *。
 CLAIM_TICKET_TTL = float(os.environ.get("RACCOON_CLAIM_TICKET_TTL", "300"))
 CLAIM_BOOKMARK_ORIGIN = "https://xiaohuanxiong.com"
 _CLAIM_TICKETS = {}
@@ -992,7 +993,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                   {"Cache-Control": "no-store",
                                    "X-Content-Type-Options": "nosniff"})
             if path.startswith("/claim/bm/"):
-                return self._claim_bookmark(path[len("/claim/bm/"):])
+                return self._claim_ticket_exchange(path[len("/claim/bm/"):])
             if path in ("/v1/models", "/models"):
                 if not self._api_key_ok():
                     return self._error(401, "invalid api key", "authentication_error")
@@ -1702,13 +1703,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 host = "localhost"
         return "%s://%s" % (proto, host)
 
-    def _claim_bookmark(self, ticket):
-        """免登录领取书签：一次性票据换该账号 access_token（只给官方页跨域读）。
+    def _claim_ticket_exchange(self, ticket):
+        """Stay 用户脚本换票：一次性票据换该账号 access_token（只给官方页跨域读）。
 
-        浏览器不能从本域给 xiaohuanxiong.com 写 cookie（RFC 6265），所以书签必须
-        在官方页上下文里执行：把票据放 URL hash / window.name 传入，再由书签 fetch
-        本接口拿 token 写 document.cookie。票据单次消费、短 TTL、绑定 uid；响应 CORS
-        精确限定 https://xiaohuanxiong.com。
+        浏览器不能从本域给 xiaohuanxiong.com 写 cookie（RFC 6265），所以票据必须
+        在官方页上下文里兑换：面板把票据放 URL hash / window.name，Stay 脚本读票据
+        fetch 本接口拿 token 写 document.cookie。票据单次消费、短 TTL、绑定 uid；
+        响应 CORS 精确限定 https://xiaohuanxiong.com。
         """
         cors = {"Access-Control-Allow-Origin": CLAIM_BOOKMARK_ORIGIN,
                 "Cache-Control": "no-store",

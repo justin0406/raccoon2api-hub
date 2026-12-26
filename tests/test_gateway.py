@@ -826,7 +826,7 @@ class AdminTest(GatewayBase):
                                        body={}, headers=self.auth)
         self.assertEqual(status, 200)
 
-    def test_claim_ticket_issues_single_use_bookmark_token(self):
+    def test_claim_ticket_issues_single_use_exchange_token(self):
         status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
                                        body={"uid": "10086"}, headers=self.auth)
         self.assertEqual(status, 200)
@@ -835,7 +835,7 @@ class AdminTest(GatewayBase):
         self.assertTrue(ticket)
         self.assertEqual(data["url"], rc.CLAIM_PAGE + "#rc_ticket=" + ticket)
         self.assertGreater(data["expires_in"], 0)
-        # 书签在官方页上下文调用：无管理鉴权也能用票据换 token，但 CORS 必须精确限官方页
+        # Stay 脚本在官方页上下文调用：无管理鉴权也能用票据换 token，但 CORS 必须精确限官方页
         status, hdrs, got = H.call_json(self.base, "GET", "/claim/bm/" + ticket)
         self.assertEqual(status, 200)
         self.assertTrue(got["ok"])
@@ -844,7 +844,7 @@ class AdminTest(GatewayBase):
         self.assertEqual(hdrs.get("Access-Control-Allow-Origin"),
                          "https://xiaohuanxiong.com")
         self.assertIn("no-store", hdrs.get("Cache-Control", ""))
-        # 单次消费：同一票据第二次失效，错误响应也带 CORS（书签才能读到原因）
+        # 单次消费：同一票据第二次失效，错误响应也带 CORS（脚本才能读到原因）
         status, hdrs, again = H.call_json(self.base, "GET", "/claim/bm/" + ticket)
         self.assertEqual(status, 404)
         self.assertFalse(again["ok"])

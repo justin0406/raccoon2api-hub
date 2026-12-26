@@ -356,13 +356,7 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .tag.bad { background: var(--bad-soft); color: var(--bad); }
 .tag.mute { background: var(--surface-2); color: var(--ink-3); border: 1px solid var(--line); }
 a.tag { text-decoration: none; cursor: pointer; }
-.bm-link {
-  display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border-radius: 8px;
-  background: var(--accent); color: var(--accent-ink); font-weight: 650; text-decoration: none;
-  border: 1px solid var(--accent); cursor: grab; user-select: none;
-  box-shadow: 0 2px 10px -4px color-mix(in srgb, var(--accent) 60%, transparent);
-}
-.bm-steps { margin: 10px 0 0; padding-left: 18px; color: var(--ink-3); font-size: 12px; line-height: 1.9; }
+.stay-steps { margin: 10px 0 0; padding-left: 18px; color: var(--ink-3); font-size: 12px; line-height: 1.9; }
 
 /* ── 待领横幅 ─────────────────────────────────────────────────────── */
 #claimBar {
@@ -645,22 +639,18 @@ a.tag { text-decoration: none; cursor: pointer; }
       </div>
       <div class="box">
         <header>
-          <h3>免登录领取书签</h3>
-          <span class="note">一次性票据 · 5 分钟有效 · 不保存账号密码</span>
+          <h3>免登录领取脚本</h3>
+          <span class="note">Stay / Tampermonkey / Violentmonkey · 一次性票据 5 分钟有效</span>
         </header>
         <div class="pad">
           <div class="flex">
-            <a id="bmLink" class="bm-link" href="#" draggable="true" title="拖到书签栏；在官方领取页点击它即可代入当前账号 Cookie">小浣熊领取</a>
-            <span class="hint">把按钮拖到书签栏（或右键复制链接地址，手工新建书签）。</span>
-          </div>
-          <div class="flex" style="margin-top:12px">
-            <button id="btnCopyStay" class="xs">复制 Stay 脚本</button>
+            <button id="btnCopyStay" class="xs primary">复制 Stay 脚本</button>
             <a class="hint" id="stayDownload" href="/claim/stay.user.js" download="raccoon_claim.user.js">下载 .user.js</a>
-            <span class="hint">Stay（Safari）/ Tampermonkey / Violentmonkey 通用；装上后官方页自动代入 Cookie，无需点书签。</span>
+            <span class="hint">装上后官方领取页自动代入该账号 Cookie，无需登录；验证码仍需手动通过。</span>
           </div>
-          <ol class="bm-steps">
-            <li>在面板点「领取」（顶部横幅或账号行）→ 自动打开官方领取页。</li>
-            <li>在官方页点一下书签栏的「小浣熊领取」（已装 Stay 脚本则自动完成）→ 写入该账号 Cookie 并刷新，无需登录。</li>
+          <ol class="stay-steps">
+            <li>点「复制 Stay 脚本」→ 在 Stay / 油猴里新建脚本粘贴保存（或下载 .user.js 导入）。</li>
+            <li>在面板点「领取」（顶部横幅或账号行）→ 自动打开官方领取页，脚本自动写入该账号 Cookie 并刷新。</li>
             <li>点页面「领取积分」过验证码 → 回到面板自动回读确认。</li>
           </ol>
         </div>
@@ -1135,7 +1125,7 @@ function renderClaimBar(rows) {
     ? (manual[0].nickname || manual[0].uid)
     : `${manual.length} 个账号`;
   $('claimText').textContent =
-    `${who} 今日 ${pts} 积分待领取：点「领取」→ Stay 脚本自动 / 书签「小浣熊领取」代入 Cookie → 点「领取积分」过验证码 → 本页自动确认`;
+    `${who} 今日 ${pts} 积分待领取：点「领取」→ Stay 脚本自动代入 Cookie → 点「领取积分」过验证码 → 本页自动确认`;
   const url = (manual[0].checkin || {}).claim_url || CLAIM_PAGE_FALLBACK;
   $('claimLink').href = url;
   $('claimLink').dataset.claim = manual[0].uid;
@@ -1204,30 +1194,8 @@ function startClaimWatch(uid) {
   w.timers.push(setTimeout(() => recheckClaim(uid, true), CLAIM_WATCH_MS));
 }
 
-// 免登录领取书签（在官方页上下文执行）：从 window.name / URL hash 取一次性票据，
-// 向本网关换该账号 access_token 写入 xiaohuanxiong.com 的 cookie 后刷新。
-function buildBookmarkletHref() {
-  const origin = location.origin;
-  const code = "(function(){"
-    + "var m=/[#&]rc_ticket=([A-Za-z0-9_-]+)/.exec(location.hash||''),n=window.name||'',"
-    + "t=(m&&m[1])||(n.indexOf('rc_ticket_')===0?n.slice(10):'');"
-    + "if(!t){alert('没有领取票据：请先在面板点「领取」打开本页，再点书签');return;}"
-    + "fetch('" + origin + "/claim/bm/'+encodeURIComponent(t)).then(function(r){return r.json();}).then(function(d){"
-    + "if(!d||!d.token){alert('领取票据无效或已过期：'+((d&&d.error)||'请回面板重新点「领取」'));return;}"
-    + "var v=d.token;"
-    + "document.cookie='xhx_token='+v+'; path=/; domain=.xiaohuanxiong.com; secure; samesite=lax';"
-    + "document.cookie='raccoon_token='+v+'; path=/; domain=.xiaohuanxiong.com; secure; samesite=lax';"
-    + "try{window.name=''}catch(e){};"
-    + "location.href='https://xiaohuanxiong.com/work/home';"
-    + "}).catch(function(e){alert('换取失败：'+e);});})()";
-  return 'javascript:' + encodeURIComponent(code);
-}
-
-function renderBookmarklet() {
-  const el = $('bmLink');
-  if (el) el.href = buildBookmarkletHref();
-}
-
+// 免登录领取脚本（Stay 在官方页上下文执行）：面板的一次性票据通过 URL hash 和
+// window.name 传给官方页，由 /claim/stay.user.js 换取账号 Cookie 并刷新。
 function copyText(text, done) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
@@ -1258,7 +1226,7 @@ async function openClaim(uid) {
       return;
     }
     startClaimWatch(uid);
-    toast('已打开官方领取页：已装 Stay 脚本会自动代入 Cookie；否则点书签「小浣熊领取」→ 点「领取积分」→ 过验证码');
+    toast('已打开官方领取页：已装 Stay 脚本会自动代入 Cookie → 点「领取积分」→ 过验证码');
   } catch (e) {
     try { if (w) w.close(); } catch (err) {}
     window.open(claimUrlOf(uid), '_blank', 'noopener');
@@ -1932,7 +1900,6 @@ $('logout').addEventListener('click', async () => {
 
 async function boot() {
   applyTheme(savedTheme());
-  renderBookmarklet();
   try {
     showApp();
     await loadState();
