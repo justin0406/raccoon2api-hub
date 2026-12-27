@@ -40,6 +40,14 @@ class GatewayBase(unittest.TestCase):
             fn = getattr(rc, name, None)
             if fn is not None:
                 fn()
+        # R-02：resolve_model 只读已缓存的目录 id 集合（不 ensure_models/不续期）。
+        # 这里按真实部署里一次 /v1/models 之后的状态，把目录预置进账号内存缓存。
+        pool = rc.pool_for(self.data_dir, trigger_auto=False)
+        if pool.accounts:
+            pool.accounts[0].models = rc._parse_catalog(
+                {"categories": self.state.catalog_categories})
+            pool.accounts[0].models_fetched_at = time.time()
+            pool.version += 1
 
     def tearDown(self):
         gw.API_KEY, gw.ADMIN_PASSWORD = self._saved

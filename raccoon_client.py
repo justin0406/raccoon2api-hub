@@ -130,7 +130,7 @@ from raccoon_catalog import (
     _CATALOG_CACHE, _CATALOG_LOCK, _as_float, _as_int,
     _raccoon_thinking_capability, _provider_catalog_doc, _save_provider_catalog, _normalize_catalog_entry,
     _parse_catalog, fetch_models, ensure_models, _format_model_entry,
-    model_entries, models_meta, invalidate_models, refresh_models,
+    model_entries, catalog_id_set, models_meta, invalidate_models, refresh_models,
 )
 
 from raccoon_stream import (
@@ -195,7 +195,7 @@ __all__ = [
     "RaccoonPool", "pool_for", "invalidate_pool", "confirm_iam", "get_user_info",
     "bind_device", "parse_callback_code", "OAuthSession", "oauth_start", "oauth_poll",
     "oauth_callback", "oauth_callback_get", "import_credentials", "desktop_locations", "desktop_scan",
-    "desktop_import", "fetch_models", "ensure_models", "model_entries", "models_meta",
+    "desktop_import", "fetch_models", "ensure_models", "model_entries", "catalog_id_set", "models_meta",
     "invalidate_models", "refresh_models", "compact_guard_enabled", "build_chat_body", "RaccoonStream",
     "SESSION_ID_TTL", "SESSION_ID_CAP", "open_chat", "is_image_model", "clamp_image_size",
     "image_cost_points", "generate_image", "edit_image", "fetch_balance", "fetch_income_bills",

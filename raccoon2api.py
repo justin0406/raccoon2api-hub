@@ -463,15 +463,13 @@ def resolve_model(name, cfg):
     if target == rc.DEFAULT_MODEL or target in MODEL_EXTRA_ALLOWED:
         return target, ""
     try:
-        entries = rc.model_entries(cfg)
+        ids = rc.catalog_id_set(cfg)
     except Exception:  # noqa: BLE001 - 目录取不到就不拦
         return target, ""
-    ids = sorted({str(item.get("id")) for item in entries
-                  if isinstance(item, dict) and item.get("id")})
-    if not ids or target in ids:
+    if not ids or target.lower() in ids:
         return target, ""
     return target, ("未知模型 %s：上游会静默回落到默认模型并返回 200，因此直接拒绝。"
-                    "可用模型：%s" % (raw, ", ".join(ids[:60])))
+                    "可用模型：%s" % (raw, ", ".join(sorted(ids)[:60])))
 
 
 # ---------------------------------------------------------------------------

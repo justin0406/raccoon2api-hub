@@ -275,12 +275,11 @@ class ResolveModelTest(unittest.TestCase):
         self.tmp = H.new_data_dir("raccoon-resolve-")
         self.cfg = rc.load_config(self.tmp.name)
         self.cfg["strict_models"] = True
-        self._saved = rc.model_entries
-        rc.model_entries = lambda cfg: [
-            {"id": "raccoon-8c4485"}, {"id": "sn-glm-5-3"}]
+        self._saved = rc.catalog_id_set
+        rc.catalog_id_set = lambda cfg: frozenset({"raccoon-8c4485", "sn-glm-5-3"})
 
     def tearDown(self):
-        rc.model_entries = self._saved
+        rc.catalog_id_set = self._saved
 
     def test_exact_alias(self):
         self.cfg["model_aliases"] = {"gpt-4o": "sn-glm-5-3"}
@@ -315,6 +314,71 @@ class ResolveModelTest(unittest.TestCase):
         model, err = gw.resolve_model(rc.IMAGE_MODEL_ID, self.cfg)
         self.assertEqual(model, rc.IMAGE_MODEL_ID)
         self.assertEqual(err, "")
+
+
+class CatalogIdSetTest(unittest.TestCase):
+    """R-02：目录 id 集合只读内存缓存，不触发续期/目录拉取，刷新后失效。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-catalog-")
+        self.cfg = rc.load_config(self.tmp.name)
+        self.cfg["strict_models"] = True
+        H.seed_account(self.tmp.name)
+        self.pool = rc.pool_for(self.tmp.name, trigger_auto=False)
+        self.acct = self.pool.accounts[0]
+        self._saved_ensure = rc.ensure_models
+        self._saved_token = rc._ensure_token
+        self.calls = []
+
+        def _boom_ensure(acct, cfg=None, **kw):
+            self.calls.append("ensure_models")
+            raise AssertionError("resolve_model 不得同步拉目录")
+
+        def _boom_token(acct, cfg=None):
+            self.calls.append("_ensure_token")
+            raise AssertionError("resolve_model 不得触发续期")
+
+        rc.ensure_models = _boom_ensure
+        rc._ensure_token = _boom_token
+
+    def tearDown(self):
+        rc.ensure_models = self._saved_ensure
+        rc._ensure_token = self._saved_token
+
+    def _seed_models(self, ids):
+        self.acct.models = [{"id": mid} for mid in ids]
+        self.acct.models_fetched_at = time.time()
+        self.pool.version += 1
+
+    def test_cached_ids_do_not_call_ensure_or_token(self):
+        self._seed_models(["sn-glm-5-3"])
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset({"sn-glm-5-3"}))
+        # 缓存命中：不重扫账号 models（这里故意绕过 version/时间戳改内存值）
+        self.acct.models = [{"id": "changed"}]
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset({"sn-glm-5-3"}))
+        self.acct.models = [{"id": "sn-glm-5-3"}]
+        model, err = gw.resolve_model("sn-glm-5-3", self.cfg)
+        self.assertEqual((model, err), ("sn-glm-5-3", ""))
+        model, err = gw.resolve_model("nope", self.cfg)
+        self.assertIn("未知模型", err)
+        self.assertEqual(self.calls, [], "resolve_model 不得触发 ensure_models/_ensure_token")
+
+    def test_cache_invalidates_after_refresh(self):
+        self._seed_models(["sn-glm-5-3"])
+        model, err = gw.resolve_model("sn-glm-5-3", self.cfg)
+        self.assertEqual((model, err), ("sn-glm-5-3", ""))
+        self._seed_models(["sn-new-model"])
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset({"sn-new-model"}))
+        self.assertIn("未知模型", gw.resolve_model("sn-glm-5-3", self.cfg)[1])
+        self.assertEqual(gw.resolve_model("sn-new-model", self.cfg), ("sn-new-model", ""))
+        rc.invalidate_models()
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset())
+
+    def test_empty_catalog_does_not_block(self):
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset())
+        model, err = gw.resolve_model("any-unknown-model", self.cfg)
+        self.assertEqual((model, err), ("any-unknown-model", ""))
+        self.assertEqual(self.calls, [])
 
 
 class LoopGuardTest(unittest.TestCase):

@@ -217,6 +217,9 @@ def fetch_models(acct, cfg=None, timeout=20.0):
         accounts_dir = ((cfg.get("accounts_dir") if isinstance(cfg, dict) else "")
                         or getattr(getattr(acct, "pool", None), "accounts_dir", ""))
         _api._save_provider_catalog(accounts_dir, models)
+    pool = getattr(acct, "pool", None)
+    if pool is not None:
+        pool.version = getattr(pool, "version", 0) + 1
     return models
 
 
@@ -314,7 +317,7 @@ def _format_model_entry(item, now):
 
 
 def model_entries(config):
-    pool = _api.pool_for(config["accounts_dir"])
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
     merged = []
     seen = set()
     for acct in list(pool.accounts):
@@ -365,6 +368,33 @@ def model_entries(config):
     return [_api._format_model_entry(item, now) for item in merged]
 
 
+def catalog_id_set(config):
+    """已缓存模型目录的 id 集合（小写 frozenset）——供 resolve_model 每请求校验。
+
+    只读账号内存里的 ``models``（不 ensure_models / 不 _ensure_token / 不触发自动签到），
+    按 (pool 身份, pool.version, max(models_fetched_at)) 做进程内缓存：
+    命中 O(1)，目录刷新/账号增删后自动失效，不会在 TTL 边界同步拉目录。
+    """
+    accounts_dir = (config or {}).get("accounts_dir") or ""
+    pool = _api.pool_for(accounts_dir, trigger_auto=False)
+    accounts = list(pool.accounts)
+    key = (pool.version, max((a.models_fetched_at for a in accounts), default=0.0))
+    cache_key = os.path.abspath(str(accounts_dir or "."))
+    with _CATALOG_LOCK:
+        hit = _CATALOG_CACHE.get(cache_key)
+        if hit is not None and hit[0] is pool and hit[1] == key:
+            return hit[2]
+    ids = frozenset(
+        str(item.get("id") or "").lower()
+        for acct in accounts for item in (acct.models or [])
+        if isinstance(item, dict) and item.get("id"))
+    with _CATALOG_LOCK:
+        if len(_CATALOG_CACHE) >= 16:
+            _CATALOG_CACHE.clear()
+        _CATALOG_CACHE[cache_key] = (pool, key, ids)
+    return ids
+
+
 def models_meta(config):
     pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
     stamps = [a.models_fetched_at for a in pool.accounts if a.models_fetched_at]
@@ -383,6 +413,7 @@ def invalidate_models():
         for acct in pool.accounts:
             acct.models = []
             acct.models_fetched_at = 0.0
+        pool.version = getattr(pool, "version", 0) + 1
 
 
 def refresh_models(config):
