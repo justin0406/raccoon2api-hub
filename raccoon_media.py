@@ -19,10 +19,14 @@
 import base64
 import http.client
 import ipaddress
+import os
 import socket
 import urllib.parse
 
 MAX_INPUT_IMAGE_BYTES = 8 * 1024 * 1024
+# 改图请求所有输入图（解码后）的总字节上限：默认 12 MB，可用
+# RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES 调整（407MB 小机上防 3×8MB 并发改图 OOM）。
+DEFAULT_MAX_TOTAL_INPUT_IMAGE_BYTES = 12 * 1024 * 1024
 INPUT_IMAGE_TIMEOUT_SECONDS = 30
 _INPUT_READ_CEILING = MAX_INPUT_IMAGE_BYTES + 1024
 
@@ -140,6 +144,27 @@ def _mime_for_url(url):
     return _MIME_BY_EXTENSION.get(path[dot:])
 
 
+def max_total_input_image_bytes():
+    """改图输入图总字节上限；环境变量可覆盖，非法值回落默认 12 MB。"""
+    raw = os.environ.get("RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES")
+    if raw:
+        try:
+            value = int(str(raw).strip())
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return DEFAULT_MAX_TOTAL_INPUT_IMAGE_BYTES
+
+
+def assert_total_input_image_bytes(total, limit=None):
+    limit = max_total_input_image_bytes() if limit is None else int(limit)
+    if total > limit:
+        raise _bad_request(
+            "输入图总大小 %.1f MB，超过 %.0f MB 上限（RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES）"
+            % (total / 1048576.0, limit / 1048576.0))
+
+
 def _assert_input_image_bytes(byte_length, source="输入图"):
     if byte_length <= 0:
         raise _bad_request("%s是空文件" % source)
@@ -254,31 +279,47 @@ def _mime_for_filename(filename):
 
 
 def _iter_multipart_parts(body, content_type):
-    """解析 multipart/form-data，产出 (field, filename_or_None, mime, bytes)。"""
+    """解析 multipart/form-data，产出 (field, filename_or_None, mime, data)。
+
+    索引扫描原始 body（bytes.find + 偏移），不 `split` 整段，也不逐 part 复制
+    载荷：data 是原始 body 上的 memoryview 切片（零拷贝，生命周期跟随 body）。
+    """
     boundary = _multipart_boundary(content_type)
     if not boundary:
         raise _bad_request("multipart/form-data 缺少 boundary")
     separator = b"--" + boundary.encode("latin-1", "replace")
     raw = bytes(body or b"")
-    for part in raw.split(separator)[1:]:
-        if part.startswith(b"--"):
+    total_len = len(raw)
+    pos = raw.find(separator)
+    if pos < 0:
+        return
+    pos += len(separator)
+    view = None
+    while pos <= total_len:
+        end = raw.find(separator, pos)
+        if end < 0:
+            end = total_len
+        start = pos
+        pos = end + len(separator)
+        if start + 2 <= end and raw.startswith(b"--", start):
             break
-        if part.startswith(b"\r\n"):
-            part = part[2:]
-        elif part.startswith(b"\n"):
-            part = part[1:]
-        if part.endswith(b"\r\n"):
-            part = part[:-2]
-        elif part.endswith(b"\n"):
-            part = part[:-1]
-        if b"\r\n\r\n" in part:
-            head, data = part.split(b"\r\n\r\n", 1)
-            header_lines = head.split(b"\r\n")
-        elif b"\n\n" in part:
-            head, data = part.split(b"\n\n", 1)
-            header_lines = head.split(b"\n")
-        else:
-            continue
+        if start + 2 <= end and raw[start:start + 2] == b"\r\n":
+            start += 2
+        elif start < end and raw[start:start + 1] == b"\n":
+            start += 1
+        if end - 2 >= start and raw[end - 2:end] == b"\r\n":
+            end -= 2
+        elif end - 1 >= start and raw[end - 1:end] == b"\n":
+            end -= 1
+        split_at = raw.find(b"\r\n\r\n", start, end)
+        sep_len = 4
+        if split_at < 0:
+            split_at = raw.find(b"\n\n", start, end)
+            sep_len = 2
+            if split_at < 0:
+                continue
+        head = raw[start:split_at]
+        header_lines = head.split(b"\r\n" if sep_len == 4 else b"\n")
         headers = {}
         for line in header_lines:
             if b":" not in line:
@@ -298,7 +339,9 @@ def _iter_multipart_parts(body, content_type):
             "latin-1", "replace").split(";")[0].strip().lower()
         if part_type == "image/jpg":
             part_type = "image/jpeg"
-        yield field, filename, part_type, data
+        if view is None:
+            view = memoryview(raw)
+        yield field, filename, part_type, view[split_at + sep_len:end]
 
 
 def parse_edit_multipart(body, content_type):
@@ -310,25 +353,29 @@ def parse_edit_multipart(body, content_type):
     """
     payload = {}
     images = []
+    total_image_bytes = 0
     for field, filename, part_type, data in _iter_multipart_parts(body, content_type):
         if field in ("image", "image[]"):
             magic = sniff_image_mime(data, fallback=None)
             if filename is None and magic is None and part_type in ("", "text/plain"):
-                text = data.decode("utf-8", "replace").strip()
+                text = bytes(data).decode("utf-8", "replace").strip()
                 if not text:
                     raise _bad_request("multipart 中的输入图不能为空")
+                if text.startswith("data:"):
+                    total_image_bytes += decoded_base64_length(text)
+                    assert_total_input_image_bytes(total_image_bytes)
                 images.append(text)
             else:
                 _assert_input_image_bytes(len(data), "输入图（multipart %s）" % field)
-                mime = (magic or (part_type if part_type.startswith("image/") else None)
-                        or _mime_for_filename(filename) or "image/png")
-                images.append("data:%s;base64,%s"
-                              % (mime, base64.b64encode(data).decode("ascii")))
+                total_image_bytes += len(data)
+                assert_total_input_image_bytes(total_image_bytes)
+                # 直接保留原始图片字节（memoryview），不再 base64 编码后再解码往返
+                images.append(data)
         elif filename is not None or (part_type and not part_type.startswith("text/")):
             # 忽略额外的二进制附件（如 OpenAI mask），避免把原始字节解码成乱码字段。
             continue
         else:
-            payload[field] = data.decode("utf-8", "replace")
+            payload[field] = bytes(data).decode("utf-8", "replace")
     if images:
         payload["image"] = images
     return payload

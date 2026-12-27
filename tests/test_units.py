@@ -2442,6 +2442,104 @@ class ToolSchemaCacheTest(unittest.TestCase):
         self.assertLess(elapsed, 0.05)
 
 
+class MultipartEditLimitsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-media-")
+        self._saved = os.environ.get("RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES")
+        os.environ.pop("RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES", None)
+
+    def tearDown(self):
+        if self._saved is None:
+            os.environ.pop("RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES", None)
+        else:
+            os.environ["RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES"] = self._saved
+
+    @staticmethod
+    def _png(size=16):
+        return b"\x89PNG\r\n\x1a\n" + b"P" * max(0, size - 8)
+
+    def _multipart(self, parts, boundary="b123"):
+        chunks = []
+        for headers, data in parts:
+            chunks.append(("--" + boundary + "\r\n").encode())
+            chunks.append(headers.encode() + b"\r\n\r\n" + data + b"\r\n")
+        chunks.append(("--" + boundary + "--\r\n").encode())
+        return b"".join(chunks), "multipart/form-data; boundary=" + boundary
+
+    def test_parse_keeps_raw_image_bytes_without_base64_roundtrip(self):
+        import raccoon_media
+        png = self._png(64)
+        body, ctype = self._multipart([
+            ('Content-Disposition: form-data; name="prompt"', b"make it night"),
+            ('Content-Disposition: form-data; name="image"; filename="a.png"\r\n'
+             "Content-Type: image/png", png),
+            ('Content-Disposition: form-data; name="mask"; filename="m.png"\r\n'
+             "Content-Type: image/png", b"MASK"),
+        ])
+        payload = raccoon_media.parse_edit_multipart(body, ctype)
+        self.assertEqual(payload["prompt"], "make it night")
+        self.assertEqual(len(payload["image"]), 1)
+        self.assertEqual(bytes(payload["image"][0]), png)
+        self.assertNotIn("mask", payload)
+        # 下游解码直接拿到原始字节，且 build_edit_multipart 产出的二进制块逐字节正确
+        raw, mime, ext = rc._decode_image_input(payload["image"][0])
+        self.assertEqual(bytes(raw), png)
+        self.assertEqual((mime, ext), ("image/png", "png"))
+        out, out_ct = rc._build_edit_multipart("hi", [(raw, mime, ext)])
+        self.assertIn(png, out)
+        self.assertIn(b'filename="image_0.png"', out)
+
+    def test_parse_peak_memory_no_longer_multiplies_body(self):
+        import tracemalloc
+        import raccoon_media
+        payload = self._png(4 * 1024 * 1024)
+        body, ctype = self._multipart([
+            ('Content-Disposition: form-data; name="prompt"', b"x"),
+            ('Content-Disposition: form-data; name="image"; filename="a.png"\r\n'
+             "Content-Type: image/png", payload),
+        ])
+        tracemalloc.start()
+        try:
+            parsed = raccoon_media.parse_edit_multipart(body, ctype)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(parsed["image"][0]), len(payload))
+        # 索引扫描 + memoryview：解析阶段不再复制 4MB 载荷（旧实现峰值 ~5.7×）
+        self.assertLess(peak, 512 * 1024)
+
+    def test_total_input_image_bytes_limit_env_and_json_path(self):
+        import raccoon_media
+        os.environ["RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES"] = "10"
+        png = self._png(8)
+        body, ctype = self._multipart([
+            ('Content-Disposition: form-data; name="image"; filename="a.png"\r\n'
+             "Content-Type: image/png", png),
+            ('Content-Disposition: form-data; name="image"; filename="b.png"\r\n'
+             "Content-Type: image/png", png),
+        ])
+        with self.assertRaises(rc.RaccoonBadRequest) as ctx:
+            raccoon_media.parse_edit_multipart(body, ctype)
+        self.assertIn("总大小", str(ctx.exception))
+        # JSON/data-URL 路径同样受总字节上限约束
+        cfg = rc.load_config(self.tmp.name)
+        import base64 as _b64
+        url = "data:image/png;base64," + _b64.b64encode(png).decode()
+        with self.assertRaises(rc.RaccoonBadRequest) as ctx2:
+            rc.edit_image(cfg, {"prompt": "x", "image": [url, url]})
+        self.assertIn("总大小", str(ctx2.exception))
+        # 上限放宽后两图可通过拿到上游调用点（打桩避免真请求）
+        os.environ["RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES"] = "100"
+        calls = []
+        orig = rc._post_image
+        rc._post_image = lambda *a, **k: (calls.append(a), ({"ok": 1}, None))[1]
+        try:
+            rc.edit_image(cfg, {"prompt": "x", "image": [url, url]})
+        finally:
+            rc._post_image = orig
+        self.assertEqual(len(calls), 1)
+
+
 class MediaSsrfTest(unittest.TestCase):
     """P0-7：SSRF 判定表 + 钉住已校验 IP 下载（不再二次解析）。"""
 

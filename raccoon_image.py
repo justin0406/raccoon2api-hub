@@ -57,20 +57,21 @@ def clamp_image_size(size):
 
 
 def _sniff_image_type(raw):
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+    head = raw[:16] if isinstance(raw, (bytes, bytearray)) else bytes(raw[:16])
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png", "png"
-    if raw.startswith(b"\xff\xd8\xff"):
+    if head.startswith(b"\xff\xd8\xff"):
         return "image/jpeg", "jpg"
-    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp", "webp"
-    if raw.startswith((b"GIF87a", b"GIF89a")):
+    if head.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif", "gif"
     return "application/octet-stream", "png"
 
 
 def _decode_image_input(item):
-    if isinstance(item, (bytes, bytearray)):
-        raw = bytes(item)
+    if isinstance(item, (bytes, bytearray, memoryview)):
+        raw = item
         mime, ext = _api._sniff_image_type(raw)
         return raw, mime, ext
     val = str(item or "").strip()
@@ -122,7 +123,8 @@ def _build_edit_multipart(prompt, image_bytes_list, size="", quality="", n=None,
             'Content-Disposition: form-data; name="image"; filename="image_%d.%s"\r\n'
             'Content-Type: %s\r\n\r\n' % (idx, ext, mime)
         ).encode("utf-8"))
-        parts.append(raw + b"\r\n")
+        parts.append(raw)
+        parts.append(b"\r\n")
     parts.append(("--" + boundary + "--\r\n").encode("ascii"))
     return b"".join(parts), "multipart/form-data; boundary=" + boundary
 
@@ -334,7 +336,14 @@ def edit_image(config, payload, allowed_accounts=None):
         raise _api.RaccoonBadRequest("改图必须至少提供一张 image")
     if len(items) > _api.MAX_IMAGE_EDIT_COUNT:
         raise _api.RaccoonBadRequest("单次改图最多 %d 张参考图" % _api.MAX_IMAGE_EDIT_COUNT)
-    decoded = [_api._decode_image_input(item) for item in items]
+    import raccoon_media
+    decoded = []
+    total_input_bytes = 0
+    for item in items:
+        entry = _api._decode_image_input(item)
+        total_input_bytes += len(entry[0])
+        raccoon_media.assert_total_input_image_bytes(total_input_bytes)
+        decoded.append(entry)
     size_str = ""
     if payload.get("size"):
         size_str, _ = _api.clamp_image_size(payload.get("size"))
