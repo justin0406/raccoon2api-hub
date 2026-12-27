@@ -1754,6 +1754,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "image_model": rc.IMAGE_MODEL_ID,
                 "image_aliases": list(rc.IMAGE_ALIASES),
                 "default_model": rc.DEFAULT_MODEL,
+                "upstream_http": rc.upstream_timing_snapshot(),
             }
             if rc.configured_config(cfg):
                 try:

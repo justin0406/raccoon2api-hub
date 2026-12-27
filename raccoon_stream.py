@@ -1070,9 +1070,10 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
         if remaining <= 0:
             raise _api.RaccoonTimeout("小浣熊调用超过总预算，已放弃连接上游", status=504)
         timeout = min(timeout, max(0.05, remaining))
-    req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
     try:
-        resp = _api._opener(getattr(acct, "proxy", "")).open(req, timeout=timeout)
+        resp = _api._open_upstream("POST", url, headers=headers, body=raw_body,
+                                   timeout=timeout,
+                                   proxy=getattr(acct, "proxy", ""))
     except urllib.error.HTTPError as exc:
         try:
             err_raw = exc.read(_api.ERROR_BODY_MAX)
@@ -1092,7 +1093,9 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
     ct = str(resp.headers.get("Content-Type") or "").lower()
     if "event-stream" not in ct:
         try:
+            body_started = time.perf_counter()
             full = resp.read(8 * 1024 * 1024)
+            _api._upstream_record_body(url, time.perf_counter() - body_started)
         except (socket.timeout, TimeoutError) as exc:
             raise _api.RaccoonTimeout("上游非流式响应超时：%s" % exc)
         except (ConnectionError, OSError) as exc:
@@ -1121,7 +1124,9 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
                                   deadline=deadline)
 
     try:
+        body_started = time.perf_counter()
         peeked, first_obj, is_done = _api._peek_first_sse_frame(resp, deadline=deadline)
+        _api._upstream_record_body(url, time.perf_counter() - body_started)
     except (socket.timeout, TimeoutError) as exc:
         try:
             resp.close()

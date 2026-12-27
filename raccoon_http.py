@@ -6,10 +6,16 @@
 保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
 """
 
+import base64
+import http.client
 import json
+import os
 import re
+import select
 import socket
+import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,9 +28,699 @@ from raccoon_base import _facade as _api
 # HTTP 底层与错误精准分类
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 上游耗时打点（DNS / TCP connect / TLS / TTFB / 正文）
+# ---------------------------------------------------------------------------
+# 只在进程内累计，无第三方依赖；通过 /admin/state 的 upstream_http 字段或
+# raccoon_http.upstream_timing_snapshot() 读取。分阶段样本只在对应阶段确实
+# 发生时才计数（连接复用时不虚增 dns/connect/tls 样本）。
+
+_UPSTREAM_TIMING_PHASES = ("dns", "connect", "tls", "ttfb", "body")
+_UPSTREAM_TIMING_LOCK = threading.Lock()
+_MAX_TIMING_HOSTS = 32
+
+
+def _new_phase_stat():
+    return {"count": 0, "total_ms": 0.0, "max_ms": 0.0}
+
+
+def _new_upstream_stats():
+    return {
+        "requests": 0,
+        "reused": 0,
+        "errors": 0,
+        "http_errors": 0,
+        "pool_hits": 0,
+        "pool_misses": 0,
+        "phases": {name: _new_phase_stat() for name in _UPSTREAM_TIMING_PHASES},
+        "hosts": {},
+    }
+
+
+_UPSTREAM_STATS = _new_upstream_stats()
+
+
+class _UpstreamTimingCtx(object):
+    __slots__ = ("host", "events", "reused")
+
+    def __init__(self, host):
+        self.host = host
+        self.events = []
+        self.reused = False
+
+    def add(self, phase, seconds):
+        try:
+            val = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if val >= 0.0:
+            self.events.append((phase, val))
+
+
+_UPSTREAM_TIMING_LOCAL = threading.local()
+
+
+def _current_timing_ctx():
+    return getattr(_UPSTREAM_TIMING_LOCAL, "ctx", None)
+
+
+def _timing_record(phase, seconds):
+    ctx = _current_timing_ctx()
+    if ctx is not None:
+        ctx.add(phase, seconds)
+
+
+def _timing_host_bucket(stats, host):
+    hosts = stats["hosts"]
+    bucket = hosts.get(host)
+    if bucket is None:
+        if len(hosts) >= _MAX_TIMING_HOSTS:
+            return None
+        bucket = {"requests": 0, "reused": 0, "dns_ms": 0.0, "connect_ms": 0.0,
+                  "tls_ms": 0.0, "ttfb_ms": 0.0, "body_ms": 0.0}
+        hosts[host] = bucket
+    return bucket
+
+
+def _upstream_record_phase(phase, seconds, host=None):
+    """记录一次阶段耗时（毫秒精度浮点）；host 为空时只累计全局。"""
+    if phase not in _UPSTREAM_TIMING_PHASES:
+        return
+    try:
+        ms = max(0.0, float(seconds) * 1000.0)
+    except (TypeError, ValueError):
+        return
+    with _UPSTREAM_TIMING_LOCK:
+        slot = _UPSTREAM_STATS["phases"][phase]
+        slot["count"] += 1
+        slot["total_ms"] += ms
+        if ms > slot["max_ms"]:
+            slot["max_ms"] = ms
+        if host:
+            bucket = _timing_host_bucket(_UPSTREAM_STATS, host)
+            if bucket is not None:
+                bucket[phase + "_ms"] = bucket.get(phase + "_ms", 0.0) + ms
+
+
+def _upstream_finish_timing(ctx, ttfb=None, http_error=False, error=False):
+    if ctx is None:
+        return
+    if ttfb is not None:
+        ctx.add("ttfb", ttfb)
+    with _UPSTREAM_TIMING_LOCK:
+        stats = _UPSTREAM_STATS
+        stats["requests"] += 1
+        if ctx.reused:
+            stats["reused"] += 1
+        if http_error:
+            stats["http_errors"] += 1
+        if error:
+            stats["errors"] += 1
+        bucket = _timing_host_bucket(stats, ctx.host)
+        if bucket is not None:
+            bucket["requests"] += 1
+            if ctx.reused:
+                bucket["reused"] += 1
+        for phase, seconds in ctx.events:
+            if phase not in _UPSTREAM_TIMING_PHASES:
+                continue
+            ms = max(0.0, float(seconds) * 1000.0)
+            slot = stats["phases"][phase]
+            slot["count"] += 1
+            slot["total_ms"] += ms
+            if ms > slot["max_ms"]:
+                slot["max_ms"] = ms
+            if bucket is not None:
+                bucket[phase + "_ms"] = bucket.get(phase + "_ms", 0.0) + ms
+
+
+def reset_upstream_timing():
+    """清空累计打点（不改动已缓存的连接池）。"""
+    with _UPSTREAM_TIMING_LOCK:
+        fresh = _new_upstream_stats()
+        _UPSTREAM_STATS.clear()
+        _UPSTREAM_STATS.update(fresh)
+
+
+def upstream_timing_snapshot(reset=False):
+    """返回打点快照：总请求/复用/错误 + 各阶段平均/最大耗时 + 按 host 汇总。"""
+    with _UPSTREAM_TIMING_LOCK:
+        stats = _UPSTREAM_STATS
+        phases = {}
+        for name in _UPSTREAM_TIMING_PHASES:
+            slot = stats["phases"][name]
+            count = slot["count"]
+            total = slot["total_ms"]
+            phases[name] = {
+                "count": count,
+                "total_ms": round(total, 3),
+                "avg_ms": round(total / count, 3) if count else 0.0,
+                "max_ms": round(slot["max_ms"], 3),
+            }
+        hosts = {}
+        for host, bucket in stats["hosts"].items():
+            hosts[host] = {k: (round(v, 3) if isinstance(v, float) else v)
+                           for k, v in bucket.items()}
+        out = {
+            "requests": stats["requests"],
+            "reused": stats["reused"],
+            "errors": stats["errors"],
+            "http_errors": stats["http_errors"],
+            "pool_hits": stats["pool_hits"],
+            "pool_misses": stats["pool_misses"],
+            "phases": phases,
+            "hosts": hosts,
+        }
+        if reset:
+            fresh = _new_upstream_stats()
+            stats.clear()
+            stats.update(fresh)
+    out["pool"] = _upstream_pool_stats()
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 上游 keep-alive 连接池（按 proxy + scheme + host + port 键控，小容量）
+# ---------------------------------------------------------------------------
+# 仅标准库 http.client；直接连接、SOCKS5 代理与 http:// 隧道代理走池，
+# 其它代理形态回退到旧 urllib opener。SSE 流式响应读完即弃（不归还池，
+# 因为 [DONE] 先于 EOF 且关闭时会 abort socket）；普通响应读尽且
+# will_close=False 时才归还。每次借出前做空闲检查，失效/超时自动重建。
+
+_POOL_LOCK = threading.Lock()
+_POOL = {}
+_POOL_MAX_KEYS = 32
+
+
+def _pool_idle_seconds():
+    raw = os.environ.get("RACCOON_UPSTREAM_POOL_IDLE_SECONDS", "60")
+    try:
+        return max(1.0, float(raw or 60.0))
+    except (TypeError, ValueError):
+        return 60.0
+
+
+def _pool_max_idle_per_key():
+    raw = os.environ.get("RACCOON_UPSTREAM_POOL_MAX_IDLE", "4")
+    try:
+        return max(1, int(raw or 4))
+    except (TypeError, ValueError):
+        return 4
+
+
+def _close_quiet(conn):
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _upstream_stat_bump(field, delta=1):
+    with _UPSTREAM_TIMING_LOCK:
+        _UPSTREAM_STATS[field] = _UPSTREAM_STATS.get(field, 0) + int(delta)
+
+
+def _upstream_pool_stats():
+    with _POOL_LOCK:
+        keys = len(_POOL)
+        idle = sum(len(v) for v in _POOL.values())
+    return {
+        "enabled": upstream_pool_enabled(),
+        "keys": keys,
+        "idle": idle,
+        "max_keys": _POOL_MAX_KEYS,
+        "max_idle_per_key": _pool_max_idle_per_key(),
+        "idle_seconds": _pool_idle_seconds(),
+    }
+
+
+def upstream_pool_clear():
+    """关闭并清空池内空闲连接（测试/退出时用）。"""
+    with _POOL_LOCK:
+        conns = [conn for entries in _POOL.values()
+                 for conn, _ts in entries]
+        _POOL.clear()
+    for conn in conns:
+        _close_quiet(conn)
+
+
+def _idle_conn_alive(conn):
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return False
+    try:
+        if sock.fileno() < 0:
+            return False
+        readable, _, _ = select.select([sock], [], [], 0)
+        return not readable
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pool_take(key):
+    """借出一条空闲连接；过期/被对端关闭的直接丢弃并继续找。"""
+    now = time.monotonic()
+    idle_limit = _pool_idle_seconds()
+    stale = []
+    chosen = None
+    with _POOL_LOCK:
+        entries = _POOL.get(key)
+        while entries:
+            conn, ts = entries.pop()
+            if now - ts > idle_limit or not _idle_conn_alive(conn):
+                stale.append(conn)
+                continue
+            chosen = conn
+            break
+        if entries is not None and not entries:
+            _POOL.pop(key, None)
+    for conn in stale:
+        _close_quiet(conn)
+    return chosen
+
+
+def _pool_put(key, conn):
+    if conn is None:
+        return
+    if getattr(conn, "sock", None) is None:
+        _close_quiet(conn)
+        return
+    now = time.monotonic()
+    idle_limit = _pool_idle_seconds()
+    max_idle = _pool_max_idle_per_key()
+    to_close = []
+    with _POOL_LOCK:
+        # prune expired / dead idle entries first
+        for k in list(_POOL.keys()):
+            entries = _POOL[k]
+            keep = []
+            for c, ts in entries:
+                if now - ts > idle_limit or not _idle_conn_alive(c):
+                    to_close.append(c)
+                else:
+                    keep.append((c, ts))
+            if keep:
+                _POOL[k] = keep
+            else:
+                _POOL.pop(k, None)
+        entries = _POOL.setdefault(key, [])
+        entries.append((conn, now))
+        if len(entries) > max_idle:
+            old_conn, _ts = entries.pop(0)
+            to_close.append(old_conn)
+        if len(_POOL) > _POOL_MAX_KEYS and key in _POOL:
+            victim = None
+            victim_oldest = None
+            for k, vals in _POOL.items():
+                if k == key or not vals:
+                    continue
+                oldest = min(ts for _c, ts in vals)
+                if victim_oldest is None or oldest < victim_oldest:
+                    victim = k
+                    victim_oldest = oldest
+            if victim is not None:
+                for c, _ts in _POOL.pop(victim, []):
+                    to_close.append(c)
+    for c in to_close:
+        _close_quiet(c)
+
+
+def _parse_http_proxy(proxy):
+    """解析 http:// HTTP 代理（含可选 user:pass）；其它形态返回 None 回退 opener。"""
+    raw = str(proxy or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme.lower() != "http" or not parsed.hostname:
+            return None
+        port = parsed.port or 80
+        if not (1 <= port <= 65535):
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    auth = None
+    user = urllib.parse.unquote(parsed.username or "")
+    password = urllib.parse.unquote(parsed.password or "")
+    if user and password:
+        creds = ("%s:%s" % (user, password)).encode("utf-8")
+        auth = "Basic " + base64.b64encode(creds).decode("ascii")
+    return {"host": parsed.hostname, "port": port, "auth": auth}
+
+
+class _TimedSocks5HTTPConnection(raccoon_socks5.Socks5HTTPConnection):
+    def connect(self):
+        started = time.perf_counter()
+        self.sock = raccoon_socks5.create_socks5_socket(
+            self._proxy_info, self.host, self.port,
+            timeout=self.timeout, source_address=self.source_address)
+        _timing_record("connect", time.perf_counter() - started)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _TimedSocks5HTTPSConnection(raccoon_socks5.Socks5HTTPSConnection):
+    def connect(self):
+        started = time.perf_counter()
+        raw_sock = raccoon_socks5.create_socks5_socket(
+            self._proxy_info, self.host, self.port,
+            timeout=self.timeout, source_address=self.source_address)
+        _timing_record("connect", time.perf_counter() - started)
+        tls_started = time.perf_counter()
+        try:
+            self.sock = self._context.wrap_socket(
+                raw_sock, server_hostname=self.host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        _timing_record("tls", time.perf_counter() - tls_started)
+
+
+def _make_pooled_connection(scheme, host, port, timeout, proxy):
+    """按目标与代理类型构造连接；不支持的代理形态返回 None（回退 opener）。"""
+    if not proxy:
+        if scheme == "https":
+            return _TimedHTTPSConnection(host, port, timeout=timeout,
+                                         context=_SSL_CONTEXT)
+        return _TimedHTTPConnection(host, port, timeout=timeout)
+    info = raccoon_socks5.parse_socks5_url(proxy)
+    if info is not None:
+        if scheme == "https":
+            return _TimedSocks5HTTPSConnection(
+                host, port, timeout=timeout, context=_SSL_CONTEXT,
+                proxy_info=info)
+        return _TimedSocks5HTTPConnection(host, port, timeout=timeout,
+                                          proxy_info=info)
+    http_proxy = _parse_http_proxy(proxy)
+    if http_proxy is None:
+        return None
+    if scheme == "https":
+        conn = _TimedHTTPSConnection(http_proxy["host"], http_proxy["port"],
+                                     timeout=timeout, context=_SSL_CONTEXT)
+        tunnel_headers = None
+        if http_proxy["auth"]:
+            tunnel_headers = {"Proxy-Authorization": http_proxy["auth"]}
+        conn.set_tunnel(host, port, headers=tunnel_headers)
+        return conn
+    conn = _TimedHTTPConnection(http_proxy["host"], http_proxy["port"],
+                                timeout=timeout)
+    conn._rc_http_proxy = True
+    conn._rc_proxy_auth = http_proxy["auth"]
+    return conn
+
+
+def _host_header_for(parsed, scheme, port):
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    if parsed.port and not ((scheme == "http" and port == 80)
+                            or (scheme == "https" and port == 443)):
+        host += ":%d" % parsed.port
+    return host
+
+
+def _pooled_request_parts(conn, scheme, parsed, port, headers):
+    host_header = _host_header_for(parsed, scheme, port)
+    hdrs = dict(headers or {})
+    hdrs.setdefault("Host", host_header)
+    selector = urllib.parse.urlunsplit(
+        ("", "", parsed.path or "/", parsed.query, ""))
+    if getattr(conn, "_rc_http_proxy", False):
+        selector = urllib.parse.urlunsplit(
+            (parsed.scheme, parsed.netloc, parsed.path or "/",
+             parsed.query, ""))
+        auth = getattr(conn, "_rc_proxy_auth", None)
+        if auth:
+            hdrs["Proxy-Authorization"] = auth
+    return selector, hdrs
+
+
+class _PooledResponse(object):
+    """把 http.client.HTTPResponse 包装成可归还连接池的响应。"""
+
+    def __init__(self, resp, conn, key, reusable):
+        self._resp = resp
+        self._conn = conn
+        self._key = key
+        self._reusable = bool(reusable)
+        self._released = False
+        self._lock = threading.Lock()
+        self.status = resp.status
+        self.headers = resp.headers
+        self.msg = resp.reason
+        self.reason = resp.reason
+        self.url = ""
+
+    @property
+    def fp(self):
+        return self._resp.fp
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
+
+    def _release(self, keep):
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+            conn = self._conn
+            self._conn = None
+        if keep:
+            _pool_put(self._key, conn)
+        else:
+            _close_quiet(conn)
+
+    def _after_read(self):
+        if self._released:
+            return
+        try:
+            closed = self._resp.isclosed()
+        except Exception:  # noqa: BLE001
+            closed = False
+        will_close = bool(getattr(self._resp, "will_close", True))
+        if self._reusable and closed and not will_close:
+            self._release(True)
+        elif closed or will_close:
+            # 非流式响应已读完但服务端要求关闭，或流式读到 EOF：丢弃连接
+            if not self._reusable:
+                return
+            self._release(False)
+
+    def read(self, amt=None):
+        data = self._resp.read(amt)
+        if amt is None or data == b"" or self._resp.isclosed():
+            self._after_read()
+        return data
+
+    def readline(self, *args):
+        line = self._resp.readline(*args)
+        if line == b"":
+            self._after_read()
+        return line
+
+    def close(self):
+        if self._released:
+            return
+        try:
+            self._resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._release(False)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+def _open_upstream_pooled(method, url, headers, body, timeout, proxy, ctx):
+    """尝试池化打开；不支持/Redirect 返回 None 回退 urllib opener。"""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except Exception:  # noqa: BLE001
+        return None
+    proxy = str(proxy or "").strip()
+    # 先确认代理形态支持（不支持直接回退，不计 pool miss）
+    if proxy:
+        if raccoon_socks5.parse_socks5_url(proxy) is None                 and _parse_http_proxy(proxy) is None:
+            return None
+    key = (proxy, scheme, parsed.hostname, port)
+    for attempt in range(2):
+        conn = _pool_take(key)
+        reused = conn is not None
+        if reused:
+            ctx.reused = True
+            _upstream_stat_bump("pool_hits")
+        else:
+            if attempt == 0:
+                _upstream_stat_bump("pool_misses")
+            ctx.reused = False
+            conn = _make_pooled_connection(scheme, parsed.hostname, port,
+                                           timeout, proxy)
+            if conn is None:
+                return None
+        try:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            selector, req_headers = _pooled_request_parts(
+                conn, scheme, parsed, port, headers)
+            conn.request(method, selector, body=body, headers=req_headers)
+            raw_resp = conn.getresponse()
+        except (socket.timeout, TimeoutError):
+            _close_quiet(conn)
+            if reused and attempt == 0:
+                continue
+            raise
+        except (http.client.HTTPException, OSError) as exc:
+            _close_quiet(conn)
+            if reused and attempt == 0:
+                continue
+            if isinstance(exc, http.client.HTTPException)                     and not isinstance(exc, ConnectionError):
+                raise urllib.error.URLError(exc)
+            raise
+        ct = str(raw_resp.headers.get("Content-Type") or "").lower()
+        reusable = ("event-stream" not in ct) and not raw_resp.will_close
+        wrapper = _PooledResponse(raw_resp, conn, key, reusable=reusable)
+        if raw_resp.status >= 400:
+            return urllib.error.HTTPError(
+                url, raw_resp.status, raw_resp.reason, raw_resp.headers, wrapper)
+        if 300 <= raw_resp.status < 400:
+            wrapper.close()
+            return None
+        return wrapper
+    return None
+
+
+def _url_host_for_timing(url):
+    try:
+        return urllib.parse.urlsplit(str(url or "")).hostname or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _timing_ctx_for_url(url):
+    return _UpstreamTimingCtx(_url_host_for_timing(url))
+
+
+def _upstream_record_body(url, seconds):
+    host = _url_host_for_timing(url)
+    if host:
+        _upstream_record_phase("body", seconds, host=host)
+
+
+# ---------------------------------------------------------------------------
+# 带耗时的 http.client 连接（urllib opener 与连接池共用）
+# ---------------------------------------------------------------------------
+
+_SSL_CONTEXT = ssl.create_default_context()
+
+
+def _timed_tcp_connect(conn):
+    """解析 DNS、建立 TCP，并分别记录 dns/connect 阶段耗时。"""
+    host, port = conn.host, conn.port
+    started = time.perf_counter()
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    _timing_record("dns", time.perf_counter() - started)
+    last_error = None
+    for af, socktype, proto, _canonname, sockaddr in infos:
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if conn.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(conn.timeout)
+            if conn.source_address:
+                sock.bind(conn.source_address)
+            t0 = time.perf_counter()
+            sock.connect(sockaddr)
+            _timing_record("connect", time.perf_counter() - t0)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return sock
+        except OSError as exc:
+            last_error = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_error is not None:
+        raise last_error
+    raise OSError("getaddrinfo returned an empty list")
+
+
+class _TimedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = _timed_tcp_connect(self)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _TimedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        self.sock = _timed_tcp_connect(self)
+        if self._tunnel_host:
+            self._tunnel()
+        server_hostname = self._tunnel_host or self.host
+        started = time.perf_counter()
+        try:
+            self.sock = self._context.wrap_socket(
+                self.sock, server_hostname=server_hostname)
+        except Exception:
+            try:
+                if self.sock is not None:
+                    self.sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        _timing_record("tls", time.perf_counter() - started)
+
+
+class _TimedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_TimedHTTPConnection, req)
+
+
+class _TimedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_TimedHTTPSConnection, req,
+                            context=self._context or _SSL_CONTEXT,
+                            check_hostname=self._check_hostname)
+
+
+def _build_timed_opener(proxy=""):
+    proxy = str(proxy or "").strip()
+    if not proxy:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _TimedHTTPHandler(),
+            _TimedHTTPSHandler(context=_SSL_CONTEXT),
+        )
+    info = raccoon_socks5.parse_socks5_url(proxy)
+    if info is not None:
+        return raccoon_socks5.build_opener(proxy, context=_SSL_CONTEXT)
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+        _TimedHTTPHandler(),
+        _TimedHTTPSHandler(context=_SSL_CONTEXT),
+    )
+
+
 _OPENER_CACHE = {}
 _OPENER_LOCK = threading.Lock()
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_DIRECT_OPENER = _build_timed_opener("")
 
 
 def _opener(proxy=""):
@@ -36,7 +732,7 @@ def _opener(proxy=""):
         if opener is None:
             # 代理槽统一走 raccoon_socks5：http(s) 保持 ProxyHandler，socks5(h)
             # 走纯标准库隧道（RFC 1928/1929），不再被 urllib 当成 HTTP 代理。
-            opener = raccoon_socks5.build_opener(proxy)
+            opener = _build_timed_opener(proxy)
             _api._OPENER_CACHE[proxy] = opener
         return opener
 
@@ -349,21 +1045,89 @@ def _raise_classified(kind, status, message, code=None):
     raise _api.RaccoonUpstreamError(message, status=status or 502, code=code)
 
 
+def upstream_pool_enabled():
+    """RACCOON_UPSTREAM_POOL=0/false/no/off 可强制回退旧的每请求新建连接路径。"""
+    raw = os.environ.get("RACCOON_UPSTREAM_POOL")
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _open_upstream(method, url, headers=None, body=None, timeout=30.0, proxy=""):
+    """发一个上游请求并返回响应；统一记录 dns/connect/tls/ttfb 打点。
+
+    连接池在池化路径可用时优先；禁用或代理类型不支持时回退到 urllib opener。
+    """
+    proxy = str(proxy or "").strip()
+    req_headers = dict(headers or {})
+    req_headers.setdefault("User-Agent", _api.USER_AGENT)
+    ctx = _timing_ctx_for_url(url)
+    prev = getattr(_UPSTREAM_TIMING_LOCAL, "ctx", None)
+    _UPSTREAM_TIMING_LOCAL.ctx = ctx
+    started = time.perf_counter()
+    try:
+        if upstream_pool_enabled():
+            try:
+                opened = _open_upstream_pooled(
+                    method, url, req_headers, body, timeout, proxy, ctx)
+            except Exception:
+                _upstream_finish_timing(ctx, error=True)
+                raise
+            if opened is not None:
+                ttfb = time.perf_counter() - started
+                _upstream_finish_timing(ctx, ttfb=ttfb, http_error=isinstance(opened, urllib.error.HTTPError))
+                if isinstance(opened, urllib.error.HTTPError):
+                    raise opened
+                return opened
+        req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+        try:
+            resp = _api._opener(proxy).open(req, timeout=timeout)
+        except urllib.error.HTTPError:
+            _upstream_finish_timing(ctx, ttfb=time.perf_counter() - started, http_error=True)
+            raise
+        except Exception:
+            _upstream_finish_timing(ctx, error=True)
+            raise
+        _upstream_finish_timing(ctx, ttfb=time.perf_counter() - started)
+        return resp
+    finally:
+        _UPSTREAM_TIMING_LOCAL.ctx = prev
+
+
 def _http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
     req_headers = dict(headers or {})
     req_headers.setdefault("User-Agent", _api.USER_AGENT)
-    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
-        with _api._opener(proxy).open(req, timeout=timeout) as resp:
-            return resp.status, resp.read(_api.ERROR_BODY_MAX * 8)
+        resp = _open_upstream(method, url, headers=req_headers, body=body,
+                              timeout=timeout, proxy=proxy)
+        try:
+            with resp as r:
+                status = r.status
+                started = time.perf_counter()
+                raw = r.read(_api.ERROR_BODY_MAX * 8)
+                _upstream_record_body(url, time.perf_counter() - started)
+                return status, raw
+        except BaseException:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
     except urllib.error.HTTPError as exc:
         try:
+            started = time.perf_counter()
             raw = exc.read(_api.ERROR_BODY_MAX)
+            _upstream_record_body(url, time.perf_counter() - started)
         except Exception:
             raw = b""
+        finally:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
         return exc.code, raw
     except (urllib.error.URLError, socket.timeout, TimeoutError,
-            ConnectionError, OSError) as exc:
+            ConnectionError, OSError, http.client.HTTPException) as exc:
         reason = getattr(exc, "reason", None) or exc
         raise _api.RaccoonUnavailable("连不上小浣熊：%s - 请检查本机网络或代理。" % reason)
 
