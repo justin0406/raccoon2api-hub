@@ -844,6 +844,27 @@ class GatewayUsageTest(unittest.TestCase):
         self.assertTrue(os.path.exists(path + ".1"))
         self.assertEqual([row.get("n") for row in gw.read_usage(10)], [1])
 
+    def test_record_usage_reuses_append_handle_and_reopens_on_rotate(self):
+        gw.USAGE_ROTATE_BYTES = 256
+        path = gw.usage_path()
+        gw.record_usage({"kind": "chat", "n": 1})
+        first = gw._USAGE_HANDLE
+        self.assertIsNotNone(first)
+        gw.record_usage({"kind": "chat", "n": 2})
+        self.assertIs(gw._USAGE_HANDLE, first, "连续写入应复用同一长驻句柄")
+        self.assertEqual([r.get("n") for r in gw.read_usage(10)], [1, 2])
+        # 模拟体积到阈值：先关闭/改名旧文件，再开新句柄写当前文件
+        gw._USAGE_HANDLE_SIZE = gw.USAGE_ROTATE_BYTES
+        gw.record_usage({"kind": "chat", "n": 3})
+        self.assertIsNot(gw._USAGE_HANDLE, first)
+        self.assertTrue(os.path.exists(path + ".1"))
+        self.assertEqual([r.get("n") for r in gw.read_usage(10)], [3])
+        with open(path + ".1", "r", encoding="utf-8") as fh:
+            old_rows = json.loads(fh.read().splitlines()[-1])
+        self.assertEqual(old_rows.get("n"), 2)
+        with gw._USAGE_LOCK:
+            gw._close_usage_handle_locked()
+
     def test_read_usage_returns_tail_of_large_file(self):
         path = gw.usage_path()
         with open(path, "w", encoding="utf-8") as fh:

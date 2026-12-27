@@ -112,6 +112,11 @@ _CLAIM_TICKETS_LOCK = threading.Lock()
 _CLAIM_TICKETS_MAX = 256
 _CHAT_SEM = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_CHAT))
 _USAGE_LOCK = threading.Lock()
+# 长驻 append 句柄：不再每次 record_usage 都 open/close + 目录扫描；
+# 只在路径变化 / 轮转 / 写失败时关闭重开。大小由内存计数维护。
+_USAGE_HANDLE = None
+_USAGE_HANDLE_PATH = ""
+_USAGE_HANDLE_SIZE = 0
 # /admin/login 失败限流：单 IP 10 次 / 10 分钟，全局 100 次 / 10 分钟；
 # 超限 429 + Retry-After；成功登录清该 IP 失败记录；表上限 4096 条防膨胀。
 LOGIN_FAIL_LIMIT = 10
@@ -297,14 +302,55 @@ def usage_path():
     return os.path.join(DATA_DIR, "usage.jsonl")
 
 
-def record_usage(entry):
+def _close_usage_handle_locked():
+    global _USAGE_HANDLE, _USAGE_HANDLE_PATH, _USAGE_HANDLE_SIZE
+    handle = _USAGE_HANDLE
+    _USAGE_HANDLE = None
+    _USAGE_HANDLE_PATH = ""
+    _USAGE_HANDLE_SIZE = 0
+    if handle is not None:
+        try:
+            handle.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _usage_handle_locked(path):
+    """取当前路径的长驻 append 句柄；路径变化或首次时打开并读取当前大小。"""
+    global _USAGE_HANDLE, _USAGE_HANDLE_PATH, _USAGE_HANDLE_SIZE
+    if _USAGE_HANDLE is not None and _USAGE_HANDLE_PATH == path:
+        return _USAGE_HANDLE
+    _close_usage_handle_locked()
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    _USAGE_HANDLE = os.fdopen(fd, "ab", buffering=0)
+    _USAGE_HANDLE_PATH = path
+    _USAGE_HANDLE_SIZE = size
+    return _USAGE_HANDLE
+
+
+def record_usage(entry):
+    global _USAGE_HANDLE_SIZE
+    try:
+        if not os.path.isdir(DATA_DIR):
+            os.makedirs(DATA_DIR, exist_ok=True)
         line = json.dumps(entry, ensure_ascii=False)
+        payload = (line + "\n").encode("utf-8")
         with _USAGE_LOCK:
-            _rotate_usage_locked(usage_path())
-            with open(usage_path(), "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+            path = usage_path()
+            handle = _usage_handle_locked(path)
+            if _USAGE_HANDLE_SIZE >= USAGE_ROTATE_BYTES:
+                _rotate_usage_locked(path)
+                handle = _usage_handle_locked(path)
+            try:
+                handle.write(payload)
+            except Exception:
+                _close_usage_handle_locked()
+                raise
+            _USAGE_HANDLE_SIZE += len(payload)
     except Exception as exc:
         log("usage 写入失败：%s" % exc)
     if isinstance(entry, dict) and entry.get("kind") == "chat" and not entry.get("error"):
@@ -318,15 +364,25 @@ def record_usage(entry):
 
 def _rotate_usage_locked(path):
     """超过 USAGE_ROTATE_BYTES 就把当前文件改名成 `<path>.1`（覆盖上一份）。"""
-    try:
-        if os.path.getsize(path) < USAGE_ROTATE_BYTES:
-            return
-    except OSError:
-        return
+    global _USAGE_HANDLE_SIZE
+    if _USAGE_HANDLE is not None and _USAGE_HANDLE_PATH == path:
+        size = _USAGE_HANDLE_SIZE
+    else:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False
+    if size < USAGE_ROTATE_BYTES:
+        return False
+    if _USAGE_HANDLE is not None and _USAGE_HANDLE_PATH == path:
+        _close_usage_handle_locked()
     try:
         os.replace(path, path + ".1")
     except OSError as exc:
         log("usage 轮转失败：%s" % exc)
+        return False
+    _USAGE_HANDLE_SIZE = 0
+    return True
 
 
 USAGE_READ_LIMIT_MAX = 2000
