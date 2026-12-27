@@ -2,8 +2,8 @@
 """模型目录。
 
 从 ``raccoon_client.py`` 的原有 ``# ----`` 分节机械搬移而来；行为与拆分前逐字等价。
-跨模块的模块级名字在运行时经门面代理（``raccoon_base._facade``）读取，
-保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
+跨模块的纯工具/常量直接 import；测试会 monkeypatch 或存在循环依赖的名字经
+``raccoon_client`` 晚绑定读取，保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
 """
 
 import os
@@ -13,10 +13,10 @@ import time
 from raccoon_errors import RaccoonError, RaccoonServerError
 from raccoon_base import (
     CATALOG_TTL, DEFAULTS, DEFAULT_MODEL, EP_CATALOG, IMAGE_MODEL_ID,
-    _RACCOON_LEVEL_TO_EFFORT, _facade as _api,
+    _RACCOON_LEVEL_TO_EFFORT,
 )
 from raccoon_config import _pick_first_text, accounts_path
-from raccoon_pool import _POOLS, _POOLS_LOCK, _auth_headers
+from raccoon_pool import _POOLS, _POOLS_LOCK
 
 
 # ---------------------------------------------------------------------------
@@ -106,18 +106,20 @@ def _provider_catalog_doc(models):
 
 
 def _save_provider_catalog(accounts_dir, models):
+    import raccoon_client as _rc
     if not accounts_dir:
         return
     doc = _provider_catalog_doc(models)
     if not doc["metadata"]:
         return
     try:
-        _api._atomic_write(os.path.join(accounts_path(accounts_dir), "provider-catalog.json"), doc)
+        _rc._atomic_write(os.path.join(accounts_path(accounts_dir), "provider-catalog.json"), doc)
     except (OSError, TypeError, ValueError):
         pass
 
 
 def _normalize_catalog_entry(entry, category="", default_id=""):
+    import raccoon_client as _rc
     if not isinstance(entry, dict):
         return None
     mid = _pick_first_text(entry, ("name", "model_name", "id"))
@@ -145,13 +147,13 @@ def _normalize_catalog_entry(entry, category="", default_id=""):
     visible = entry.get("visible", True) is not False
     thinking = _raccoon_thinking_capability(params)
     credits = ""
-    mult = _as_float(entry.get("billing_multiplier"))
+    mult = _rc._as_float(entry.get("billing_multiplier"))
     if mult is not None and mult > 0:
         credits = "x%g" % mult
     b_status = str(entry.get("billing_status") or "").strip()
     free_note = str(entry.get("billing_status_note") or "").strip()
     base_credits = ""
-    eff = _as_float(entry.get("billing_effective_multiplier"))
+    eff = _rc._as_float(entry.get("billing_effective_multiplier"))
     if b_status == "limited_free" or (eff is not None and eff == 0):
         base_credits = credits
         credits = "x0"
@@ -210,9 +212,10 @@ def _parse_catalog(data):
 
 
 def fetch_models(acct, cfg=None, timeout=20.0):
+    import raccoon_client as _rc
     cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
-    headers = _auth_headers(acct, cfg)
-    data = _api._json_http("GET", _api.LLM_BASE + EP_CATALOG, headers=headers,
+    headers = _rc._auth_headers(acct, cfg)
+    data = _rc._json_http("GET", _rc.LLM_BASE + EP_CATALOG, headers=headers,
                       timeout=float(timeout), proxy=getattr(acct, "proxy", ""), unwrap=True)
     models = _parse_catalog(data)
     if not models:
@@ -323,18 +326,19 @@ def _format_model_entry(item, now):
 
 
 def model_entries(config):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     merged = []
     seen = set()
     for acct in list(pool.accounts):
         if acct.disabled or acct.restricted():
             continue
         try:
-            _api._ensure_token(acct, config)
+            _rc._ensure_token(acct, config)
         except RaccoonError:
             pass
         try:
-            models = _api.ensure_models(acct, config, timeout=10.0)
+            models = _rc.ensure_models(acct, config, timeout=10.0)
         except RaccoonError:
             models = acct.models or []
         for item in models:
@@ -381,8 +385,9 @@ def catalog_id_set(config):
     按 (pool 身份, pool.version, max(models_fetched_at)) 做进程内缓存：
     命中 O(1)，目录刷新/账号增删后自动失效，不会在 TTL 边界同步拉目录。
     """
+    import raccoon_client as _rc
     accounts_dir = (config or {}).get("accounts_dir") or ""
-    pool = _api.pool_for(accounts_dir, trigger_auto=False)
+    pool = _rc.pool_for(accounts_dir, trigger_auto=False)
     accounts = list(pool.accounts)
     key = (pool.version, max((a.models_fetched_at for a in accounts), default=0.0))
     cache_key = os.path.abspath(str(accounts_dir or "."))
@@ -402,7 +407,8 @@ def catalog_id_set(config):
 
 
 def models_meta(config):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     stamps = [a.models_fetched_at for a in pool.accounts if a.models_fetched_at]
     return {
         "source": "raccoon",
@@ -423,26 +429,23 @@ def invalidate_models():
 
 
 def refresh_models(config):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     for acct in list(pool.accounts):
         if acct.disabled or acct.restricted():
             continue
         try:
-            _api._ensure_token(acct, config)
-            _api.ensure_models(acct, config, force=True, timeout=15.0)
+            _rc._ensure_token(acct, config)
+            _rc.ensure_models(acct, config, force=True, timeout=15.0)
         except RaccoonError:
             pass
     entries = model_entries(config)
     return {"ok": True, "models": len(entries), "catalog": models_meta(config)}
 
 
-
-
 # ---- 自「原分节」分节迁入 ----
 _CATALOG_CACHE = {}
 
 
-
 # ---- 自「原分节」分节迁入 ----
 _CATALOG_LOCK = threading.Lock()
-

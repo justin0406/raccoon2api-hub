@@ -2,15 +2,17 @@
 """概览、健康检查与管理操作。
 
 从 ``raccoon_client.py`` 的原有 ``# ----`` 分节机械搬移而来；行为与拆分前逐字等价。
-跨模块的模块级名字在运行时经门面代理（``raccoon_base._facade``）读取，
-保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
+跨模块的纯工具/常量直接 import；测试会 monkeypatch 或存在循环依赖的名字经
+``raccoon_client`` 晚绑定读取，保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
 """
 
 import random
 import time
 import raccoon_settings
 
-from raccoon_base import _facade as _api
+from raccoon_base import REFRESH_SKEW, SEED_MODELS, _beijing_iso
+from raccoon_errors import RaccoonAuthError, RaccoonError, RaccoonNotFound, RaccoonSlotFullError, RaccoonUnavailable
+from raccoon_points import _normalize_uids
 
 
 # ---------------------------------------------------------------------------
@@ -18,7 +20,8 @@ from raccoon_base import _facade as _api
 # ---------------------------------------------------------------------------
 
 def overview(config, force=False):
-    pool = _api.pool_for(config["accounts_dir"])
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"])
     stats = pool.stats()
     credit_remain = 0.0
     for acct in pool.accounts:
@@ -39,12 +42,12 @@ def overview(config, force=False):
                 seen.add(mid.lower())
                 models.append({"id": mid, "name": item.get("name") or mid})
     if not models:
-        models = [{"id": mid, "name": mid} for mid in _api.SEED_MODELS]
+        models = [{"id": mid, "name": mid} for mid in SEED_MODELS]
     return {
         "service": "raccoon",
         "region": "cn",
         "online": bool(config.get("enabled")),
-        "base_url": _api.ORIGIN,
+        "base_url": _rc.ORIGIN,
         "stats": stats,
         "accounts": accounts,
         "models": models,
@@ -52,10 +55,11 @@ def overview(config, force=False):
 
 
 def health(config, force=False):
+    import raccoon_client as _rc
     now = time.time()
-    if not force and (now - _api._HEALTH_CACHE["at"]) < 5.0 and _api._HEALTH_CACHE["value"]:
-        return dict(_api._HEALTH_CACHE["value"])
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    if not force and (now - _HEALTH_CACHE["at"]) < 5.0 and _HEALTH_CACHE["value"]:
+        return dict(_HEALTH_CACHE["value"])
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     stats = pool.stats()
     val = {
         "ok": bool(config.get("enabled")),
@@ -63,14 +67,14 @@ def health(config, force=False):
         "accounts": stats["total"],
         "healthy": stats["healthy"],
         "needs_relogin": stats.get("needs_relogin", 0),
-        "base_url": _api.ORIGIN,
+        "base_url": _rc.ORIGIN,
     }
-    _api._HEALTH_CACHE.update({"at": now, "value": val})
+    _HEALTH_CACHE.update({"at": now, "value": val})
     return dict(val)
 
 
 def invalidate_overview():
-    _api._HEALTH_CACHE["at"] = 0.0
+    _HEALTH_CACHE["at"] = 0.0
 
 
 def _check_slot_cap(pool, slot_id):
@@ -93,113 +97,124 @@ def _check_slot_cap(pool, slot_id):
             1 for acct in pool.accounts
             if acct.proxy_slot == slot_id and not acct.disabled)
     if bound >= max_accounts:
-        raise _api.RaccoonSlotFullError(
+        raise RaccoonSlotFullError(
             "proxy slot %s is full (%d/%d enabled accounts)"
             % (slot_id, bound, max_accounts))
 
 
 def enable(config, uid):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     acct = pool.get(uid)
     if acct is None:
-        raise _api.RaccoonNotFound("account not found")
+        raise RaccoonNotFound("account not found")
     if acct.disabled and acct.proxy_slot:
         _check_slot_cap(pool, acct.proxy_slot)
     if not pool.enable(uid):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "message": "已启用 %s" % uid}
 
 
 def disable(config, uid, reason="manual disable"):
-    if not _api.pool_for(config["accounts_dir"], trigger_auto=False).disable(uid, reason):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+    import raccoon_client as _rc
+    if not _rc.pool_for(config["accounts_dir"], trigger_auto=False).disable(uid, reason):
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "message": "已停用 %s" % uid}
 
 
 def remove(config, uid):
-    if not _api.pool_for(config["accounts_dir"], trigger_auto=False).remove(uid):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+    import raccoon_client as _rc
+    if not _rc.pool_for(config["accounts_dir"], trigger_auto=False).remove(uid):
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "deleted": True, "message": "已删除 %s" % uid}
 
 
 def clear_cooldown(config, uid):
-    if not _api.pool_for(config["accounts_dir"], trigger_auto=False).clear_cooldown(uid):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+    import raccoon_client as _rc
+    if not _rc.pool_for(config["accounts_dir"], trigger_auto=False).clear_cooldown(uid):
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "message": "已清冷却 %s" % uid}
 
 
 def set_note(config, uid, note):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     if not pool.set_note(uid, note):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "uid": uid, "note": pool.get(uid).note}
 
 
 def set_group(config, uid, group):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     if not pool.set_group(uid, group):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "uid": uid, "group": pool.get(uid).group}
 
 
 def set_weight(config, uid, weight):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     if not pool.set_weight(uid, weight):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "uid": uid, "weight": pool.get(uid).weight}
 
 
 def set_reserve_credits(config, uid, value):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     if not pool.set_reserve_credits(uid, value):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "uid": uid, "reserve_credits": pool.get(uid).reserve_credits}
 
 
 def set_disabled_models(config, uid, models):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     if not pool.set_disabled_models(uid, models):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "uid": uid, "disabled_models": list(pool.get(uid).disabled_models)}
 
 
 def set_tasks_enabled(config, uid, enabled):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     if not pool.set_tasks_enabled(uid, enabled):
-        raise _api.RaccoonNotFound("account not found")
-    _api.invalidate_overview()
+        raise RaccoonNotFound("account not found")
+    _rc.invalidate_overview()
     return {"ok": True, "uid": uid, "tasks_enabled": bool(pool.get(uid).tasks_enabled)}
 
 
 def test_account(config, uid):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     acct = pool.get(uid)
     if acct is None:
-        raise _api.RaccoonNotFound("account not found")
+        raise RaccoonNotFound("account not found")
     if acct.restricted():
         return {"ok": False, "uid": acct.uid,
                 "message": "账号风控冷却中，已暂停所有上游请求"}
     try:
-        _api._ensure_token(acct, config)
-        _, _, _, prof = _api.get_user_info(acct, config)
+        _rc._ensure_token(acct, config)
+        _, _, _, prof = _rc.get_user_info(acct, config)
         with acct._lock:
             if prof.get("device_state"):
                 acct.auth["device_bound"] = prof["device_state"]
-                acct.auth["device_checked_at"] = _api._beijing_iso()
-                acct.auth = _api.save_auth(pool.accounts_dir, acct.auth)
-        models = _api.ensure_models(acct, config, force=True, timeout=15.0)
-        bal = _api.fetch_balance(acct, config, timeout=15.0)
+                acct.auth["device_checked_at"] = _beijing_iso()
+                acct.auth = _rc.save_auth(pool.accounts_dir, acct.auth)
+        models = _rc.ensure_models(acct, config, force=True, timeout=15.0)
+        bal = _rc.fetch_balance(acct, config, timeout=15.0)
         pool.note_success(acct, count_hourly=False)
-        _api.invalidate_overview()
+        _rc.invalidate_overview()
         return {
             "ok": True,
             "uid": acct.uid,
@@ -208,13 +223,14 @@ def test_account(config, uid):
             "device_bound": prof.get("device_state") or "",
             "message": "连接正常",
         }
-    except _api.RaccoonError as exc:
+    except RaccoonError as exc:
         return {"ok": False, "uid": acct.uid, "message": str(exc)[:300]}
 
 
 def refresh_credits(config, uids=None, timeout=None):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
-    uid_set = _api._normalize_uids(uids)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
+    uid_set = _normalize_uids(uids)
     refreshed = 0
     errors = []
     for acct in list(pool.accounts):
@@ -226,12 +242,12 @@ def refresh_credits(config, uids=None, timeout=None):
         if acct.restricted():
             continue
         try:
-            _api._ensure_token(acct, config, timeout=timeout)
-            _api.fetch_balance(acct, config, timeout=float(timeout) if timeout else 15.0)
+            _rc._ensure_token(acct, config, timeout=timeout)
+            _rc.fetch_balance(acct, config, timeout=float(timeout) if timeout else 15.0)
             refreshed += 1
-        except _api.RaccoonError as exc:
+        except RaccoonError as exc:
             errors.append("%s: %s" % (acct.nickname, str(exc)[:160]))
-    _api.invalidate_overview()
+    _rc.invalidate_overview()
     return {
         "ok": not errors,
         "refreshed": refreshed,
@@ -241,23 +257,24 @@ def refresh_credits(config, uids=None, timeout=None):
 
 
 def _classify_keepalive_error(exc):
-    if isinstance(exc, _api.RaccoonAuthError):
+    if isinstance(exc, RaccoonAuthError):
         return "auth_rejected", False
     status = getattr(exc, "status", None)
-    if isinstance(exc, _api.RaccoonUnavailable) or status is None or status >= 500:
+    if isinstance(exc, RaccoonUnavailable) or status is None or status >= 500:
         return "uncertain", True
     return "error", False
 
 
 def keepalive(config, uids=None, timeout=None):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
-    uid_set = _api._normalize_uids(uids)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
+    uid_set = _normalize_uids(uids)
     refreshed = 0
     failed = 0
     auth_rejected = 0
     uncertain = 0
     errors = []
-    skew = float(config.get("refresh_skew_seconds", _api.REFRESH_SKEW))
+    skew = float(config.get("refresh_skew_seconds", REFRESH_SKEW))
     if uid_set is not None:
         accounts = [
             acct for acct in list(pool.accounts)
@@ -283,9 +300,9 @@ def keepalive(config, uids=None, timeout=None):
                     time.sleep(delay)
             attempted += 1
         try:
-            if _api._ensure_token(acct, config, force=False, timeout=timeout):
+            if _rc._ensure_token(acct, config, force=False, timeout=timeout):
                 refreshed += 1
-        except _api.RaccoonError as exc:
+        except RaccoonError as exc:
             failed += 1
             kind, token_state_uncertain = _classify_keepalive_error(exc)
             if kind == "auth_rejected":
@@ -301,7 +318,7 @@ def keepalive(config, uids=None, timeout=None):
                 "status": getattr(exc, "status", None),
                 "message": str(exc).strip() or exc.__class__.__name__,
             })
-    _api.invalidate_overview()
+    _rc.invalidate_overview()
     checked_total = len(accounts) if uid_set is not None else len(pool.accounts)
     ok = (failed == 0)
     if ok:
@@ -330,8 +347,9 @@ def keepalive(config, uids=None, timeout=None):
 
 
 def set_all(config, enabled, uids=None, reason=""):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
-    uid_set = _api._normalize_uids(uids)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
+    uid_set = _normalize_uids(uids)
     targets = [
         acct for acct in list(pool.accounts)
         if uid_set is None or acct.uid in uid_set
@@ -343,7 +361,7 @@ def set_all(config, enabled, uids=None, reason=""):
             if acct.disabled and acct.proxy_slot:
                 try:
                     _check_slot_cap(pool, acct.proxy_slot)
-                except _api.RaccoonSlotFullError:
+                except RaccoonSlotFullError:
                     skipped_full += 1
                     continue
             if pool.enable(acct.uid):
@@ -351,7 +369,7 @@ def set_all(config, enabled, uids=None, reason=""):
         else:
             if pool.disable(acct.uid, reason=reason or "manual disable"):
                 updated += 1
-    _api.invalidate_overview()
+    _rc.invalidate_overview()
     msg = ("已启用 %d 个小浣熊账号" if enabled else "已停用 %d 个小浣熊账号") % updated
     if skipped_full:
         msg += "（%d 个因代理槽已满额跳过）" % skipped_full
@@ -366,23 +384,25 @@ def set_all(config, enabled, uids=None, reason=""):
 
 
 def apply_proxy_slots(accounts_dir, slots=None):
-    _api.pool_for(accounts_dir, trigger_auto=False).apply_proxy_slots(slots)
+    import raccoon_client as _rc
+    _rc.pool_for(accounts_dir, trigger_auto=False).apply_proxy_slots(slots)
 
 
 def set_proxy_slot(config, uid, slot_id):
-    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    import raccoon_client as _rc
+    pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
     acct = pool.get(uid)
     if acct is None:
-        raise _api.RaccoonNotFound("account not found")
+        raise RaccoonNotFound("account not found")
     slot_id = str(slot_id or "").strip()
     if slot_id and slot_id != acct.proxy_slot and not acct.disabled:
         _check_slot_cap(pool, slot_id)
     with acct._lock:
         acct.proxy_slot = slot_id
         acct.auth["proxySlot"] = slot_id
-        acct.auth = _api.save_auth(pool.accounts_dir, acct.auth)
+        acct.auth = _rc.save_auth(pool.accounts_dir, acct.auth)
     pool.apply_proxy_slots()
-    _api.invalidate_overview()
+    _rc.invalidate_overview()
     return {
         "ok": True,
         "uid": acct.uid,
@@ -393,8 +413,9 @@ def set_proxy_slot(config, uid, slot_id):
 
 
 def drop_missing_bindings(accounts_dir, slots):
+    import raccoon_client as _rc
     valid = {entry["id"] for entry in (slots or ())}
-    pool = _api.pool_for(accounts_dir, trigger_auto=False)
+    pool = _rc.pool_for(accounts_dir, trigger_auto=False)
     changed = 0
     for acct in list(pool.accounts):
         if acct.proxy_slot and acct.proxy_slot not in valid:
@@ -402,7 +423,7 @@ def drop_missing_bindings(accounts_dir, slots):
                 acct.proxy_slot = ""
                 acct.auth.pop("proxySlot", None)
                 acct.auth.pop("proxy_slot", None)
-                acct.auth = _api.save_auth(accounts_dir, acct.auth)
+                acct.auth = _rc.save_auth(accounts_dir, acct.auth)
             changed += 1
     pool.apply_proxy_slots(slots)
     return changed

@@ -2,8 +2,8 @@
 """配置读写与账号文件读写。
 
 从 ``raccoon_client.py`` 的原有 ``# ----`` 分节机械搬移而来；行为与拆分前逐字等价。
-跨模块的模块级名字在运行时经门面代理（``raccoon_base._facade``）读取，
-保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
+跨模块的纯工具/常量直接 import；测试会 monkeypatch 或存在循环依赖的名字经
+``raccoon_client`` 晚绑定读取，保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
 """
 
 import json
@@ -17,7 +17,7 @@ from raccoon_base import (
     DEFAULTS, MAX_TOKEN_LENGTH, _alert_kind, _has_valid_refresh_token,
     _hourly_limit, _jwt_expiry_ms, _jwt_user_id, _norm_version,
     _parse_ts_millis, _positive_float, _positive_int, _strip_bearer,
-    _truthy_flag, _facade as _api,
+    _truthy_flag,
 )
 
 
@@ -221,8 +221,9 @@ def configured_config(config):
 
 
 def masked_config(accounts_dir):
+    import raccoon_client as _rc
     cfg = load_config(accounts_dir)
-    pool = _api.pool_for(accounts_dir, trigger_auto=False)
+    pool = _rc.pool_for(accounts_dir, trigger_auto=False)
     out = {k: v for k, v in cfg.items() if k != "accounts_dir"}
     out["configured"] = bool(cfg["enabled"])
     out["accounts"] = len(pool.accounts) if pool else 0
@@ -368,6 +369,7 @@ def load_auths(accounts_dir):
 
 
 def save_auth(accounts_dir, auth):
+    import raccoon_client as _rc
     doc = _sanitize_auth_doc(auth)
     if doc is None:
         doc = dict(auth)
@@ -375,7 +377,7 @@ def save_auth(accounts_dir, auth):
     target = os.path.join(accounts_path(accounts_dir), _safe_uid_filename(uid))
     old_path = auth.get("_path")
     doc.pop("_path", None)
-    _api._atomic_write(target, doc)
+    _rc._atomic_write(target, doc)
     if old_path and os.path.abspath(old_path) != os.path.abspath(target):
         try:
             os.remove(old_path)
@@ -398,8 +400,5 @@ def delete_auth(accounts_dir, uid, path=None):
     return removed
 
 
-
-
 # ---- 自「原分节」分节迁入 ----
 _LOCK = threading.RLock()
-

@@ -2,8 +2,8 @@
 """基础层：日志、常量与默认值、通用工具。
 
 从 ``raccoon_client.py`` 的原有 ``# ----`` 分节机械搬移而来；行为与拆分前逐字等价。
-跨模块的模块级名字在运行时经门面代理（``raccoon_base._facade``）读取，
-保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
+跨模块的纯工具/常量由各子模块直接 import；只有测试会 monkeypatch 或存在循环依赖的
+名字才在调用点通过 ``raccoon_client`` 晚绑定读取。各子模块不再依赖门面代理。
 """
 
 import base64
@@ -618,24 +618,3 @@ def _sdk_client_headers(config=None):
     h.pop("X-Client-Device-ID", None)
     h.pop("x-client-device-id", None)
     return h
-
-
-# ---------------------------------------------------------------------------
-# 门面代理：子模块在调用时读取 raccoon_client 的同名属性
-# ---------------------------------------------------------------------------
-
-class _FacadeProxy(object):
-    """延迟解析门面 ``raccoon_client`` 的同名属性。
-
-    拆分前所有代码共享一个模块全局命名空间；拆分后子模块通过这里在**调用时**
-    读取门面上的名字，因此既有 ``mock.patch.object(raccoon_client, "x")`` 仍能
-    命中子模块里的同名调用点，行为与拆分前一致。
-    """
-
-    def __getattr__(self, name):
-        import raccoon_client
-        return getattr(raccoon_client, name)
-
-
-_facade = _FacadeProxy()
-
