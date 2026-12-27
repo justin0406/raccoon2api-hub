@@ -2336,6 +2336,112 @@ class SessionIdKeyTest(unittest.TestCase):
         self.assertNotEqual(sid, other)
 
 
+class ToolSchemaCacheTest(unittest.TestCase):
+    def setUp(self):
+        import raccoon_msg_norm as mn
+        self.mn = mn
+        mn._clear_schema_cache()
+        self._saved_max = mn._SCHEMA_CACHE_MAX
+
+    def tearDown(self):
+        self.mn._SCHEMA_CACHE_MAX = self._saved_max
+        self.mn._clear_schema_cache()
+
+    def _tools(self):
+        return [{"type": "function", "function": {
+            "name": "search", "description": "web search",
+            "parameters": {
+                "type": "str",
+                "properties": {
+                    "query": {"type": "str", "description": "q", "minLength": "1"},
+                    "limit": {"type": "int", "minimum": "1", "maximum": 50},
+                    "tags": {"type": "array", "items": {"type": "str"}},
+                },
+                "required": ["query", None],
+                "additionalProperties": "false",
+            }}}]
+
+    def test_normalizes_and_hits_cache_without_mutating_input(self):
+        mn = self.mn
+        tools = self._tools()
+        original = json.loads(json.dumps(tools))
+        obj = {"tools": tools}
+        mn.normalize_tools(obj)
+        params = obj["tools"][0]["function"]["parameters"]
+        self.assertEqual(params["type"], "object")
+        self.assertEqual(params["properties"]["query"]["type"], "string")
+        self.assertEqual(params["properties"]["limit"]["minimum"], 1)
+        self.assertEqual(params["properties"]["limit"]["maximum"], 50)
+        self.assertIs(params["additionalProperties"], False)
+        self.assertEqual(params["required"], ["query"])
+        # 输入 schema 不被原地改写
+        self.assertEqual(original, self._tools())
+        self.assertEqual(mn._SCHEMA_CACHE_STATS, {"hits": 0, "misses": 1})
+        obj2 = {"tools": self._tools()}
+        mn.normalize_tools(obj2)
+        self.assertEqual(mn._SCHEMA_CACHE_STATS, {"hits": 1, "misses": 1})
+        params2 = obj2["tools"][0]["function"]["parameters"]
+        self.assertEqual(params2, params)
+        self.assertIs(params2, params)  # 命中直接复用归一化结果，不再 deepcopy
+
+    def _single(self, name, typ="str"):
+        return {"tools": [{"type": "function", "function": {
+            "name": name,
+            "parameters": {"type": "object", "properties": {
+                "x": {"type": typ, "description": name}}},
+        }}]}
+
+    def test_lru_evicts_oldest_and_separates_distinct_schemas(self):
+        mn = self.mn
+        mn._SCHEMA_CACHE_MAX = 2
+        for name in ("a", "b", "c"):
+            mn.normalize_tools(self._single(name))
+        self.assertEqual(len(mn._SCHEMA_CACHE), 2)
+        # a 已被淘汰；b/c 仍命中
+        hits = mn._SCHEMA_CACHE_STATS["hits"]
+        for name in ("b", "c"):
+            mn.normalize_tools(self._single(name))
+        self.assertEqual(mn._SCHEMA_CACHE_STATS["hits"], hits + 2)
+        # 不同 schema 不串结果
+        obj = self._single("d", "int")
+        mn.normalize_tools(obj)
+        self.assertEqual(obj["tools"][0]["function"]["parameters"]["properties"]["x"]["type"],
+                         "integer")
+
+    def test_non_json_serializable_schema_bypasses_cache(self):
+        mn = self.mn
+        obj = {"tools": [{"type": "function", "function": {
+            "name": "odd",
+            "parameters": {"type": "object", "properties": {
+                "x": {"type": "str", "description": object()}}},
+        }}]}
+        mn.normalize_tools(obj)
+        self.assertEqual(obj["tools"][0]["function"]["parameters"]["properties"]["x"]["type"],
+                         "string")
+        self.assertEqual(mn._SCHEMA_CACHE_STATS["misses"], 0)
+
+    def test_heavy_tool_set_hot_path_is_fast(self):
+        mn = self.mn
+        def deep(i, depth):
+            if depth <= 0:
+                return {"type": "str", "description": "leaf", "minLength": "1"}
+            return {"type": "object", "properties": {
+                "p%d" % j: deep(j, depth - 1) for j in range(3)},
+                "required": ["p0", None]}
+        tools = [{"type": "function", "function": {
+            "name": "tool_%d" % i, "description": "d%d" % i,
+            "parameters": {"type": "object", "properties": {
+                "a": deep(i, 3), "b": {"type": "array", "items": {"type": "str"}}}}}}
+            for i in range(30)]
+        raw = json.dumps({"tools": tools})
+        mn.normalize_tools(json.loads(raw))  # 预热（真实请求里同一批工具反复出现）
+        t0 = time.perf_counter()
+        for _ in range(5):
+            mn.normalize_tools(json.loads(raw))
+        elapsed = (time.perf_counter() - t0) / 5.0
+        self.assertLess(elapsed, 0.05)
+
+
 class MediaSsrfTest(unittest.TestCase):
     """P0-7：SSRF 判定表 + 钉住已校验 IP 下载（不再二次解析）。"""
 
