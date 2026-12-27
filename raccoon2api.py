@@ -329,9 +329,39 @@ def _rotate_usage_locked(path):
         log("usage 轮转失败：%s" % exc)
 
 
+USAGE_READ_LIMIT_MAX = 2000
+
+
+def _usage_int(value):
+    """把 usage 里的数值字段安全转 int；畸形值（None/字符串/对象/NaN）记 0。"""
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _usage_status(row):
+    """行状态码安全转换；缺失/畸形按 200 处理，不因单条脏数据让用量页 500。"""
+    value = row.get("status", 200)
+    if isinstance(value, bool) or value is None:
+        return 200
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError, OverflowError):
+        return 200
+
+
 def read_usage(limit=200):
     """读尾部 limit 行：只 seek 文件末尾附近，不把整个文件解析成 list。"""
-    limit = max(1, int(limit))
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 200
+    limit = min(max(1, limit), USAGE_READ_LIMIT_MAX)
     path = usage_path()
     try:
         with open(path, "rb") as fh:
@@ -357,9 +387,11 @@ def read_usage(limit=200):
         if not line:
             continue
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except Exception:
             continue
+        if isinstance(row, dict):
+            rows.append(row)
     return rows[-limit:]
 
 
@@ -367,24 +399,26 @@ def usage_summary(rows):
     by_model, by_account = {}, {}
     totals = {"requests": 0, "errors": 0, "prompt_tokens": 0,
               "completion_tokens": 0, "total_tokens": 0}
-    for row in rows:
+    for row in (rows if isinstance(rows, list) else []):
+        if not isinstance(row, dict):
+            continue
         totals["requests"] += 1
-        if row.get("status", 200) >= 400:
+        status = _usage_status(row)
+        failed = status >= 400
+        if failed:
             totals["errors"] += 1
-        usage = row.get("usage") or {}
+        raw_usage = row.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
         for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            try:
-                totals[key] += int(usage.get(key) or 0)
-            except (TypeError, ValueError):
-                pass
+            totals[key] += _usage_int(usage.get(key))
         model = str(row.get("model") or "?")
         slot = by_model.setdefault(model, {"requests": 0, "total_tokens": 0})
         slot["requests"] += 1
-        slot["total_tokens"] += int(usage.get("total_tokens") or 0)
+        slot["total_tokens"] += _usage_int(usage.get("total_tokens"))
         account = str(row.get("account") or "-")
         slot = by_account.setdefault(account, {"requests": 0, "errors": 0})
         slot["requests"] += 1
-        if row.get("status", 200) >= 400:
+        if failed:
             slot["errors"] += 1
     return {"totals": totals, "by_model": by_model, "by_account": by_account}
 

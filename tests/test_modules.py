@@ -856,6 +856,40 @@ class GatewayUsageTest(unittest.TestCase):
     def test_read_usage_missing_file(self):
         self.assertEqual(gw.read_usage(5), [])
 
+    def test_read_usage_skips_non_dict_and_caps_limit(self):
+        path = gw.usage_path()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("not json\n")
+            fh.write("[1, 2, 3]\n")
+            fh.write('"just a string"\n')
+            for i in range(2500):
+                fh.write(json.dumps({"kind": "chat", "n": i}) + "\n")
+        rows = gw.read_usage(10 ** 8)
+        self.assertEqual(len(rows), gw.USAGE_READ_LIMIT_MAX)
+        self.assertTrue(all(isinstance(r, dict) for r in rows))
+        self.assertEqual(rows[-1]["n"], 2499)
+        self.assertEqual(len(gw.read_usage("bad-limit")), 200)
+
+    def test_usage_summary_tolerates_malformed_rows(self):
+        rows = [
+            "not-a-dict", None, 42,
+            {"status": None, "model": "m", "usage": {"total_tokens": "12",
+                                                     "prompt_tokens": {"x": 1}}},
+            {"status": "500", "model": "m", "account": "a",
+             "usage": {"completion_tokens": "bad", "total_tokens": 5}},
+            {"status": 200, "model": None, "account": None, "usage": "oops"},
+            {"status": 502, "model": "m2", "account": "a", "usage": [1, 2]},
+        ]
+        summary = gw.usage_summary(rows)
+        totals = summary["totals"]
+        self.assertEqual(totals["requests"], 4)
+        self.assertEqual(totals["errors"], 2)
+        self.assertEqual(totals["total_tokens"], 17)
+        self.assertEqual(totals["completion_tokens"], 0)
+        self.assertEqual(summary["by_model"]["m"]["total_tokens"], 17)
+        self.assertEqual(summary["by_account"]["a"]["errors"], 2)
+        self.assertEqual(gw.usage_summary("bad")["totals"]["requests"], 0)
+
     def test_client_socket_timeout_default(self):
         self.assertEqual(gw.Handler.timeout, 120)
         self.assertFalse(gw.Handler._headers_sent)

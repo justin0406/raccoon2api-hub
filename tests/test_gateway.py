@@ -936,6 +936,20 @@ class AdminTest(GatewayBase):
         self.assertTrue(data["rows"])
         self.assertGreaterEqual(data["summary"]["totals"]["requests"], 1)
 
+    def test_usage_endpoint_tolerates_malformed_rows_and_caps_limit(self):
+        with open(gw.usage_path(), "a", encoding="utf-8") as fh:
+            fh.write("garbage\n")
+            fh.write(json.dumps({"status": None, "model": "m",
+                                 "usage": {"total_tokens": {"bad": 1}}}) + "\n")
+            fh.write(json.dumps({"status": "500", "model": "m",
+                                 "usage": {"total_tokens": "abc"}}) + "\n")
+        status, _h, data = H.call_json(self.base, "GET",
+                                       "/admin/usage?limit=999999999", headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["summary"]["totals"]["requests"], 2)
+        self.assertEqual(data["summary"]["totals"]["errors"], 1)
+        self.assertEqual(data["summary"]["totals"]["total_tokens"], 0)
+
     def test_credits_refresh(self):
         status, _h, data = H.call_json(self.base, "POST", "/admin/credits/refresh",
                                        body={}, headers=self.auth)
