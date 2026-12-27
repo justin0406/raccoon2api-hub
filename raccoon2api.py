@@ -826,10 +826,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if isinstance(body, str):
             body = body.encode("utf-8")
+        headers = dict(extra_headers or {})
+        if ("connection" not in {str(k).lower() for k in headers}
+                and getattr(self, "close_connection", False)):
+            # 连接会被关闭（未读 body / 未鉴权路径）：明确告知客户端不要复用
+            headers["Connection"] = "close"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        for key, val in (extra_headers or {}).items():
+        for key, val in headers.items():
             self.send_header(key, val)
         self.end_headers()
         if body:
@@ -858,6 +863,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if code:
             payload["error"]["code"] = code
         self._json(status, payload, extra_headers=extra_headers)
+
+    def _reject_unread(self, status, message, err_type="invalid_request_error",
+                       code=None):
+        """请求体没读就提前返回：必须关连接，避免 keep-alive 残留字节污染下一请求。
+
+        HTTP/1.1 下没消费 Content-Length 指定字节就回 401/404，同一连接的下一个请求
+        会把残留 body 当成请求行解析（400/501 串包），所以统一走这里。
+        """
+        self.close_connection = True
+        return self._error(status, message, err_type, code=code,
+                           extra_headers={"Connection": "close"})
 
     def _cors_headers(self):
         return {
@@ -996,19 +1012,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._claim_ticket_exchange(path[len("/claim/bm/"):])
             if path in ("/v1/models", "/models"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 return self._get_models()
             if path.startswith("/admin/"):
                 if not self._admin_ok():
-                    return self._error(401, "需要面板会话或管理口令",
-                                       "authentication_error")
+                    return self._reject_unread(401, "需要面板会话或管理口令",
+                                               "authentication_error")
                 return self._admin_get(path, params)
-            return self._error(404, "not found: %s" % path)
+            return self._reject_unread(404, "not found: %s" % path)
         except rc.RaccoonError as exc:
             return self._raccoon_error(exc)
         except Exception as exc:  # noqa: BLE001 - 网关不能因单请求异常崩掉
             log("GET %s 异常：%r" % (path, exc))
-            return self._error(500, "internal error: %s" % exc, "server_error")
+            return self._reject_unread(500, "internal error: %s" % exc, "server_error")
 
     def do_POST(self):
         self._headers_sent = False
@@ -1019,28 +1035,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 guard = self._admin_write_guard()
                 if guard is not None:
                     # body 没读，直接关连接，避免 keep-alive 把残留 body 当成下一个请求行
-                    self.close_connection = True
-                    return self._error(guard[0], guard[1])
+                    return self._reject_unread(guard[0], guard[1])
             if path == "/admin/login":
                 return self._admin_login()
             if path == "/admin/logout":
                 return self._admin_logout()
             if path.startswith("/admin/"):
                 if not self._admin_ok():
-                    return self._error(401, "需要面板会话或管理口令",
-                                       "authentication_error")
+                    return self._reject_unread(401, "需要面板会话或管理口令",
+                                               "authentication_error")
                 return self._admin_post(path)
             if path in ("/v1/chat/completions", "/chat/completions"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 return self._post_chat()
             if path in ("/v1/messages", "/messages"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 return self._post_messages()
             if path in ("/v1/messages/count_tokens", "/messages/count_tokens"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 try:
                     payload = self._read_json()
                 except ValueError as exc:
@@ -1049,9 +1064,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in ("/v1/images/generations", "/images/generations",
                         "/v1/images/edits", "/images/edits"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 return self._post_image(path)
-            return self._error(404, "not found: %s" % path)
+            return self._reject_unread(404, "not found: %s" % path)
         except BodyTooLarge as exc:
             self.close_connection = True
             limit = getattr(exc, "limit", None) or MAX_PAYLOAD_BYTES
@@ -1135,6 +1150,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return hasattr(self.connection, "getpeercert")
 
     def _admin_logout(self):
+        # 面板实际会发 `{}`：小 body 读掉再回，读不了（超限/超时）已置 close_connection
+        try:
+            self._read_body(4096)
+        except (ValueError, BodyTooLarge):
+            pass
         cookie = "rc_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
         return self._json(200, {"ok": True}, {"Set-Cookie": cookie})
 

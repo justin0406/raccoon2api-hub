@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """网关端到端测试：假上游 + 进程内网关，覆盖 OpenAI / Anthropic / 生图 / 管理面。"""
 
+import http.client
 import json
 import os
 import sys
@@ -1382,3 +1383,64 @@ class StreamBodyDeadlineTest(GatewayBase):
         self.assertTrue(errors, "Anthropic 面 deadline 超时也要写 error 事件")
         self.assertIn("总预算", errors[0]["error"]["message"])
         self.assertEqual(frames[-1].get("type"), "message_stop")
+
+
+class KeepAliveRejectTest(GatewayBase):
+    """R-01：未读 body 就提前返回必须关连接；keep-alive 下不能把残留 body 当下一请求行。"""
+
+    def _conn(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1],
+                                          timeout=10)
+        self.addCleanup(conn.close)
+        return conn
+
+    def _request(self, conn, method, path, body=None, headers=None):
+        data = None
+        if body is not None:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        hdrs = dict(headers or {})
+        if data is not None:
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        payload = resp.read()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, payload
+
+    def _assert_next_get_ok(self, conn):
+        status, _hdrs, raw = self._request(conn, "GET", "/health")
+        self.assertEqual(status, 200, raw[:200])
+
+    def test_unauth_chat_reject_closes_connection(self):
+        gw.API_KEY = "sk-test"
+        conn = self._conn()
+        status, hdrs, _raw = self._request(conn, "POST", "/v1/chat/completions",
+                                           body=dict(CHAT, stream=False))
+        self.assertEqual(status, 401)
+        self.assertEqual(hdrs.get("connection", "").lower(), "close")
+        self._assert_next_get_ok(conn)
+
+    def test_admin_logout_consumes_body(self):
+        conn = self._conn()
+        status, hdrs, _raw = self._request(conn, "POST", "/admin/logout", body={},
+                                           headers={"X-Raccoon-Admin": "1"})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(hdrs.get("connection", "").lower(), "close")
+        self._assert_next_get_ok(conn)
+
+    def test_admin_unauth_post_closes_connection(self):
+        gw.ADMIN_PASSWORD = "pw"
+        conn = self._conn()
+        status, hdrs, _raw = self._request(conn, "POST", "/admin/accounts/note",
+                                           body={"uid": "10086", "note": "x"},
+                                           headers={"X-Raccoon-Admin": "1"})
+        self.assertEqual(status, 401)
+        self.assertEqual(hdrs.get("connection", "").lower(), "close")
+        self._assert_next_get_ok(conn)
+
+    def test_unknown_post_closes_connection(self):
+        conn = self._conn()
+        status, hdrs, _raw = self._request(conn, "POST", "/no-such-endpoint",
+                                           body={"a": 1})
+        self.assertEqual(status, 404)
+        self.assertEqual(hdrs.get("connection", "").lower(), "close")
+        self._assert_next_get_ok(conn)
