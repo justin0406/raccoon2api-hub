@@ -161,7 +161,7 @@ python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 raccoon2api.py        网关（HTTP 面、鉴权、路由、流式转发、面板托管）
 raccoon_client.py     上游客户端门面（显式 __all__ 重导出全部既有名字）
 raccoon_errors.py     异常类型（零依赖）
-raccoon_base.py       常量/默认值/通用工具 + 门面代理
+raccoon_base.py       常量/默认值/通用工具
 raccoon_http.py       HTTP opener/transport 与错误精准分类
 raccoon_config.py     配置读写与账号文件读写
 raccoon_pool.py       账号与账号池

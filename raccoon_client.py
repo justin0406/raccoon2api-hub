@@ -7,7 +7,7 @@
 实现已按原 `# ----` 分节拆分到同目录的 `raccoon_*` 子模块：
 
 - ``raccoon_errors``  异常类型（零依赖，不 import 其它 raccoon 模块）
-- ``raccoon_base``    日志、常量与默认值、通用工具、门面代理（_facade）
+- ``raccoon_base``    日志、常量与默认值、通用工具
 - ``raccoon_http``    HTTP opener / transport 与错误精准分类
 - ``raccoon_config``  配置读写与账号文件读写
 - ``raccoon_pool``    账号与账号池
@@ -21,7 +21,8 @@
 
 本模块只做重导出：拆分前可通过 ``from raccoon_client import X`` /
 ``raccoon_client.X`` 取得的全部名字（含私有名字与常量）仍然可用。
-子模块通过 ``raccoon_base._facade`` 延迟读取本模块同名属性，因此
+子模块对纯工具/常量直接 import；测试会 monkeypatch 或存在循环依赖的名字
+在调用点 `import raccoon_client` 晚绑定读取，因此
 ``mock.patch.object(raccoon_client, "...")`` 的语义与拆分前一致。
 """
 

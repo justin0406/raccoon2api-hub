@@ -3035,7 +3035,19 @@ class ClientSplitFacadeTest(unittest.TestCase):
             self.assertTrue(issubclass(getattr(raccoon_errors, name),
                                        raccoon_errors.RaccoonError), name)
 
-    def test_patching_facade_reaches_submodule_calls(self):
+    def test_submodules_use_direct_imports_not_facade_proxy(self):
+        import pathlib
+        import raccoon_base
+        self.assertFalse(hasattr(raccoon_base, "_FacadeProxy"))
+        self.assertFalse(hasattr(raccoon_base, "_facade"))
+        root = pathlib.Path(raccoon_base.__file__).resolve().parent
+        for path in sorted(root.glob("raccoon_*.py")):
+            src = path.read_text(encoding="utf-8")
+            self.assertNotIn("_FacadeProxy", src, path.name)
+            self.assertNotIn("from raccoon_base import _facade", src, path.name)
+            self.assertNotIn("_api.", src, path.name)
+
+    def test_patching_rc_http_reaches_submodule_calls(self):
         from unittest import mock
         calls = []
 

@@ -2,8 +2,8 @@
 """HTTP transport 与上游错误精准分类。
 
 从 ``raccoon_client.py`` 的原有 ``# ----`` 分节机械搬移而来；行为与拆分前逐字等价。
-跨模块的模块级名字在运行时经门面代理（``raccoon_base._facade``）读取，
-保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
+跨模块的纯工具/常量直接 import；测试会 monkeypatch 或存在循环依赖的名字经
+``raccoon_client`` 晚绑定读取，保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
 """
 
 import base64
@@ -27,7 +27,7 @@ from raccoon_errors import (
     RaccoonServerError, RaccoonUnavailable, RaccoonUpstreamError,
 )
 from raccoon_base import (
-    ERROR_BODY_MAX, RISK_CONTROL_COOLDOWNS, USER_AGENT, _facade as _api,
+    ERROR_BODY_MAX, RISK_CONTROL_COOLDOWNS, USER_AGENT,
 )
 
 
@@ -1140,13 +1140,14 @@ def _http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
 
 
 def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="", unwrap=True):
+    import raccoon_client as _rc
     raw_body = (json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
                 if body_obj is not None else None)
     req_headers = dict(headers or {})
     if body_obj is not None:
         req_headers.setdefault("Content-Type", "application/json")
     req_headers.setdefault("Accept", "application/json")
-    status, raw = _api._http(method, url, req_headers, raw_body, timeout=timeout, proxy=proxy)
+    status, raw = _rc._http(method, url, req_headers, raw_body, timeout=timeout, proxy=proxy)
     text = raw.decode("utf-8", "replace")
     try:
         parsed = json.loads(text) if text.strip() else {}
@@ -1176,5 +1177,3 @@ def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="",
         _raise_classified(kind, status, msg, code=str(biz_code))
     data = parsed.get("data")
     return data if isinstance(data, dict) else parsed
-
-

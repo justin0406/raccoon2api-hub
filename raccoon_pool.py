@@ -2,8 +2,8 @@
 """账号与账号池。
 
 从 ``raccoon_client.py`` 的原有 ``# ----`` 分节机械搬移而来；行为与拆分前逐字等价。
-跨模块的模块级名字在运行时经门面代理（``raccoon_base._facade``）读取，
-保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
+跨模块的纯工具/常量直接 import；测试会 monkeypatch 或存在循环依赖的名字经
+``raccoon_client`` 晚绑定读取，保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
 """
 
 import json
@@ -22,12 +22,8 @@ from raccoon_base import (
     SOFT_COOLDOWN_MAX, _alert_webhook, _beijing_iso, _beijing_today,
     _client_headers, _fmt_duration, _has_valid_refresh_token, _is_iam_token,
     _jwt_expiry_ms, _normalize_millis, _parse_ts_millis, _strip_bearer,
-    _facade as _api,
 )
-from raccoon_config import (
-    _sanitize_auth_doc, accounts_path, delete_auth, load_auths, load_config,
-    save_auth,
-)
+from raccoon_config import _sanitize_auth_doc, accounts_path, delete_auth, load_auths, load_config
 from raccoon_http import _risk_control_code
 from raccoon_points import _maybe_auto_checkin
 
@@ -88,7 +84,8 @@ class RaccoonAccount(object):
         self._info_lock = threading.RLock()
 
     def chat_base_url(self):
-        return _api.LLM_BASE
+        import raccoon_client as _rc
+        return _rc.LLM_BASE
 
     def access_token(self):
         with self._lock:
@@ -153,6 +150,7 @@ class RaccoonAccount(object):
             return (time.time() + float(skew)) >= exp
 
     def update_tokens(self, access, refresh="", expires_at_ms=0, uid="", nickname=""):
+        import raccoon_client as _rc
         with self._lock:
             if access:
                 self.auth["access_token"] = _strip_bearer(access)
@@ -177,7 +175,7 @@ class RaccoonAccount(object):
             if self.auth.get("session_capped") and exp_ms > int((time.time() + SESSION_CAP_RECOVER) * 1000):
                 self.auth["session_capped"] = False
             self.auth["updated_at"] = int(time.time())
-            self.auth = save_auth(self.pool.accounts_dir, self.auth)
+            self.auth = _rc.save_auth(self.pool.accounts_dir, self.auth)
             self.needs_relogin = False
             self.auth_err_count = 0
             if not self.manual_disabled:
@@ -186,9 +184,10 @@ class RaccoonAccount(object):
                 self.last_error = ""
 
     def mark_session_capped(self):
+        import raccoon_client as _rc
         with self._lock:
             self.auth["session_capped"] = True
-            self.auth = save_auth(self.pool.accounts_dir, self.auth)
+            self.auth = _rc.save_auth(self.pool.accounts_dir, self.auth)
             self.needs_relogin = True
             self.last_error = "会话已达 30 天上限，需重新登录或同步官方客户端"
 
@@ -348,6 +347,7 @@ class RaccoonAccount(object):
             self.model_unusable.pop(mid, None)
 
     def view(self):
+        import raccoon_client as _rc
         now = time.time()
         cooling = (not self.disabled) and now < self.cool_until
         reason = self.disabled_reason or self.last_error
@@ -376,7 +376,7 @@ class RaccoonAccount(object):
         if isinstance(checkin, dict) and checkin.get("status") == "manual":
             # 领取入口以当前 CLAIM_PAGE 为准：state.json 里存的可能是旧地址。
             checkin = dict(checkin)
-            checkin["claim_url"] = _api.CLAIM_PAGE
+            checkin["claim_url"] = _rc.CLAIM_PAGE
         return {
             "name": self.name,
             "uid": self.uid,
@@ -545,6 +545,7 @@ class RaccoonPool(object):
         self._write_state_now()
 
     def _write_state_now(self):
+        import raccoon_client as _rc
         items = []
         with self._lock:
             accounts = list(self.accounts)
@@ -569,7 +570,7 @@ class RaccoonPool(object):
                 "tasks_enabled": bool(acct.tasks_enabled),
             })
         try:
-            _api._atomic_write(self.state_file, items)
+            _rc._atomic_write(self.state_file, items)
         except Exception:
             pass
 
@@ -618,6 +619,7 @@ class RaccoonPool(object):
         }
 
     def add(self, auth):
+        import raccoon_client as _rc
         doc = _sanitize_auth_doc(auth)
         if doc is None:
             raise RaccoonBadRequest("凭证缺少有效的 access_token 或 uid")
@@ -637,7 +639,7 @@ class RaccoonPool(object):
                 if not merged.get("proxySlot") and existing.proxy_slot:
                     merged["proxySlot"] = existing.proxy_slot
                 merged["session_capped"] = False
-                saved = save_auth(self.accounts_dir, merged)
+                saved = _rc.save_auth(self.accounts_dir, merged)
                 existing.auth = saved
                 existing.nickname = saved.get("nickname") or existing.uid
                 existing.email = str(saved.get("email") or existing.email)
@@ -657,7 +659,7 @@ class RaccoonPool(object):
                 return existing
             if not doc.get("imported_at"):
                 doc["imported_at"] = _beijing_iso()
-            saved = save_auth(self.accounts_dir, doc)
+            saved = _rc.save_auth(self.accounts_dir, doc)
             acct = RaccoonAccount(saved, self)
             self.accounts.append(acct)
             self.version += 1
@@ -1031,16 +1033,12 @@ def invalidate_pool(accounts_dir=None):
             _POOLS.pop(os.path.abspath(str(accounts_dir)), None)
 
 
-
-
 # ---- 自「原分节」分节迁入 ----
 _POOLS = {}
 
 
-
 # ---- 自「原分节」分节迁入 ----
 _POOLS_LOCK = threading.Lock()
-
 
 
 # ---- 自「原分节」分节迁入 ----
