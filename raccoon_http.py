@@ -21,7 +21,14 @@ import urllib.parse
 import urllib.request
 import raccoon_socks5
 
-from raccoon_base import _facade as _api
+from raccoon_errors import (
+    CONTEXT_LIMIT_MESSAGE, RaccoonAuthError, RaccoonBadRequest, RaccoonBusy,
+    RaccoonContextLimit, RaccoonNotFound, RaccoonRejected, RaccoonRestricted,
+    RaccoonServerError, RaccoonUnavailable, RaccoonUpstreamError,
+)
+from raccoon_base import (
+    ERROR_BODY_MAX, RISK_CONTROL_COOLDOWNS, USER_AGENT, _facade as _api,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -726,14 +733,14 @@ _DIRECT_OPENER = _build_timed_opener("")
 def _opener(proxy=""):
     proxy = str(proxy or "").strip()
     if not proxy:
-        return _api._DIRECT_OPENER
-    with _api._OPENER_LOCK:
-        opener = _api._OPENER_CACHE.get(proxy)
+        return _DIRECT_OPENER
+    with _OPENER_LOCK:
+        opener = _OPENER_CACHE.get(proxy)
         if opener is None:
             # 代理槽统一走 raccoon_socks5：http(s) 保持 ProxyHandler，socks5(h)
             # 走纯标准库隧道（RFC 1928/1929），不再被 urllib 当成 HTTP 代理。
             opener = _build_timed_opener(proxy)
-            _api._OPENER_CACHE[proxy] = opener
+            _OPENER_CACHE[proxy] = opener
         return opener
 
 
@@ -772,7 +779,7 @@ def _service_error_signal(text):
     官方客户端 1.3.3 的 accountState 判定（Johorion / 5115qwq 转述，2026-12-18）：
     未授权 = 200001 / 200003 / 200009；服务错误 = 200901…200905；账号限制 = 200109。
     """
-    return bool(_api._SERVICE_ERROR_RE.search(str(text or "")))
+    return bool(_SERVICE_ERROR_RE.search(str(text or "")))
 
 
 def _risk_control_code(text):
@@ -878,37 +885,37 @@ def _queue_unavailable(raw):
 
 def _classify_error(status, body_text):
     lower = str(body_text or "").lower()
-    if status >= 400 and _api._param_error_signal(lower):
+    if status >= 400 and _param_error_signal(lower):
         return "client"
-    if _api._service_error_signal(lower):
+    if _service_error_signal(lower):
         # 200901–200905 是上游自身服务错误：即使外层是 401/403 也不能踢账号下线
         return "server"
-    if _api._model_service_denied_signal(body_text):
+    if _model_service_denied_signal(body_text):
         # 200114 当前请求无权访问模型服务：账号级模型服务被拒，不是登录过期
         return "model_denied"
-    if (_api._restricted_signal(lower)
-            or (status in (403, 429) and _api._risk_control_code(body_text))):
+    if (_restricted_signal(lower)
+            or (status in (403, 429) and _risk_control_code(body_text))):
         return "restricted"
-    if status >= 400 and _api._content_filter_signal(lower):
+    if status >= 400 and _content_filter_signal(lower):
         # 明确审核码：账号无辜，不回显被拒正文（与 403 拒答同一出口）
         return "rejected"
-    if status >= 400 and _api._context_limit_signal(lower):
+    if status >= 400 and _context_limit_signal(lower):
         # 输入超上下文：请求本身的问题，不换号、不冷却
         return "context_limit"
-    if status == 403 and _api._rejection_signal(lower) and not _api._session_dead_signal(lower):
+    if status == 403 and _rejection_signal(lower) and not _session_dead_signal(lower):
         # 内容/策略拒答：账号无辜，不能按 session_dead 走「强刷 token + 重放 + 冷却」
         return "rejected"
-    if _api._session_dead_signal(lower):
+    if _session_dead_signal(lower):
         # 业务码 200001/200003/200009 可能挂在 400/200 信封里，不只 401/403
         return "session_dead"
-    if status in (403, 429) and _api._limiter_signal(lower):
+    if status in (403, 429) and _limiter_signal(lower):
         # 403/429 + 短时排队限流信号（200113/200103/limiter_request_error /
         # request exceed max time）：走普通限流退避，不能按登录失效惩罚账号
         return "soft_rate"
     if status in (401, 403):
         return "session_dead"
     if status == 429:
-        return "plan_limit" if _api._quota_signal(lower) else "soft_rate"
+        return "plan_limit" if _quota_signal(lower) else "soft_rate"
     if status in (502, 504):
         return "gateway"
     if status in (408, 499):
@@ -917,11 +924,11 @@ def _classify_error(status, body_text):
         return "server"
     if status == 404:
         return "not_found"
-    if _api._queue_unavailable(body_text):
+    if _queue_unavailable(body_text):
         return "busy"
-    if _api._quota_signal(lower) or status == 402:
+    if _quota_signal(lower) or status == 402:
         return "plan_limit"
-    if _api._limiter_signal(lower):
+    if _limiter_signal(lower):
         return "soft_rate"
     if status >= 400:
         return "client"
@@ -930,26 +937,26 @@ def _classify_error(status, body_text):
 
 def _classify_stream_text(raw):
     lower = str(raw or "").lower()
-    if _api._queue_unavailable(raw):
+    if _queue_unavailable(raw):
         return "busy"
-    if _api._service_error_signal(raw):
+    if _service_error_signal(raw):
         return "server"
-    if _api._model_service_denied_signal(raw):
+    if _model_service_denied_signal(raw):
         return "model_denied"
-    if _api._restricted_signal(lower) or _api._risk_control_code(raw):
+    if _restricted_signal(lower) or _risk_control_code(raw):
         return "restricted"
-    if _api._content_filter_signal(lower) and not _api._session_dead_signal(lower):
+    if _content_filter_signal(lower) and not _session_dead_signal(lower):
         return "rejected"
-    if _api._context_limit_signal(lower):
+    if _context_limit_signal(lower):
         return "context_limit"
-    if _api._rejection_signal(lower) and not _api._session_dead_signal(lower):
+    if _rejection_signal(lower) and not _session_dead_signal(lower):
         return "rejected"
-    if _api._quota_signal(lower):
+    if _quota_signal(lower):
         return "plan_limit"
-    if (_api._limiter_signal(lower) or "rate limit" in lower
+    if (_limiter_signal(lower) or "rate limit" in lower
             or "too many" in lower or "429" in str(raw)):
         return "soft_rate"
-    if _api._session_dead_signal(lower) or "401" in str(raw):
+    if _session_dead_signal(lower) or "401" in str(raw):
         return "session_dead"
     if "server" in lower or "500" in str(raw) or "502" in str(raw):
         return "server"
@@ -1009,40 +1016,40 @@ def _error_code(raw):
 def _raise_classified(kind, status, message, code=None):
     if kind == "context_limit":
         # 固定文案：不回显上游阈值/请求 id；走 BadRequest 分支（release + raise）
-        raise _api.RaccoonContextLimit(_api.CONTEXT_LIMIT_MESSAGE, status=400,
+        raise RaccoonContextLimit(CONTEXT_LIMIT_MESSAGE, status=400,
                                   code="context_length_exceeded")
     if kind == "rejected":
         # 固定诊断文案：不把上游正文（可能含被拒内容）写进异常与用量流水
-        raise _api.RaccoonRejected("上游内容审核拒答（账号未受影响，未重试）",
+        raise RaccoonRejected("上游内容审核拒答（账号未受影响，未重试）",
                               status=status or 403, code=code)
     if kind == "session_dead":
-        raise _api.RaccoonAuthError(message, status=status or 401, code=code)
+        raise RaccoonAuthError(message, status=status or 401, code=code)
     if kind == "model_denied":
         # 200114：账号级模型服务被拒。不按登录过期强刷 token / 重放；
         # 停放 TTL 走 note_restriction 的 restrict_ttl_seconds 兜底（默认 4h + jitter）。
-        raise _api.RaccoonRestricted(message or "当前请求无权访问模型服务 [200114]",
+        raise RaccoonRestricted(message or "当前请求无权访问模型服务 [200114]",
                                      status=status or 403, code="200114")
     if kind == "restricted":
         risk_code = str(code or "")
-        if risk_code not in _api.RISK_CONTROL_COOLDOWNS:
-            risk_code = _api._risk_control_code(message) or ""
-        raise _api.RaccoonRestricted(message, status=status or 400,
+        if risk_code not in RISK_CONTROL_COOLDOWNS:
+            risk_code = _risk_control_code(message) or ""
+        raise RaccoonRestricted(message, status=status or 400,
                                 code=risk_code or "RESTRICTED")
     if kind == "client":
-        raise _api.RaccoonBadRequest(message, status=status or 400, code=code)
+        raise RaccoonBadRequest(message, status=status or 400, code=code)
     if kind == "not_found":
-        raise _api.RaccoonNotFound(message, status=status or 404, code=code)
+        raise RaccoonNotFound(message, status=status or 404, code=code)
     if kind == "plan_limit":
-        raise _api.RaccoonUpstreamError(message, status=status or 429, code="CREDIT_EXHAUSTED")
+        raise RaccoonUpstreamError(message, status=status or 429, code="CREDIT_EXHAUSTED")
     if kind == "soft_rate":
-        raise _api.RaccoonUpstreamError(message, status=429, code=code or "RATE_LIMIT")
+        raise RaccoonUpstreamError(message, status=429, code=code or "RATE_LIMIT")
     if kind == "busy":
-        raise _api.RaccoonBusy(message, status=429, code=code or "BUSY")
+        raise RaccoonBusy(message, status=429, code=code or "BUSY")
     if kind == "gateway":
-        raise _api.RaccoonServerError(message, status=status or 502, retryable=False, code=code)
+        raise RaccoonServerError(message, status=status or 502, retryable=False, code=code)
     if kind == "server":
-        raise _api.RaccoonServerError(message, status=status or 502, retryable=True, code=code)
-    raise _api.RaccoonUpstreamError(message, status=status or 502, code=code)
+        raise RaccoonServerError(message, status=status or 502, retryable=True, code=code)
+    raise RaccoonUpstreamError(message, status=status or 502, code=code)
 
 
 def upstream_pool_enabled():
@@ -1060,7 +1067,7 @@ def _open_upstream(method, url, headers=None, body=None, timeout=30.0, proxy="")
     """
     proxy = str(proxy or "").strip()
     req_headers = dict(headers or {})
-    req_headers.setdefault("User-Agent", _api.USER_AGENT)
+    req_headers.setdefault("User-Agent", USER_AGENT)
     ctx = _timing_ctx_for_url(url)
     prev = getattr(_UPSTREAM_TIMING_LOCAL, "ctx", None)
     _UPSTREAM_TIMING_LOCAL.ctx = ctx
@@ -1081,7 +1088,7 @@ def _open_upstream(method, url, headers=None, body=None, timeout=30.0, proxy="")
                 return opened
         req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
         try:
-            resp = _api._opener(proxy).open(req, timeout=timeout)
+            resp = _opener(proxy).open(req, timeout=timeout)
         except urllib.error.HTTPError:
             _upstream_finish_timing(ctx, ttfb=time.perf_counter() - started, http_error=True)
             raise
@@ -1096,7 +1103,7 @@ def _open_upstream(method, url, headers=None, body=None, timeout=30.0, proxy="")
 
 def _http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
     req_headers = dict(headers or {})
-    req_headers.setdefault("User-Agent", _api.USER_AGENT)
+    req_headers.setdefault("User-Agent", USER_AGENT)
     try:
         resp = _open_upstream(method, url, headers=req_headers, body=body,
                               timeout=timeout, proxy=proxy)
@@ -1104,7 +1111,7 @@ def _http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
             with resp as r:
                 status = r.status
                 started = time.perf_counter()
-                raw = r.read(_api.ERROR_BODY_MAX * 8)
+                raw = r.read(ERROR_BODY_MAX * 8)
                 _upstream_record_body(url, time.perf_counter() - started)
                 return status, raw
         except BaseException:
@@ -1116,7 +1123,7 @@ def _http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
     except urllib.error.HTTPError as exc:
         try:
             started = time.perf_counter()
-            raw = exc.read(_api.ERROR_BODY_MAX)
+            raw = exc.read(ERROR_BODY_MAX)
             _upstream_record_body(url, time.perf_counter() - started)
         except Exception:
             raw = b""
@@ -1129,7 +1136,7 @@ def _http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
     except (urllib.error.URLError, socket.timeout, TimeoutError,
             ConnectionError, OSError, http.client.HTTPException) as exc:
         reason = getattr(exc, "reason", None) or exc
-        raise _api.RaccoonUnavailable("连不上小浣熊：%s - 请检查本机网络或代理。" % reason)
+        raise RaccoonUnavailable("连不上小浣熊：%s - 请检查本机网络或代理。" % reason)
 
 
 def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="", unwrap=True):
@@ -1146,19 +1153,19 @@ def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="",
     except Exception:
         parsed = None
     if status >= 400:
-        msg = _api._error_text(raw)
-        kind = _api._classify_error(status, text)
-        code = _api._error_code(raw) or None
-        _api._raise_classified(kind, status, msg or ("HTTP %d" % status), code=code)
+        msg = _error_text(raw)
+        kind = _classify_error(status, text)
+        code = _error_code(raw) or None
+        _raise_classified(kind, status, msg or ("HTTP %d" % status), code=code)
     if not isinstance(parsed, dict):
-        raise _api.RaccoonServerError("小浣熊返回了无法解析的响应：%s" % text[:200], status=502)
+        raise RaccoonServerError("小浣熊返回了无法解析的响应：%s" % text[:200], status=502)
     if not unwrap:
         return parsed
     biz_code = parsed.get("code")
     if biz_code not in (None, "", 0, "0"):
         msg = str(parsed.get("message") or parsed.get("msg")
                   or ("小浣熊拒绝请求 (code=%s)" % biz_code))
-        kind = _api._classify_stream_text(text)
+        kind = _classify_stream_text(text)
         if kind == "none":
             kind = "client"
         status = {
@@ -1166,7 +1173,7 @@ def _json_http(method, url, headers=None, body_obj=None, timeout=30.0, proxy="",
             "plan_limit": 429, "soft_rate": 429, "busy": 429,
             "restricted": 400, "not_found": 404,
         }.get(kind, 502)
-        _api._raise_classified(kind, status, msg, code=str(biz_code))
+        _raise_classified(kind, status, msg, code=str(biz_code))
     data = parsed.get("data")
     return data if isinstance(data, dict) else parsed
 
