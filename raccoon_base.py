@@ -186,11 +186,6 @@ _RACCOON_NO_DISABLE_MODELS = frozenset({
     "sn-kimi-k3-1-pro",
     "sn-glm-5-3-flash",
 })
-#: 客户端常带、但上游是否接受未实测的字段；默认不发，可在配置 chat_extra_fields 里放行。
-CHAT_OPTIONAL_FIELDS = (
-    "top_k", "presence_penalty", "frequency_penalty", "n", "seed",
-    "response_format", "logprobs", "top_logprobs", "user",
-)
 #: 上游只认 max_tokens；max_completion_tokens / max_output_tokens 会被静默丢弃。
 MAX_TOKENS_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 #: 思考吃光额度时把 max_tokens 抬到这个值重试一次。

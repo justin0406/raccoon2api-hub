@@ -103,7 +103,7 @@ SCHEDULER = None
 #: /claim/bm/<ticket> 只在官方页（https://xiaohuanxiong.com）跨域读取，
 #: 绝不能改成 Access-Control-Allow-Origin: *。
 CLAIM_TICKET_TTL = float(os.environ.get("RACCOON_CLAIM_TICKET_TTL", "300"))
-CLAIM_BOOKMARK_ORIGIN = "https://xiaohuanxiong.com"
+CLAIM_ORIGIN = "https://xiaohuanxiong.com"
 _CLAIM_TICKETS = {}
 _CLAIM_TICKETS_LOCK = threading.Lock()
 _CLAIM_TICKETS_MAX = 256
@@ -118,7 +118,6 @@ LOGIN_FAIL_MAX_IPS = 4096
 _LOGIN_LOCK = threading.Lock()
 _LOGIN_FAILS = {}                 # ip -> [window_start, count]
 _LOGIN_FAILS_GLOBAL = [0.0, 0]    # [window_start, count]
-_LOG_LOCK = threading.Lock()
 
 # 反代转发头：带任一即视为「经过反代」，不能再享受环回免鉴权
 _PROXY_FORWARD_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP")
@@ -1824,7 +1823,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """
         # 未鉴权换票入口：用完即关（短连接），响应仍带精确 CORS
         self.close_connection = True
-        cors = {"Access-Control-Allow-Origin": CLAIM_BOOKMARK_ORIGIN,
+        cors = {"Access-Control-Allow-Origin": CLAIM_ORIGIN,
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer"}
         uid = _consume_claim_ticket(ticket)
