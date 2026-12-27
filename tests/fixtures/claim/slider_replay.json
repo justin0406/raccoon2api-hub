@@ -1,0 +1,307 @@
+{
+  "today": "2026-12-23",
+  "recorded_responses": [
+    {
+      "url": "https://xiaohuanxiong.com/api/web/points/v2/daily-claim/prepare?t=1",
+      "status": 200,
+      "payload": {
+        "code": 0,
+        "message": "ok",
+        "data": {
+          "status": "ready",
+          "points": 300,
+          "available_points": 1234.5
+        }
+      }
+    },
+    {
+      "url": "https://xiaohuanxiong.com/api/web/points/v2/daily-claim?t=2",
+      "status": 200,
+      "payload": {
+        "code": 1000201,
+        "biz_code": "CAPTCHA",
+        "message": "验证码验证失败",
+        "data": {
+          "status": "failed"
+        }
+      }
+    },
+    {
+      "url": "https://xiaohuanxiong.com/api/web/points/v2/daily-claim?t=3",
+      "status": 200,
+      "payload": {
+        "code": 1000205,
+        "biz_code": "PROCESSING",
+        "message": "领取处理中",
+        "data": {
+          "status": "processing"
+        }
+      }
+    }
+  ],
+  "outcomes": {
+    "claim_ok": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 0,
+          "message": "ok",
+          "data": {
+            "granted_points": 300
+          }
+        }
+      ],
+      "after": {
+        "status": "claimed",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "claimed",
+        "ok": true,
+        "credit": 300,
+        "message": "今日积分 +300"
+      }
+    },
+    "claim_ok_bills_credit": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 0,
+          "message": "ok",
+          "data": {}
+        }
+      ],
+      "after": {
+        "status": "claimed",
+        "points": 0
+      },
+      "bills_after": {
+        "grant_points_today": 250
+      },
+      "fallback_points": 0,
+      "expect": {
+        "outcome": "claimed",
+        "ok": true,
+        "credit": 250,
+        "message": "今日积分 +250"
+      }
+    },
+    "claim_ok_fallback_points": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 0,
+          "message": "ok",
+          "data": {}
+        }
+      ],
+      "after": {
+        "status": "claimed",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 180,
+      "expect": {
+        "outcome": "claimed",
+        "ok": true,
+        "credit": 180,
+        "message": "今日积分 +180"
+      }
+    },
+    "claim_ok_default_300": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 0,
+          "message": "ok"
+        }
+      ],
+      "after": {},
+      "bills_after": {},
+      "fallback_points": 0,
+      "expect": {
+        "outcome": "claimed",
+        "ok": true,
+        "credit": 300,
+        "message": "今日积分 +300"
+      }
+    },
+    "already_claimed": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000204,
+          "message": "already"
+        }
+      ],
+      "after": {
+        "status": "claimed",
+        "points": 350
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 350,
+      "expect": {
+        "outcome": "done",
+        "ok": true,
+        "already": true,
+        "credit": 350,
+        "message": "今日已领取"
+      }
+    },
+    "processing_then_bills": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000205,
+          "message": "processing"
+        }
+      ],
+      "after": {
+        "status": "claimable",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 300
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "claimed",
+        "ok": true,
+        "credit": 300,
+        "message": "处理中后已到账 +300"
+      }
+    },
+    "processing_pending": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000205,
+          "message": "processing"
+        }
+      ],
+      "after": {
+        "status": "claimable",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "processing",
+        "message": "领取处理中，需稍后回读"
+      }
+    },
+    "billed_after_captcha": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000201,
+          "message": "验证码验证失败"
+        }
+      ],
+      "after": {
+        "status": "claimable",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 300
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "claimed",
+        "ok": true,
+        "credit": 300,
+        "message": "账单已入账 +300"
+      }
+    },
+    "setting_after_claimed": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000201,
+          "message": "验证码验证失败"
+        }
+      ],
+      "after": {
+        "status": "claimed",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "claimed",
+        "ok": true,
+        "credit": 300,
+        "message": "setting_info 显示已领取"
+      }
+    },
+    "captcha_only": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000201,
+          "message": "验证码验证失败"
+        }
+      ],
+      "after": {
+        "status": "claimable",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "captcha",
+        "message": "滑块验证未通过 (1000201)"
+      }
+    },
+    "failed_with_message": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000206,
+          "message": "系统繁忙"
+        }
+      ],
+      "after": {
+        "status": "claimable",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "failed",
+        "message": "领取未确认：系统繁忙"
+      }
+    },
+    "failed_no_response": {
+      "claims": [],
+      "after": {
+        "status": "claimable",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "failed",
+        "message": "领取未确认：无响应"
+      }
+    }
+  }
+}

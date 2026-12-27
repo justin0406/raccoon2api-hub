@@ -1,0 +1,279 @@
+{
+  "today": "2026-12-23",
+  "scenarios": {
+    "claimable": {
+      "comment": "setting_info says claimable; only yesterday's grant in bills -> today still claimable",
+      "setting_info": {
+        "http": 200,
+        "error": null,
+        "json": {
+          "code": 0,
+          "data": {
+            "available_points": 1234.5,
+            "daily_point_claim": {
+              "enabled": true,
+              "status": "claimable",
+              "points": 300
+            }
+          }
+        }
+      },
+      "bills": {
+        "http": 200,
+        "json": {
+          "code": 0,
+          "data": {
+            "items": [
+              {
+                "biz_type": "chat",
+                "points": -12.5,
+                "created_at": "2026-12-23T00:06:00Z"
+              },
+              {
+                "biz_type": "daily_grant",
+                "points": 300,
+                "created_at": "2026-12-22T09:00:00+08:00"
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "http": 200,
+        "error": null,
+        "enabled": true,
+        "status": "claimable",
+        "points": 300,
+        "available_points": 1234.5,
+        "bill_points_today": 0,
+        "verdict": "claimable",
+        "credit": 0
+      }
+    },
+    "bill_granted_today": {
+      "comment": "today's daily_grant in bills wins over claimable setting_info (reconciliation)",
+      "setting_info": {
+        "http": 200,
+        "error": null,
+        "json": {
+          "code": 0,
+          "data": {
+            "available_points": 1234.5,
+            "daily_point_claim": {
+              "enabled": true,
+              "status": "claimable",
+              "points": 300
+            }
+          }
+        }
+      },
+      "bills": {
+        "http": 200,
+        "json": {
+          "code": 0,
+          "data": {
+            "items": [
+              {
+                "biz_type": "daily_grant",
+                "points": 300,
+                "created_at": "2026-12-23T00:05:00Z"
+              },
+              {
+                "biz_type": "chat",
+                "points": -12.5,
+                "created_at": "2026-12-23T00:06:00Z"
+              },
+              {
+                "biz_type": "daily_grant",
+                "points": 100,
+                "created_at": "2026-12-23T08:05:00+08:00"
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "http": 200,
+        "error": null,
+        "enabled": true,
+        "status": "claimable",
+        "points": 300,
+        "available_points": 1234.5,
+        "bill_points_today": 400,
+        "verdict": "done",
+        "credit": 400
+      }
+    },
+    "setting_claimed": {
+      "comment": "setting_info already claimed with empty bills -> done using setting points as credit",
+      "setting_info": {
+        "http": 200,
+        "error": null,
+        "json": {
+          "code": 0,
+          "data": {
+            "available_points": 1234.5,
+            "daily_point_claim": {
+              "enabled": true,
+              "status": "claimed",
+              "points": 300
+            }
+          }
+        }
+      },
+      "bills": {
+        "http": 200,
+        "json": {
+          "code": 0,
+          "data": {
+            "items": []
+          }
+        }
+      },
+      "expect": {
+        "http": 200,
+        "error": null,
+        "enabled": true,
+        "status": "claimed",
+        "points": 300,
+        "available_points": 1234.5,
+        "bill_points_today": 0,
+        "verdict": "done",
+        "credit": 300
+      }
+    },
+    "setting_disabled": {
+      "comment": "claim feature disabled -> inactive",
+      "setting_info": {
+        "http": 200,
+        "error": null,
+        "json": {
+          "code": 0,
+          "data": {
+            "available_points": 1234.5,
+            "daily_point_claim": {
+              "enabled": false,
+              "status": "paused",
+              "points": 300
+            }
+          }
+        }
+      },
+      "bills": {
+        "http": 200,
+        "json": {
+          "code": 0,
+          "data": {
+            "items": []
+          }
+        }
+      },
+      "expect": {
+        "http": 200,
+        "error": null,
+        "enabled": false,
+        "status": "paused",
+        "points": 300,
+        "available_points": 1234.5,
+        "bill_points_today": 0,
+        "verdict": "inactive",
+        "credit": 0
+      }
+    },
+    "bills_unavailable": {
+      "comment": "bills endpoint error must not hide claimable status",
+      "setting_info": {
+        "http": 200,
+        "error": null,
+        "json": {
+          "code": 0,
+          "data": {
+            "available_points": 1234.5,
+            "daily_point_claim": {
+              "enabled": true,
+              "status": "claimable",
+              "points": 300
+            }
+          }
+        }
+      },
+      "bills": {
+        "http": 500,
+        "json": {
+          "code": 500,
+          "message": "boom"
+        }
+      },
+      "expect": {
+        "http": 200,
+        "error": null,
+        "enabled": true,
+        "status": "claimable",
+        "points": 300,
+        "available_points": 1234.5,
+        "bill_points_today": 0,
+        "verdict": "claimable",
+        "credit": 0
+      }
+    },
+    "setting_error": {
+      "comment": "setting_info HTTP failure -> inactive and error surfaced",
+      "setting_info": {
+        "http": 401,
+        "error": "HTTP 401",
+        "json": {
+          "code": 200001,
+          "message": "token expired"
+        }
+      },
+      "bills": {
+        "http": 200,
+        "json": {
+          "code": 0,
+          "data": {
+            "items": []
+          }
+        }
+      },
+      "expect": {
+        "http": 401,
+        "error": "HTTP 401",
+        "enabled": false,
+        "status": "",
+        "points": null,
+        "available_points": null,
+        "bill_points_today": 0,
+        "verdict": "inactive",
+        "credit": 0
+      }
+    },
+    "malformed_payload": {
+      "comment": "non-JSON setting body and list bills payload degrade safely",
+      "setting_info": {
+        "http": 200,
+        "error": null,
+        "json": {
+          "_raw": "not-json"
+        }
+      },
+      "bills": {
+        "http": 200,
+        "json": [
+          "unexpected",
+          "list"
+        ]
+      },
+      "expect": {
+        "http": 200,
+        "error": null,
+        "enabled": false,
+        "status": "",
+        "points": null,
+        "available_points": null,
+        "bill_points_today": 0,
+        "verdict": "inactive",
+        "credit": 0
+      }
+    }
+  }
+}

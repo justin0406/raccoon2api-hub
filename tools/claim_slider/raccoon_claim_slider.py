@@ -105,6 +105,79 @@ def _grant_total(items, today):
     return total, rows
 
 
+def _parse_claim_response(url, status, payload):
+    """Parse one daily-claim XHR into the compact record used by ClaimRun."""
+    payload = payload if isinstance(payload, dict) else {}
+    url_text = str(url or "")
+    kind = "prepare" if url_text.split("?")[0].rstrip("/").endswith("/prepare") else "claim"
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    rec = {
+        "kind": kind,
+        "http": status,
+        "code": payload.get("code"),
+        "biz": payload.get("biz_code"),
+        "message": str(payload.get("message") or payload.get("msg") or "")[:120],
+    }
+    if data:
+        rec["data"] = {k: data.get(k) for k in
+                       ("status", "granted_points", "available_points", "points") if k in data}
+    return rec
+
+
+def _terminal_claim(responses):
+    """First claim-side response with a terminal business code (0/1000204/1000205)."""
+    for row in responses or ():
+        if not isinstance(row, dict):
+            continue
+        if row.get("kind", "claim") != "claim":
+            continue
+        if row.get("code") in (0, 1000204, 1000205):
+            return row
+    return None
+
+
+def _decide_claim_outcome(claim_responses, after, bills_after, fallback_points=None):
+    """Protocol verdict for the final daily-claim state (pure; mirrors run())."""
+    after = after if isinstance(after, dict) else {}
+    bills_after = bills_after if isinstance(bills_after, dict) else {}
+    if fallback_points is None:
+        fallback_points = after.get("points")
+    claims = [row for row in (claim_responses or ())
+              if isinstance(row, dict) and row.get("kind", "claim") == "claim"]
+    last = claims[-1] if claims else None
+    after_bills = bills_after.get("grant_points_today", 0) or 0
+    code = (last or {}).get("code")
+    if code == 0:
+        dd = (last or {}).get("data") if isinstance((last or {}).get("data"), dict) else {}
+        candidate = dd.get("granted_points") or after_bills or fallback_points or 300
+        try:
+            credit = int(candidate)
+        except (TypeError, ValueError):
+            credit = 0
+        return {"outcome": "claimed", "ok": True, "credit": credit,
+                "message": "今日积分 +%d" % credit}
+    if code == 1000204:
+        return {"outcome": "done", "ok": True, "already": True,
+                "credit": after_bills or fallback_points or 0,
+                "message": "今日已领取"}
+    if code == 1000205:
+        if after_bills > 0:
+            return {"outcome": "claimed", "ok": True, "credit": after_bills,
+                    "message": "处理中后已到账 +%d" % after_bills}
+        return {"outcome": "processing", "message": "领取处理中，需稍后回读"}
+    if after_bills > 0:
+        return {"outcome": "claimed", "ok": True, "credit": after_bills,
+                "message": "账单已入账 +%d" % after_bills}
+    if after.get("status") == "claimed":
+        return {"outcome": "claimed", "ok": True,
+                "credit": after_bills or after.get("points") or 0,
+                "message": "setting_info 显示已领取"}
+    if code == 1000201:
+        return {"outcome": "captcha", "message": "滑块验证未通过 (1000201)"}
+    return {"outcome": "failed",
+            "message": "领取未确认：%s" % ((last or {}).get("message") or "无响应")}
+
+
 class PageApi:
     """Same-origin API calls executed inside the browser page (shares proxy/cookies)."""
 
@@ -262,43 +335,64 @@ def warm_up_mouse(page, count=4):
         time.sleep(random.uniform(0.04, 0.11))
 
 
-def drag_slider(page, geom):
-    """Drag the official Aliyun slide-to-right-edge handle like a hand would."""
-    s = geom["slider"]
-    wrapper = geom.get("wrapper")
-    track = geom.get("track")
-    viewport = page.viewport_size or {"width": 1366, "height": 900}
-    start_x = s["x"] + s["w"] * random.uniform(0.50, 0.58)
-    start_y = s["y"] + s["h"] * random.uniform(0.50, 0.58)
-    end_x = None
-    if wrapper:
+def _slider_drag_plan(geom, viewport, rng=None):
+    """从录播的 DOM 几何（slider/wrapper/track）计算拖动起点/终点（纯函数）。"""
+    rng = rng or random
+    if not isinstance(geom, dict) or geom.get("visible") is False:
+        return None
+    s = geom.get("slider")
+    if not isinstance(s, dict) or any(
+            not isinstance(s.get(k), (int, float)) for k in ("x", "y", "w", "h")):
+        return None
+    viewport = viewport if isinstance(viewport, dict) else {"width": 1366, "height": 900}
+    width = viewport.get("width", 1366)
+    wrapper = geom.get("wrapper") if isinstance(geom.get("wrapper"), dict) else None
+    track = geom.get("track") if isinstance(geom.get("track"), dict) else None
+    start_x = s["x"] + s["w"] * rng.uniform(0.50, 0.58)
+    start_y = s["y"] + s["h"] * rng.uniform(0.50, 0.58)
+    if wrapper and isinstance(wrapper.get("right"), (int, float)):
         # handle center ends at wrapper right - half handle width
         end_x = wrapper["right"] - s["w"] * 0.50
-    elif track:
-        end_x = min(track["right"] + 8.0, viewport["width"] - 3)
+        basis = "wrapper"
+    elif track and isinstance(track.get("right"), (int, float)):
+        end_x = min(track["right"] + 8.0, width - 3)
+        basis = "track"
     else:
         end_x = start_x
-    end_x = max(start_x + 30.0, min(end_x, viewport["width"] - 3))
+        basis = "slider"
+    end_x = max(start_x + 30.0, min(end_x, width - 3))
+    return {"start_x": start_x, "start_y": start_y, "end_x": end_x, "basis": basis}
+
+
+def drag_slider(page, geom, rng=None):
+    """Drag the official Aliyun slide-to-right-edge handle like a hand would."""
+    rng = rng or random
+    viewport = page.viewport_size or {"width": 1366, "height": 900}
+    plan = _slider_drag_plan(geom, viewport, rng)
+    if plan is None:
+        return {"start_x": 0.0, "end_x": 0.0, "distance": 0.0, "steps": 0,
+                "skipped": True}
+    start_x, start_y, end_x = plan["start_x"], plan["start_y"], plan["end_x"]
     # approach from a nearby random offset, then settle on the handle
-    page.mouse.move(start_x - random.uniform(18, 45), start_y + random.uniform(-5, 5), steps=8)
-    time.sleep(random.uniform(0.12, 0.24))
+    page.mouse.move(start_x - rng.uniform(18, 45), start_y + rng.uniform(-5, 5), steps=8)
+    time.sleep(rng.uniform(0.12, 0.24))
     page.mouse.move(start_x, start_y, steps=4)
-    time.sleep(random.uniform(0.07, 0.14))
+    time.sleep(rng.uniform(0.07, 0.14))
     page.mouse.down()
-    time.sleep(random.uniform(0.06, 0.12))
-    steps = random.randint(56, 68)
-    dur = random.uniform(0.85, 1.20)
+    time.sleep(rng.uniform(0.06, 0.12))
+    steps = rng.randint(56, 68)
+    dur = rng.uniform(0.85, 1.20)
     for i in range(1, steps + 1):
         u = i / steps
         e = 0.5 - 0.5 * math.cos(math.pi * u)  # ease-in-out
-        x = start_x + (end_x - start_x) * e + random.uniform(-0.8, 0.8)
-        y = start_y + math.sin(u * math.pi * 3) * random.uniform(0.6, 1.2) + random.uniform(-0.5, 0.5)
+        x = start_x + (end_x - start_x) * e + rng.uniform(-0.8, 0.8)
+        y = start_y + math.sin(u * math.pi * 3) * rng.uniform(0.6, 1.2) + rng.uniform(-0.5, 0.5)
         page.mouse.move(x, y)
-        time.sleep(dur / steps * random.uniform(0.55, 1.55))
-    for _ in range(random.randint(2, 4)):
-        page.mouse.move(end_x + random.uniform(-0.3, 0.3), start_y + random.uniform(-0.3, 0.3))
-        time.sleep(random.uniform(0.02, 0.05))
-    time.sleep(random.uniform(0.15, 0.28))
+        time.sleep(dur / steps * rng.uniform(0.55, 1.55))
+    for _ in range(rng.randint(2, 4)):
+        page.mouse.move(end_x + rng.uniform(-0.3, 0.3), start_y + rng.uniform(-0.3, 0.3))
+        time.sleep(rng.uniform(0.02, 0.05))
+    time.sleep(rng.uniform(0.15, 0.28))
     page.mouse.up()
     return {"start_x": round(start_x, 1), "end_x": round(end_x, 1),
             "distance": round(end_x - start_x, 1), "steps": steps}
@@ -366,18 +460,7 @@ class ClaimRun:
             payload = response.json()
         except Exception:
             payload = {}
-        kind = "prepare" if response.url.split("?")[0].rstrip("/").endswith("/prepare") else "claim"
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-        rec = {
-            "kind": kind,
-            "http": response.status,
-            "code": payload.get("code"),
-            "biz": payload.get("biz_code"),
-            "message": str(payload.get("message") or payload.get("msg") or "")[:120],
-        }
-        if data:
-            rec["data"] = {k: data.get(k) for k in
-                           ("status", "granted_points", "available_points", "points") if k in data}
+        rec = _parse_claim_response(response.url, response.status, payload)
         self.responses.append(rec)
         log("response: %s" % json.dumps(rec, ensure_ascii=False))
 
@@ -385,10 +468,7 @@ class ClaimRun:
         return [r for r in self.responses if r["kind"] == "claim"]
 
     def terminal_claim(self):
-        for r in self.claim_responses():
-            if r.get("code") in (0, 1000204, 1000205):
-                return r
-        return None
+        return _terminal_claim(self.responses)
 
     def run(self):
         from playwright.sync_api import sync_playwright
@@ -583,33 +663,10 @@ class ClaimRun:
                     time.sleep(1.5)
                 result["after"] = after
                 result["bills_after"] = {"grant_points_today": after_bills, "grant_rows": rows}
-                code = (last or {}).get("code")
-                if code == 0:
-                    dd = (last or {}).get("data") or {}
-                    credit = int(dd.get("granted_points") or after_bills or info.get("points") or 300)
-                    result.update(outcome="claimed", ok=True, credit=credit,
-                                  message="今日积分 +%d" % credit)
-                elif code == 1000204:
-                    result.update(outcome="done", ok=True, already=True,
-                                  credit=after_bills or info.get("points") or 0,
-                                  message="今日已领取")
-                elif code == 1000205:
-                    if after_bills > 0:
-                        result.update(outcome="claimed", ok=True, credit=after_bills,
-                                      message="处理中后已到账 +%d" % after_bills)
-                    else:
-                        result.update(outcome="processing", message="领取处理中，需稍后回读")
-                elif after_bills > 0:
-                    result.update(outcome="claimed", ok=True, credit=after_bills,
-                                  message="账单已入账 +%d" % after_bills)
-                elif after.get("status") == "claimed":
-                    result.update(outcome="claimed", ok=True,
-                                  credit=after_bills or after.get("points") or 0,
-                                  message="setting_info 显示已领取")
-                elif code == 1000201:
-                    result.update(outcome="captcha", message="滑块验证未通过 (1000201)")
-                else:
-                    result.update(outcome="failed", message="领取未确认：%s" % ((last or {}).get("message") or "无响应"))
+                result.update(_decide_claim_outcome(
+                    self.claim_responses(), after,
+                    {"grant_points_today": after_bills, "grant_rows": rows},
+                    fallback_points=info.get("points")))
                 result["elapsed_ms"] = int((time.time() - started) * 1000)
                 if not result.get("ok") and args.debug_dir:
                     self._save_debug(page, args.debug_dir, result.get("outcome"), result)
