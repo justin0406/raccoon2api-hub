@@ -59,6 +59,7 @@ import raccoon_compact_guard as rcg
 import raccoon_loopguard
 import raccoon_media
 import raccoon_settings
+import raccoon_sse
 import raccoon_stay
 
 VERSION = "1.0.0"
@@ -428,31 +429,15 @@ def aggregate_stream(stream, model, deadline=None):
     for raw in stream:
         if deadline is not None and time.time() > deadline:
             raise rc.RaccoonTimeout("上游正文超时（读完正文的总预算已用尽）")
-        for line in (raw or b"").split(b"\n"):
-            line = line.strip()
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if not data or data == b"[DONE]":
-                continue
-            try:
-                frame = json.loads(data.decode("utf-8", "replace"))
-            except Exception:
-                continue
-            if not isinstance(frame, dict):
-                continue
+        for frame in raccoon_sse.frame_objects(raw):
             chunk_id = frame.get("id") or chunk_id
             created = int(frame.get("created") or created)
             if isinstance(frame.get("usage"), dict):
                 usage = frame["usage"]
-            choices = frame.get("choices")
-            if not isinstance(choices, list) or not choices:
-                continue
-            choice = choices[0] if isinstance(choices[0], dict) else {}
+            choice, delta = raccoon_sse.choice_delta(frame)
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
-            delta = choice.get("delta")
-            if not isinstance(delta, dict):
+            if not delta:
                 continue
             if isinstance(delta.get("content"), str):
                 content.append(delta["content"])
@@ -551,38 +536,7 @@ def resolve_model(name, cfg):
 
 def scan_frame(raw):
     """从一帧 SSE 里取出 (content, reasoning, finish_reason, usage)；解析失败一律返回空。"""
-    content = reasoning = finish = ""
-    usage = None
-    for line in (raw or b"").split(b"\n"):
-        line = line.strip()
-        if not line.startswith(b"data:"):
-            continue
-        data = line[5:].strip()
-        if not data or data == b"[DONE]":
-            continue
-        try:
-            frame = json.loads(data.decode("utf-8", "replace"))
-        except Exception:  # noqa: BLE001 - 帧解析必须宽松，绝不抛
-            continue
-        if not isinstance(frame, dict):
-            continue
-        if isinstance(frame.get("usage"), dict):
-            usage = frame["usage"]
-        choices = frame.get("choices")
-        if not isinstance(choices, list) or not choices:
-            continue
-        choice = choices[0] if isinstance(choices[0], dict) else {}
-        if choice.get("finish_reason"):
-            finish = str(choice["finish_reason"])
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            continue
-        if isinstance(delta.get("content"), str):
-            content += delta["content"]
-        for key in ("reasoning_content", "reasoning"):
-            if isinstance(delta.get(key), str):
-                reasoning += delta[key]
-    return content, reasoning, finish, usage
+    return raccoon_sse.scan_frame(raw)
 
 
 def estimate_usage(payload, text="", reasoning=""):
@@ -620,36 +574,28 @@ def new_guard(cfg):
     return raccoon_loopguard.LoopGuard()
 
 
+_REASONING_KEYS = ("reasoning_content", "reasoning")
+
+
 def suppress_reasoning_frame(raw):
     """重试流里丢掉 reasoning 增量（客户端已经看过第一轮的思考），保留正文/工具/usage。"""
+    if isinstance(raw, raccoon_sse.Frame):
+        if not isinstance(raw.obj, dict):
+            return raw
+        new_obj, changed = raccoon_sse.strip_delta_keys(raw.obj, _REASONING_KEYS)
+        if not changed:
+            return raw
+        return ("data: " + json.dumps(new_obj, ensure_ascii=False) + "\n\n").encode("utf-8")
     out = []
     changed = False
-    for line in (raw or b"").split(b"\n"):
-        stripped = line.strip()
-        if not stripped.startswith(b"data:"):
+    for line, frame in raccoon_sse.decode_lines(raw):
+        if frame is None:
             out.append(line)
             continue
-        data = stripped[5:].strip()
-        if not data or data == b"[DONE]":
-            out.append(line)
-            continue
-        try:
-            frame = json.loads(data.decode("utf-8", "replace"))
-        except Exception:  # noqa: BLE001
-            out.append(line)
-            continue
-        if not isinstance(frame, dict):
-            out.append(line)
-            continue
-        choices = frame.get("choices")
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            delta = choices[0].get("delta")
-            if isinstance(delta, dict):
-                for key in ("reasoning_content", "reasoning"):
-                    if key in delta:
-                        delta.pop(key, None)
-                        changed = True
-        out.append(("data: " + json.dumps(frame, ensure_ascii=False)).encode("utf-8"))
+        new_obj, stripped = raccoon_sse.strip_delta_keys(frame, _REASONING_KEYS)
+        if stripped:
+            changed = True
+        out.append(("data: " + json.dumps(new_obj, ensure_ascii=False)).encode("utf-8"))
     if not changed:
         return raw
     return b"\n".join(out)
@@ -660,6 +606,8 @@ _DONE_FRAME = b"data: [DONE]\n\n"
 
 def _is_done_frame(frame):
     """是否是上游流的终止帧 `data: [DONE]`（要扣住，不能提前下发）。"""
+    if isinstance(frame, raccoon_sse.Frame):
+        return frame.kind == raccoon_sse.KIND_DONE
     try:
         return bytes(frame).strip() == b"data: [DONE]"
     except Exception:  # noqa: BLE001

@@ -16,6 +16,8 @@
 
 import json
 
+import raccoon_sse
+
 DEFAULT_MAX_TOKENS = 4096
 
 
@@ -325,31 +327,27 @@ def _sse(event, data):
 
 
 def _iter_frames(frames):
-    """把 RaccoonStream 的字节帧拆成 OpenAI chunk dict。
+    """把 RaccoonStream 的帧拆成 OpenAI chunk dict 或保活注释帧（bytes）。
 
     `:` 开头的保活注释帧原样产出（bytes），交给上层透传——深度思考静默数十秒时
     Anthropic 面不能零字节，否则 Caddy/CF/客户端会按空闲断连。非 data 行仍跳过。
+    RaccoonStream 的 Frame 直接复用已解析 obj，不再二次 json.loads。
     """
     for raw in frames:
         if not raw:
+            continue
+        if isinstance(raw, raccoon_sse.Frame):
+            if raw.kind == raccoon_sse.KIND_COMMENT:
+                yield raw
+            elif isinstance(raw.obj, dict):
+                yield raw.obj
             continue
         raw_bytes = raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode("utf-8")
         if raw_bytes.startswith(b":"):
             yield bytes(raw_bytes)
             continue
-        for line in raw_bytes.split(b"\n"):
-            line = line.strip()
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if not data or data == b"[DONE]":
-                continue
-            try:
-                frame = json.loads(data.decode("utf-8", "replace"))
-            except Exception:  # noqa: BLE001 - 帧解析必须宽松，绝不抛
-                continue
-            if isinstance(frame, dict):
-                yield frame
+        for frame in raccoon_sse.frame_objects(raw_bytes):
+            yield frame
 
 
 def translate_stream(frames, model="", message_id="msg_raccoon", hold=None,
@@ -413,14 +411,10 @@ def translate_stream(frames, model="", message_id="msg_raccoon", hold=None,
                                         or usage["input_tokens"])
             usage["output_tokens"] = int(frame_usage.get("completion_tokens")
                                          or usage["output_tokens"])
-        choices = frame.get("choices")
-        if not isinstance(choices, list) or not choices:
-            continue
-        choice = choices[0] if isinstance(choices[0], dict) else {}
+        choice, delta = raccoon_sse.choice_delta(frame)
         if choice.get("finish_reason"):
             pending_finish = str(choice["finish_reason"])
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
+        if not delta:
             continue
 
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")

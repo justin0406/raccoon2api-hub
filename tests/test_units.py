@@ -685,6 +685,121 @@ class FrameToolsTest(unittest.TestCase):
                          usage["prompt_tokens"] + usage["completion_tokens"])
 
 
+class SseFrameTest(unittest.TestCase):
+    def test_frame_is_bytes_and_reuses_parsed_obj(self):
+        import raccoon_sse
+        raw = b'data: {"choices":[{"delta":{"content":"\u4f60"}}]}\n\n'
+        obj = {"choices": [{"delta": {"content": "你"}, "finish_reason": "stop"}],
+               "usage": {"total_tokens": 3}}
+        frame = raccoon_sse.Frame(raw, obj, raccoon_sse.KIND_DATA)
+        self.assertIsInstance(frame, bytes)
+        self.assertEqual(frame, raw)
+        self.assertEqual(frame.raw, raw)
+        self.assertIs(frame.obj, obj)
+        self.assertEqual(frame.kind, "data")
+        # 下游直接复用 obj（不再解析 raw）：raw 内容故意与 obj 不同也能取到 obj 的值
+        self.assertEqual(gw.scan_frame(frame), ("你", "", "stop", {"total_tokens": 3}))
+        self.assertEqual(rcg.frame_text(frame), ("你", ""))
+        events = b"".join(ra.translate_stream([frame], model="m"))
+        self.assertIn("你".encode("utf-8"), events)
+        # 普通 bytes 仍按原语义解析
+        self.assertEqual(gw.scan_frame(raw), ("你", "", "", None))
+
+    def test_frame_kinds_and_garbage_tolerance(self):
+        import raccoon_sse
+        comment = raccoon_sse.Frame(b": keep-alive\n\n", None, raccoon_sse.KIND_COMMENT)
+        done = raccoon_sse.Frame(b"data: [DONE]\n\n", None, raccoon_sse.KIND_DONE)
+        self.assertEqual(comment.kind, "comment")
+        self.assertEqual(done.kind, "done")
+        self.assertTrue(gw._is_done_frame(done))
+        self.assertFalse(gw._is_done_frame(comment))
+        self.assertEqual(gw.scan_frame(comment), ("", "", "", None))
+        # 未显式给 kind 时按内容分类
+        self.assertEqual(raccoon_sse.Frame(b": ping\n").kind, "comment")
+        self.assertEqual(raccoon_sse.Frame(b"data: [DONE]\n\n").kind, "done")
+        self.assertEqual(raccoon_sse.Frame(b"data: {}\n\n").kind, "data")
+        self.assertEqual(raccoon_sse.Frame(b"garbage").kind, "other")
+        # 多行/畸形帧宽松解析
+        multi = (b'data: {"choices":[{"delta":{"content":"a"}}]}\n'
+                 b'data: not-json\n'
+                 b'data: {"choices":[{"delta":{"reasoning":"r"}}]}\n')
+        self.assertEqual(rcg.frame_text(multi), ("a", "r"))
+
+    def test_raccoon_stream_yields_frames_with_obj(self):
+        import raccoon_sse
+        class _Raw(object):
+            def __init__(self):
+                self.lines = [
+                    b": keep-alive\n\n",
+                    b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+            def readline(self):
+                return self.lines.pop(0) if self.lines else b""
+            def close(self):
+                pass
+        class _Pool(object):
+            def release(self, acct):
+                pass
+            def note_success(self, acct, **kw):
+                pass
+        frames = list(rc.RaccoonStream(_Raw(), "m", object(), _Pool()))
+        self.assertTrue(all(isinstance(f, raccoon_sse.Frame) for f in frames))
+        self.assertEqual(frames[0].kind, "comment")
+        data_frames = [f for f in frames if f.kind == "data"]
+        self.assertTrue(data_frames)
+        chunk = [f for f in data_frames if f.obj["choices"][0]["delta"].get("content") == "hi"][0]
+        self.assertIs(raccoon_sse.frame_objects(chunk)[0], chunk.obj)
+        self.assertEqual(frames[-1].kind, "done")
+
+    def test_suppress_and_drop_do_not_mutate_frame_and_keep_sse_terminator(self):
+        import raccoon_sse
+        obj = {"choices": [{"index": 0, "delta": {"reasoning_content": "想", "content": "你"},
+                            "finish_reason": None}]}
+        raw = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+        frame = raccoon_sse.Frame(raw, obj, raccoon_sse.KIND_DATA)
+        out = gw.suppress_reasoning_frame(frame)
+        self.assertIsInstance(out, bytes)
+        self.assertNotIn(b"reasoning_content", out)
+        self.assertTrue(out.endswith(b"\n\n"))
+        self.assertIn("reasoning_content", frame.obj["choices"][0]["delta"])
+        self.assertEqual(frame.obj["choices"][0]["delta"]["content"], "你")
+        dropped = rcg.drop_frame_content(frame)
+        self.assertNotIn(b'"content"', dropped)
+        self.assertTrue(dropped.endswith(b"\n\n"))
+        self.assertIn("content", frame.obj["choices"][0]["delta"])
+        # 无需剥离的帧原样返回（保持 Frame 复用）
+        plain = {"choices": [{"delta": {"content": "x"}}]}
+        f2 = raccoon_sse.Frame(b"data: {}\n\n", plain, raccoon_sse.KIND_DATA)
+        self.assertIs(gw.suppress_reasoning_frame(f2), f2)
+        plain_reasoning = {"choices": [{"delta": {"reasoning_content": "x"}}]}
+        f3 = raccoon_sse.Frame(b"data: {}\n\n", plain_reasoning, raccoon_sse.KIND_DATA)
+        self.assertIs(rcg.drop_frame_content(f3), f3)
+
+    def test_aggregate_stream_same_for_frames_and_plain_bytes(self):
+        import raccoon_sse
+        chunks = [
+            {"id": "c1", "created": 5, "choices": [{"index": 0,
+             "delta": {"content": "你", "reasoning_content": "想"},
+             "finish_reason": None}]},
+            {"id": "c1", "created": 5, "choices": [{"index": 0,
+             "delta": {"content": "好", "tool_calls": [{"index": 0, "id": "t1",
+             "function": {"name": "f", "arguments": "{\"a\""}}]},
+             "finish_reason": "tool_calls"}], "usage": {"total_tokens": 9}},
+        ]
+        plain = [("data: " + json.dumps(c, ensure_ascii=False) + "\n\n").encode("utf-8")
+                 for c in chunks]
+        frames = [raccoon_sse.Frame(raw, c, raccoon_sse.KIND_DATA)
+                  for raw, c in zip(plain, chunks)]
+        a = gw.aggregate_stream(iter(plain), "m")
+        b = gw.aggregate_stream(iter(frames), "m")
+        a.pop("created", None); b.pop("created", None)
+        self.assertEqual(a, b)
+        self.assertEqual(a["choices"][0]["message"]["content"], "你好")
+        self.assertEqual(a["choices"][0]["message"]["reasoning_content"], "想")
+        self.assertEqual(a["choices"][0]["message"]["tool_calls"][0]["id"], "t1")
+
+
 class RestrictionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = H.new_data_dir("raccoon-restrict-")
