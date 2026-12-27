@@ -282,6 +282,48 @@ class ConstEqTest(unittest.TestCase):
         self.assertFalse(rc._const_eq("abc", "abd"))
 
 
+class OAuthCallbackEscapeTest(unittest.TestCase):
+    """R-16：/auth/callback 页把上游昵称/uid/异常文本转义后再拼进 HTML。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-oauth-")
+        self.cfg = rc.load_config(self.tmp.name)
+        state = "s" * 32
+        self.session = rc.OAuthSession(state, state, "http://example/auth", "http://127.0.0.1/cb")
+        with rc._OAUTH_LOCK:
+            rc._OAUTH_SESSIONS[state] = self.session
+        self._saved = rc._complete_oauth_session
+
+    def tearDown(self):
+        rc._complete_oauth_session = self._saved
+        with rc._OAUTH_LOCK:
+            rc._OAUTH_SESSIONS.pop(self.session.id, None)
+
+    def test_success_escapes_nickname_and_uid(self):
+        class FakeAcct(object):
+            nickname = "<script>alert(1)</script>"
+            uid = "u<&>\""
+
+        rc._complete_oauth_session = lambda cfg, session, code: FakeAcct()
+        status, page = rc.oauth_callback_get(
+            self.cfg, {"state": self.session.state, "code": "ac_test"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
+        self.assertIn("u&lt;&amp;&gt;&quot;", page)
+
+    def test_failure_escapes_exception_text(self):
+        def _boom(cfg, session, code):
+            raise RuntimeError("<img src=x onerror=alert(1)>")
+
+        rc._complete_oauth_session = _boom
+        status, page = rc.oauth_callback_get(
+            self.cfg, {"state": self.session.state, "code": "ac_test"})
+        self.assertEqual(status, 400)
+        self.assertNotIn("<img src=x", page)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
+
+
 class ResolveModelTest(unittest.TestCase):
     def setUp(self):
         self.tmp = H.new_data_dir("raccoon-resolve-")

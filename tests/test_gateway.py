@@ -1557,6 +1557,34 @@ class KeepAliveRejectTest(GatewayBase):
         self._assert_next_get_ok(conn)
 
 
+class SecurityHeadersTest(GatewayBase):
+    """R-24/R-16：管理 JSON no-store+nosniff；面板安全头且不设会误伤内联脚本的 CSP。"""
+
+    def test_admin_json_no_store_and_nosniff(self):
+        status, hdrs, _data = H.call_json(self.base, "GET", "/admin/state")
+        self.assertEqual(status, 200)
+        self.assertIn("no-store", hdrs.get("Cache-Control", ""))
+        self.assertEqual(hdrs.get("X-Content-Type-Options", "").lower(), "nosniff")
+
+    def test_panel_security_headers_do_not_block_inline_script(self):
+        status, hdrs, raw = H.call(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("no-store", hdrs.get("Cache-Control", ""))
+        self.assertEqual(hdrs.get("X-Frame-Options", "").upper(), "DENY")
+        self.assertEqual(hdrs.get("X-Content-Type-Options", "").lower(), "nosniff")
+        self.assertIn("frame-ancestors 'none'", hdrs.get("Content-Security-Policy", ""))
+        csp = hdrs.get("Content-Security-Policy", "")
+        self.assertNotIn("default-src", csp)
+        self.assertNotIn("script-src", csp)
+        self.assertIn(b"<script", raw)
+
+    def test_callback_page_has_nosniff_and_csp(self):
+        status, hdrs, _raw = H.call(self.base, "GET", "/auth/callback")
+        self.assertEqual(status, 400)
+        self.assertEqual(hdrs.get("X-Content-Type-Options", "").lower(), "nosniff")
+        self.assertIn("default-src 'none'", hdrs.get("Content-Security-Policy", ""))
+
+
 class HandlerBoundTest(GatewayBase):
     """R-03：backlog 放大 + 连接信号量封顶（超限 503）+ 未鉴权路径 Connection: close。"""
 

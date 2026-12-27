@@ -6,6 +6,7 @@
 保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
 """
 
+import html
 import json
 import os
 import re
@@ -241,10 +242,10 @@ def oauth_callback_get(cfg, query):
             "<h3>小浣熊授权成功：%s (%s)</h3>"
             "<p>账号已保存并绑定可信设备，可以关闭此页面返回面板。</p>"
             "<script>setTimeout(function(){try{window.close();}catch(e){}}, 800);</script>"
-            % (acct.nickname, acct.uid)
+            % (html.escape(str(acct.nickname or "")), html.escape(str(acct.uid or "")))
         )
     except Exception as exc:
-        return 400, "<h3>登录失败：%s</h3>" % exc
+        return 400, "<h3>登录失败：%s</h3>" % html.escape(str(exc))
 
 
 def _import_one_credential(cfg, item):

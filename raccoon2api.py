@@ -879,8 +879,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if isinstance(body, str):
             body = body.encode("utf-8")
         headers = dict(extra_headers or {})
-        if ("connection" not in {str(k).lower() for k in headers}
-                and getattr(self, "close_connection", False)):
+        lowered = {str(k).lower() for k in headers}
+        path = str(getattr(self, "path", "") or "").split("?", 1)[0]
+        if path.startswith("/admin/") and "cache-control" not in lowered:
+            # 管理面 JSON 含账号/配置/用量：禁止浏览器与中间层缓存
+            headers["Cache-Control"] = "no-store"
+            lowered.add("cache-control")
+        if (content_type.startswith("application/json")
+                and "x-content-type-options" not in lowered):
+            headers["X-Content-Type-Options"] = "nosniff"
+            lowered.add("x-content-type-options")
+        if "connection" not in lowered and getattr(self, "close_connection", False):
             # 连接会被关闭（未读 body / 未鉴权路径）：明确告知客户端不要复用
             headers["Connection"] = "close"
         self.send_response(status)
