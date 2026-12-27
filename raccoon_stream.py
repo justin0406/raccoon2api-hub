@@ -903,11 +903,34 @@ class RaccoonStream(object):
         yield b"data: [DONE]\n\n"
 
 
-def _peek_first_sse_frame(resp):
-    """预读上游 SSE 直到首个完整 data: 帧，返回 (peeked_bytes, first_frame_dict_or_none, is_done)。"""
+def _peek_first_sse_frame(resp, deadline=None):
+    """预读上游 SSE 直到首个完整 data: 帧，返回 (peeked_bytes, first_frame_dict_or_none, is_done)。
+
+    传入 `deadline`（time.time() 绝对时间）时，每次 readline 前把底层 socket 超时
+    收紧到剩余预算：建连后的首帧等待同样受总预算约束，不会拖过 deadline。
+    """
     chunks = []
     data_lines = []
+    sock = None
+    orig_timeout = None
+    if deadline is not None:
+        try:
+            sock = resp.fp.raw._sock
+            orig_timeout = sock.gettimeout()
+        except Exception:  # noqa: BLE001 - 拿不到底层 socket 时只做时间检查
+            sock = None
     while True:
+        if deadline is not None:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise socket.timeout("首帧预读超过请求总预算")
+            if sock is not None:
+                try:
+                    # 不能放宽原有的单次读超时（body_timeout）：取两者较小值
+                    sock.settimeout(remaining if orig_timeout is None
+                                    else min(orig_timeout, remaining))
+                except OSError:
+                    sock = None
         line = resp.readline()
         if not line:
             break
@@ -1033,6 +1056,13 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
     body_timeout = float(cfg.get("body_timeout_seconds", _api.BODY_TIMEOUT) or 0.0)
     timeout = body_timeout if body_timeout > 0.0 else float(
         cfg.get("stream_timeout_seconds", 600.0))
+    op_timeout = timeout
+    if deadline is not None:
+        # 总预算也约束建连等待：单次 socket 超时不得超过剩余预算
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise _api.RaccoonTimeout("小浣熊调用超过总预算，已放弃连接上游", status=504)
+        timeout = min(timeout, max(0.05, remaining))
     req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
     try:
         resp = _api._opener(getattr(acct, "proxy", "")).open(req, timeout=timeout)
@@ -1084,7 +1114,7 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
                                   deadline=deadline)
 
     try:
-        peeked, first_obj, is_done = _api._peek_first_sse_frame(resp)
+        peeked, first_obj, is_done = _api._peek_first_sse_frame(resp, deadline=deadline)
     except (socket.timeout, TimeoutError) as exc:
         try:
             resp.close()
@@ -1113,6 +1143,12 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
             _api._raise_classified(kind, status, _api._error_text(raw_str.encode("utf-8")),
                               code=(_api._error_code(first_obj)
                                     or _api._risk_control_code(raw_str) or None))
+    # 首帧已读到：把 socket 超时恢复成原始单次读超时（body_timeout/stream_timeout），
+    # 之后的总预算由 _HeartbeatRaw 的 deadline 约束（否则空闲超时会提前变成 deadline 截断）。
+    try:
+        resp.fp.raw._sock.settimeout(op_timeout)
+    except Exception:  # noqa: BLE001
+        pass
     raw = _api._HeartbeatRaw(
         _api._ReplayRaw(peeked, resp),
         float(cfg.get("stream_heartbeat_seconds", 15.0)), deadline=deadline)

@@ -89,8 +89,9 @@ MAX_HANDLERS = max(1, int(os.environ.get("RACCOON_MAX_HANDLERS", "96") or "96"))
 # 不会永久占住 handler 线程 + 账号 active_concurrent + chat 名额。
 CLIENT_SOCKET_TIMEOUT = int(os.environ.get("RACCOON_CLIENT_TIMEOUT", "120"))
 # 单个请求从进入 handler 到读完上游响应（流式正文）的总墙钟预算
-# （含换号 / 限流退避 / 等待名额）；到点由 RaccoonStream 抛 RaccoonTimeout(504) 收尾。
-CHAT_DEADLINE_SECONDS = float(os.environ.get("RACCOON_CHAT_DEADLINE_SECONDS", "180"))
+# （含建连/首帧等待、换号 / 限流退避 / 等待名额）；到点由 RaccoonStream 抛 RaccoonTimeout(504) 收尾。
+# 默认 360 > body_timeout_seconds 默认 300：正文超时两段重开在默认配置下才真正可达。
+CHAT_DEADLINE_SECONDS = float(os.environ.get("RACCOON_CHAT_DEADLINE_SECONDS", "360"))
 # usage.jsonl 超过这个体积就轮转成 usage.jsonl.1，避免只追加不轮转把磁盘写满。
 USAGE_ROTATE_BYTES = int(os.environ.get("RACCOON_USAGE_ROTATE_BYTES", 8 * 1024 * 1024))
 PANEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.html")

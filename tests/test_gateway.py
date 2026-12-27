@@ -1524,6 +1524,22 @@ class StreamBodyDeadlineTest(GatewayBase):
         self.assertIn("总预算", errors[0]["error"]["message"])
         self.assertEqual(frames[-1].get("type"), "message_stop")
 
+    def test_pre_first_byte_stall_respects_deadline(self):
+        # R-06：总预算必须约束建连+首帧预读；上游首字节前静默超过 deadline 时按 504 收尾
+        gw.CHAT_DEADLINE_SECONDS = 0.5
+        H.enable(self.data_dir, body_timeout_seconds=30, stream_timeout_seconds=30,
+                 stream_heartbeat_seconds=0)
+        rc.invalidate_pool()
+        self.state.stall_before_first = 3.0
+        started = time.time()
+        status, _h, data = H.call_json(self.base, "POST", "/v1/chat/completions",
+                                       body=dict(CHAT, stream=True), timeout=20)
+        elapsed = time.time() - started
+        self.assertEqual(status, 504)
+        self.assertLess(elapsed, 2.0, "deadline 0.5s 却等了 %.2fs 才返回" % elapsed)
+        self.assertIn("总预算", data["error"]["message"])
+        self.assertEqual(len(self.chat_requests()), 1, "超过总预算后不得再换号重试")
+
 
 class KeepAliveRejectTest(GatewayBase):
     """R-01：未读 body 就提前返回必须关连接；keep-alive 下不能把残留 body 当下一请求行。"""
