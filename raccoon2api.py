@@ -1528,11 +1528,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._write_messages_error(exc)
             return
         box = {"saw_content": False, "finish": "", "usage": {}}
+        hold2 = {}
         try:
             with stream2:
                 for event in ra.translate_stream(
                         _observe_frames(_suppressed_frames(stream2), box, guard),
-                        model=model,
+                        model=model, hold=hold2,
                         continue_index=int(hold.get("next_index") or 0)):
                     self._write_frame(event)
         except (socket.timeout, TimeoutError) as exc:
@@ -1542,9 +1543,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._write_messages_error(exc)
             return
         if not box["saw_content"] and box["finish"] == "length":
+            # 重试仍为空：终止帧还扣在 hold2 里，直接作废，只发 error + 单个 message_stop
             self._write_messages_error(rc.RaccoonServerError(
                 "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），请换非思考模型或调大 max_tokens"
                 % int(rc.ESCALATED_MAX_TOKENS), status=502))
+            return
+        for event in hold2.get("tail") or ():
+            self._write_frame(event)
 
     def _messages_nonstream(self, stream, account, model, ctx):
         try:

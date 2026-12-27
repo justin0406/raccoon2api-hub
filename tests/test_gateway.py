@@ -1227,6 +1227,26 @@ class AnthropicStreamHardeningTest(GatewayBase):
         self.assertIn("复读", errors[0]["error"]["message"])
         self.assertEqual(frames[-1]["type"], "message_stop")
 
+    def test_escalation_still_empty_emits_single_message_stop(self):
+        # 两次（首轮 + 抬额度重试）都空正文 + length：错误必须可见且终止事件只有一个
+        self.state.chat_text = ""
+        self.state.chat_finish_reason = "length"
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
+        self.assertEqual(status, 200)
+        frames = self._frames(raw)
+        types = [f["type"] for f in frames]
+        self.assertEqual(types.count("message_stop"), 1,
+                         "错误路径不能再先发 retry 的 message_stop 再发 error")
+        self.assertEqual(types[-1], "message_stop")
+        self.assertIn("error", types)
+        self.assertLess(types.index("error"), types.index("message_stop"),
+                        "error 事件必须在 message_stop 之前")
+        self.assertNotIn("message_delta", types, "作废的 retry tail 不得下发")
+        errors = [f for f in frames if f["type"] == "error"]
+        self.assertIn("额度", errors[0]["error"]["message"])
+        self.assertEqual(int(self.state.last_body["max_tokens"]),
+                         rc.ESCALATED_MAX_TOKENS)
+
     def test_body_timeout_reopens_before_first_event(self):
         H.enable(self.data_dir, body_timeout_seconds=0.4, stream_heartbeat_seconds=0)
         rc.invalidate_pool()
