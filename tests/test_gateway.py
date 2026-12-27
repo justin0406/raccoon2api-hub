@@ -671,9 +671,9 @@ class HeartbeatGatewayTest(GatewayBase):
     """上游静默时网关必须下发 SSE 注释保活帧，且不破坏 data 帧。"""
 
     def test_comment_frames_are_forwarded_during_silence(self):
-        H.enable(self.data_dir, stream_heartbeat_seconds=0.3)
+        H.enable(self.data_dir, stream_heartbeat_seconds=0.1)
         rc.invalidate_pool()
-        self.state.silence_after_first = 1.2
+        self.state.silence_after_first = 0.4
         status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
                                  body=dict(CHAT, stream=True))
         self.assertEqual(status, 200)
@@ -690,7 +690,7 @@ class HeartbeatGatewayTest(GatewayBase):
     def test_heartbeat_can_be_disabled(self):
         H.enable(self.data_dir, stream_heartbeat_seconds=0)
         rc.invalidate_pool()
-        self.state.silence_after_first = 1.2
+        self.state.silence_after_first = 0.3
         status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
                                  body=dict(CHAT, stream=True))
         self.assertEqual(status, 200)
@@ -1072,9 +1072,9 @@ class BodyTimeoutRetryTest(GatewayBase):
     """正文超时（niyou #103）：首帧前静默先同账号重开一次，仍失败才换号。"""
 
     def test_stream_reopens_when_no_content_before_body_timeout(self):
-        H.enable(self.data_dir, body_timeout_seconds=0.4, stream_heartbeat_seconds=0)
+        H.enable(self.data_dir, body_timeout_seconds=0.2, stream_heartbeat_seconds=0)
         rc.invalidate_pool()
-        self.state.stall_before_first = 1.0
+        self.state.stall_before_first = 0.8
         status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
                                  body=dict(CHAT, stream=True))
         self.assertEqual(status, 200)
@@ -1089,9 +1089,9 @@ class BodyTimeoutRetryTest(GatewayBase):
         self.assertTrue(rows and rows[-1].get("auto_retry"), rows[-1] if rows else None)
 
     def test_nonstream_retries_within_body_budget(self):
-        H.enable(self.data_dir, body_timeout_seconds=0.4)
+        H.enable(self.data_dir, body_timeout_seconds=0.2)
         rc.invalidate_pool()
-        self.state.stall_before_first = 1.0
+        self.state.stall_before_first = 0.8
         status, _h, data = H.call_json(self.base, "POST", "/v1/chat/completions",
                                        body=dict(CHAT, stream=False))
         self.assertEqual(status, 200)
@@ -1312,9 +1312,9 @@ class AnthropicStreamHardeningTest(GatewayBase):
         return [f for f in H.sse_frames(raw) if isinstance(f, dict)]
 
     def test_keepalive_frames_reach_anthropic_client(self):
-        H.enable(self.data_dir, stream_heartbeat_seconds=0.3)
+        H.enable(self.data_dir, stream_heartbeat_seconds=0.1)
         rc.invalidate_pool()
-        self.state.silence_after_first = 1.2
+        self.state.silence_after_first = 0.4
         status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
         self.assertEqual(status, 200)
         comments = [line for line in raw.split(b"\n") if line.startswith(b":")]
@@ -1368,9 +1368,9 @@ class AnthropicStreamHardeningTest(GatewayBase):
                          rc.ESCALATED_MAX_TOKENS)
 
     def test_body_timeout_reopens_before_first_event(self):
-        H.enable(self.data_dir, body_timeout_seconds=0.4, stream_heartbeat_seconds=0)
+        H.enable(self.data_dir, body_timeout_seconds=0.2, stream_heartbeat_seconds=0)
         rc.invalidate_pool()
-        self.state.stall_before_first = 1.0
+        self.state.stall_before_first = 0.8
         status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
         self.assertEqual(status, 200)
         frames = self._frames(raw)
@@ -1627,7 +1627,7 @@ class StreamBodyDeadlineTest(GatewayBase):
         self.addCleanup(lambda: setattr(gw, "CHAT_DEADLINE_SECONDS",
                                         self._saved_deadline))
 
-    def _arm(self, seconds=0.6):
+    def _arm(self, seconds=0.3):
         gw.CHAT_DEADLINE_SECONDS = seconds
         H.enable(self.data_dir, body_timeout_seconds=30, stream_timeout_seconds=30,
                  stream_heartbeat_seconds=0.2)
@@ -1675,7 +1675,7 @@ class StreamBodyDeadlineTest(GatewayBase):
 
     def test_pre_first_byte_stall_respects_deadline(self):
         # R-06：总预算必须约束建连+首帧预读；上游首字节前静默超过 deadline 时按 504 收尾
-        gw.CHAT_DEADLINE_SECONDS = 0.5
+        gw.CHAT_DEADLINE_SECONDS = 0.25
         H.enable(self.data_dir, body_timeout_seconds=30, stream_timeout_seconds=30,
                  stream_heartbeat_seconds=0)
         rc.invalidate_pool()
@@ -1685,7 +1685,7 @@ class StreamBodyDeadlineTest(GatewayBase):
                                        body=dict(CHAT, stream=True), timeout=20)
         elapsed = time.time() - started
         self.assertEqual(status, 504)
-        self.assertLess(elapsed, 2.0, "deadline 0.5s 却等了 %.2fs 才返回" % elapsed)
+        self.assertLess(elapsed, 1.5, "deadline 0.25s 却等了 %.2fs 才返回" % elapsed)
         self.assertIn("总预算", data["error"]["message"])
         self.assertEqual(len(self.chat_requests()), 1, "超过总预算后不得再换号重试")
 

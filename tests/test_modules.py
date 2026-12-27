@@ -251,10 +251,10 @@ class SchedulerTest(unittest.TestCase):
             calls.append(1)
             release.wait(5.0)
 
-        thread = threading.Thread(target=sched._loop, args=("keepalive", 0.2, fn),
+        thread = threading.Thread(target=sched._loop, args=("keepalive", 0.1, fn),
                                   daemon=True)
         thread.start()
-        time.sleep(1.0)
+        time.sleep(0.4)
         sched._stop.set()
         release.set()
         thread.join(timeout=3.0)
@@ -270,11 +270,11 @@ class SchedulerTest(unittest.TestCase):
         def fn():
             release.wait(5.0)
 
-        thread = threading.Thread(target=sched._loop, args=("credits", 0.2, fn),
+        thread = threading.Thread(target=sched._loop, args=("credits", 0.1, fn),
                                   daemon=True)
         thread.start()
-        time.sleep(0.5)
-        sched.stop()
+        time.sleep(0.25)
+        sched.stop(join_timeout=0.05)
         release.set()
         self.assertIn("定时任务未退出", "\n".join(self.logs))
 

@@ -487,7 +487,7 @@ def start_server():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
     # poll_interval 默认 0.5s：每个用例 shutdown 都要白等
     t = threading.Thread(target=srv.serve_forever, daemon=True,
-                         kwargs={"poll_interval": 0.02})
+                         kwargs={"poll_interval": 0.01})
     t.start()
     base = "http://127.0.0.1:%d" % srv.server_port
     return srv, state, base

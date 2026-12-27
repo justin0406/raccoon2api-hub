@@ -82,7 +82,7 @@ class _MockSocks5Server(object):
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._srv.bind(("127.0.0.1", 0))
         self._srv.listen(32)
-        self._srv.settimeout(0.2)
+        self._srv.settimeout(0.05)
         self.port = self._srv.getsockname()[1]
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -170,7 +170,8 @@ class Socks5ProxyTests(unittest.TestCase):
     def setUpClass(cls):
         cls.http_srv = ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
         cls.http_port = cls.http_srv.server_address[1]
-        threading.Thread(target=cls.http_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=cls.http_srv.serve_forever, daemon=True,
+                         kwargs={"poll_interval": 0.01}).start()
 
     @classmethod
     def tearDownClass(cls):

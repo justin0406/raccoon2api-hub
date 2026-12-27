@@ -935,9 +935,9 @@ class HeartbeatRawTest(unittest.TestCase):
 
     def test_heartbeat_only_after_first_byte(self):
         # 首行按外部约定可能带固有延时（含在 0.6s 里），之后才进入静默期
-        src = self._Source([(0.6, b'data: {"a":1}\n'), (0.5, b'data: {"b":2}\n'),
+        src = self._Source([(0.25, b'data: {"a":1}\n'), (0.25, b'data: {"b":2}\n'),
                             (0.0, b"")])
-        raw = rc._HeartbeatRaw(src, interval=0.2)
+        raw = rc._HeartbeatRaw(src, interval=0.08)
         try:
             first = raw.readline()
             self.assertEqual(first, b'data: {"a":1}\n')
@@ -948,17 +948,17 @@ class HeartbeatRawTest(unittest.TestCase):
             raw.close()
 
     def test_no_heartbeat_before_first_byte(self):
-        src = self._Source([(0.15, b""), (0.15, b"")])
-        raw = rc._HeartbeatRaw(src, interval=0.1)
+        src = self._Source([(0.08, b""), (0.08, b"")])
+        raw = rc._HeartbeatRaw(src, interval=0.05)
         try:
             self.assertEqual(raw.readline(), b"")
         finally:
             raw.close()
 
     def test_heartbeat_does_not_break_frame_boundary(self):
-        src = self._Source([(0.0, b'data: {"a":1}\n'), (0.5, b'data: {"b":2}\n'),
+        src = self._Source([(0.0, b'data: {"a":1}\n'), (0.22, b'data: {"b":2}\n'),
                             (0.0, b"")])
-        raw = rc._HeartbeatRaw(src, interval=0.2)
+        raw = rc._HeartbeatRaw(src, interval=0.08)
         seen = []
         try:
             for _ in range(6):
@@ -2697,7 +2697,8 @@ class MediaSsrfTest(unittest.TestCase):
                 pass  # 客户端提前断开（体积上限用例）是预期行为，别刷栈
 
         srv = _Server(("127.0.0.1", 0), _Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, daemon=True,
+                         kwargs={"poll_interval": 0.01}).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return srv.server_address[1]
