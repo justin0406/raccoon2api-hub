@@ -1440,6 +1440,93 @@ class ClaimTicketHardeningTest(GatewayBase):
         self.assertEqual(len(gw._CLAIM_TICKETS), before)
 
 
+class RouteTableTest(GatewayBase):
+    """R-20：共享对话初始化 + 管理面 POST 字典路由的行为回归。"""
+
+    def setUp(self):
+        super().setUp()
+        gw.ADMIN_PASSWORD = "pw"
+        self.auth = {"Authorization": "Bearer pw"}
+
+    def test_admin_post_route_table_matches_endpoints(self):
+        handler = gw.Handler.__new__(gw.Handler)
+        routes = handler._admin_post_routes()
+        expected = {
+            "/admin/settings", "/admin/test", "/admin/desktop/import",
+            "/admin/accounts/import", "/admin/accounts/oauth/start",
+            "/admin/accounts/oauth/poll", "/admin/accounts/oauth/callback",
+            "/admin/keepalive", "/admin/models/refresh", "/admin/credits/refresh",
+            "/admin/accounts/checkin", "/admin/accounts/claim-ticket",
+            "/admin/accounts/set-all", "/admin/accounts/credits",
+            "/admin/accounts/bind-device", "/admin/accounts/proxy",
+            "/admin/accounts/note", "/admin/accounts/group", "/admin/accounts/weight",
+            "/admin/accounts/reserve-credits", "/admin/accounts/disabled-models",
+            "/admin/accounts/tasks", "/admin/accounts/test", "/admin/accounts/enable",
+            "/admin/accounts/disable", "/admin/accounts/delete",
+            "/admin/accounts/clear-cooldown",
+        }
+        self.assertEqual(set(routes), expected)
+        self.assertEqual(set(gw._ADMIN_OPEN_PATHS),
+                         {"/admin/test", "/admin/desktop/import", "/admin/accounts/import",
+                          "/admin/accounts/oauth/start", "/admin/accounts/oauth/poll",
+                          "/admin/accounts/oauth/callback", "/admin/settings"})
+        status, _h, data = H.call_json(self.base, "POST", "/admin/nope", body={},
+                                       headers=self.auth)
+        self.assertEqual(status, 404)
+        self.assertIn("unknown admin endpoint", data["error"]["message"])
+        # 未启用时：未知端点和非开放端点 503，开放端点（设置/测试）仍可用
+        H.enable(self.data_dir, enabled=False)
+        status, _h, data = H.call_json(self.base, "POST", "/admin/nope", body={},
+                                       headers=self.auth)
+        self.assertEqual(status, 503)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                     body={"uid": "10086"}, headers=self.auth)
+        self.assertEqual(status, 503)
+        status, _h, data = H.call_json(self.base, "POST", "/admin/settings",
+                                       body={"raccoon": {"enabled": True}}, headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        # 路由前统一校验 uids
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/settings",
+                                     body={"uids": []}, headers=self.auth)
+        self.assertEqual(status, 400)
+        # claim-ticket 参数校验
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                       body={}, headers=self.auth)
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["message"], "uid required")
+
+    def test_chat_and_messages_share_init_validation(self):
+        # 非对象请求体
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            status, _h, raw = H.call(self.base, "POST", path, body=[],
+                                     headers={"Content-Type": "application/json"})
+            self.assertEqual(status, 400, path)
+            self.assertIn("JSON 对象", raw.decode("utf-8"))
+        # 未知模型（两面同一套 resolve_model 错误）
+        status, _h, data = H.call_json(self.base, "POST", "/v1/chat/completions",
+                                       body=dict(CHAT, model="no-such-model"))
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"].get("code"), "model_not_found")
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages",
+                                       body={"model": "no-such-model", "max_tokens": 10,
+                                             "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"].get("code"), "model_not_found")
+        # Anthropic 翻译层 ValueError → 400
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages",
+                                       body={"model": "raccoon-8c4485", "messages": []})
+        self.assertEqual(status, 400)
+        # 未启用 → 503（两面一致）
+        H.enable(self.data_dir, enabled=False)
+        for path, body in (("/v1/chat/completions", CHAT),
+                           ("/v1/messages", {"model": "raccoon-8c4485", "max_tokens": 10,
+                                             "messages": [{"role": "user", "content": "hi"}]})):
+            status, _h, data = H.call_json(self.base, "POST", path, body=body)
+            self.assertEqual(status, 503, path)
+            self.assertIn("未启用", data["error"]["message"])
+
+
 class AdminHardeningTest(GatewayBase):
     """P0-5：带代理转发头就不认环回；管理面写操作要 JSON + 自定义头。"""
 
