@@ -1442,6 +1442,25 @@ class CompactGuardTest(unittest.TestCase):
         self.assertEqual(rcg.prefix_state("<thinking>x"), "thinking")
         self.assertEqual(rcg.prefix_state("你好"), "none")
 
+    def test_large_buffered_stream_is_linear(self):
+        # R-14：前缀判定缓存后，长缓冲流不再每帧对整段文本 lower()/正则扫描
+        for head in ("<analysis>", "<thinking>"):
+            parts = [head] + ["a" * 100] * 3000
+            frames = [self._frame({"content": part}) for part in parts]
+            started = time.perf_counter()
+            out = self._run(frames)
+            elapsed = time.perf_counter() - started
+            self.assertEqual(len(out), len(frames))
+            self.assertLess(elapsed, 0.5,
+                            "%s 长缓冲流耗时 %.0fms" % (head, elapsed * 1000))
+
+    def test_closed_thinking_split_across_frames_is_hoisted(self):
+        frames = [self._frame({"content": part}) for part in
+                  ("<thinking>", "草稿", "</think", "ing>", "正文")]
+        content, reasoning = self._text(self._run(frames))
+        self.assertIn("草稿", reasoning)
+        self.assertIn("正文", content)
+
     # ---- 帧级守卫 ----
     def test_normal_stream_untouched(self):
         frames = [self._frame({"role": "assistant"}), self._frame({"content": "你好"}),

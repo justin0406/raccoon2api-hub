@@ -330,6 +330,13 @@ class GuardedStream(object):
         self._reasoning = ""
         self._buffered = 0
         self._state = "idle"
+        # 正文前缀判定一次即固定（analysis/thinking 不会因继续追加而改变）；
+        # 否则每帧都要对整段增长中的 _text 做 lstrip().lower()，O(n²)。
+        self._prefix = "ambiguous"
+        # <thinking> 是否已出现过闭合标签：没闭合前 hoist_closed_thinking 必然返回 None，
+        # 不必每帧拿正则去扫整段缓冲（长思考流同样是 O(n²)）。
+        self._thinking_closed = False
+        self._tail = ""
 
     # 透传属性（如 auto_retry）与上下文管理协议
     def __getattr__(self, name):
@@ -417,6 +424,7 @@ class GuardedStream(object):
             self._buffered += len(raw or b"")
             if content:
                 self._text += content
+                self._tail = (self._tail + content.lower())[-16:]
             if reasoning:
                 self._reasoning += reasoning
             if self._buffered > self._max_buffer:
@@ -424,18 +432,22 @@ class GuardedStream(object):
                     yield out
                 self._state = "passthrough"
                 continue
-            state = prefix_state(self._text)
+            if self._prefix == "ambiguous":
+                self._prefix = prefix_state(self._text)
+            state = self._prefix
             if state == "none":
                 for out in self._flush_asis():
                     yield out
                 self._state = "passthrough"
             elif state == "thinking" and not self._reasoning.strip():
-                hoisted = hoist_closed_thinking(self._text)
-                if hoisted:
-                    thinking, rest = hoisted
-                    for out in self._flush_rewritten(content=rest, reasoning=thinking):
-                        yield out
-                    self._state = "passthrough"
+                if ("</thinking>" in self._tail) and not self._thinking_closed:
+                    self._thinking_closed = True
+                    hoisted = hoist_closed_thinking(self._text)
+                    if hoisted:
+                        thinking, rest = hoisted
+                        for out in self._flush_rewritten(content=rest, reasoning=thinking):
+                            yield out
+                        self._state = "passthrough"
         if self._state == "buffering":
             for out in self._decide():
                 yield out
