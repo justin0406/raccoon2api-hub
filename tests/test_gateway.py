@@ -416,6 +416,35 @@ class AnthropicTest(GatewayBase):
         self.assertEqual(status, 400)
         self.assertIn("messages", data["error"]["message"])
 
+    def test_nonstream_escalates_when_thinking_eats_budget(self):
+        self.state.empty_length_once = True
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body={
+            "model": "raccoon-8c4485", "max_tokens": 128, "stream": False,
+            "messages": [{"role": "user", "content": "你好"}]})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["content"][0]["text"], self.state.chat_text)
+        self.assertEqual(int(self.state.last_body["max_tokens"]),
+                         rc.ESCALATED_MAX_TOKENS)
+        self.assertEqual(len(self.chat_requests()), 2,
+                         "空正文 + length 应抬额度重试一次")
+
+    def test_nonstream_loop_guard_aborts(self):
+        self.state.chat_text = "这是一行足够长的重复内容用于触发复读守卫\n" * 12
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body={
+            "model": "raccoon-8c4485", "max_tokens": 128, "stream": False,
+            "messages": [{"role": "user", "content": "你好"}]})
+        self.assertEqual(status, 502)
+        self.assertIn("复读", data["error"]["message"])
+
+    def test_nonstream_escalation_still_empty_returns_502(self):
+        self.state.chat_text = ""
+        self.state.chat_finish_reason = "length"
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body={
+            "model": "raccoon-8c4485", "max_tokens": 128, "stream": False,
+            "messages": [{"role": "user", "content": "你好"}]})
+        self.assertEqual(status, 502)
+        self.assertIn("额度", data["error"]["message"])
+
 
 class ImageTest(GatewayBase):
     def test_generation(self):

@@ -1430,57 +1430,69 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
-    def _chat_nonstream(self, stream, account, model, ctx):
+    def _run_nonstream(self, stream, account, model, ctx):
+        """非流式公共主体（OpenAI chat / Anthropic messages 共用）。
+
+        loop guard → 正文超时重开（最多 2 次）→ 思考吃光额度抬额度重试一次 → usage 兜底。
+        返回 (result, account, model, escalated, auto_retry)；调用方负责名额与落账。
+        """
         cfg = ctx["cfg"]
         guard = new_guard(cfg)
         escalated = False
         auto_retry = bool(getattr(stream, "auto_retry", False))
         attempts = 0
         budget = float(cfg.get("body_timeout_seconds") or 0.0)
-        try:
-            while True:
-                try:
-                    deadline = (time.time() + budget) if budget > 0.0 else None
-                    with stream:
-                        result = aggregate_stream(stream, model, deadline=deadline)
-                    break
-                except (socket.timeout, TimeoutError) as exc:
-                    if attempts >= 2:
-                        raise rc.RaccoonTimeout(
-                            "上游正文超时（已重试 %d 次）：%s" % (attempts, exc),
-                            account_uid=getattr(account, "uid", None))
-                    attempts += 1
-                    auto_retry = True
-                    stream, account, model = self._reopen_chat(ctx, account, attempts)
-                    guard = new_guard(cfg)
+        while True:
+            try:
+                deadline = (time.time() + budget) if budget > 0.0 else None
+                with stream:
+                    result = aggregate_stream(stream, model, deadline=deadline)
+                break
+            except (socket.timeout, TimeoutError) as exc:
+                if attempts >= 2:
+                    raise rc.RaccoonTimeout(
+                        "上游正文超时（已重试 %d 次）：%s" % (attempts, exc),
+                        account_uid=getattr(account, "uid", None))
+                attempts += 1
+                auto_retry = True
+                stream, account, model = self._reopen_chat(ctx, account, attempts)
+                guard = new_guard(cfg)
+        choice = result["choices"][0]
+        message = choice.get("message") or {}
+        text = message.get("content") or ""
+        reasoning = message.get("reasoning_content") or ""
+        finish = choice.get("finish_reason")
+        if guard is not None and (guard.feed(text) or guard.feed(reasoning)):
+            raise rc.RaccoonServerError("上游输出出现复读，已中止（loop guard）", status=502)
+        exhausted = (not text and not message.get("tool_calls") and finish == "length")
+        if exhausted and cfg.get("reasoning_escalation", True):
+            escalated = True
+            stream2, account, _model2 = rc.open_chat(
+                cfg, escalated_body(ctx["body"]), ctx["session_key"],
+                turn_title=ctx["turn_title"], deadline=ctx.get("deadline"))
+            stream2 = guard_stream(stream2, ctx["body"], cfg)
+            with stream2:
+                result = aggregate_stream(stream2, model)
             choice = result["choices"][0]
             message = choice.get("message") or {}
             text = message.get("content") or ""
             reasoning = message.get("reasoning_content") or ""
-            finish = choice.get("finish_reason")
-            if guard is not None and (guard.feed(text) or guard.feed(reasoning)):
-                raise rc.RaccoonServerError("上游输出出现复读，已中止（loop guard）", status=502)
-            exhausted = (not text and not message.get("tool_calls") and finish == "length")
-            if exhausted and cfg.get("reasoning_escalation", True):
-                escalated = True
-                stream2, account, _model2 = rc.open_chat(
-                    cfg, escalated_body(ctx["body"]), ctx["session_key"],
-                    turn_title=ctx["turn_title"], deadline=ctx.get("deadline"))
-                stream2 = guard_stream(stream2, ctx["body"], cfg)
-                with stream2:
-                    result = aggregate_stream(stream2, model)
-                choice = result["choices"][0]
-                message = choice.get("message") or {}
-                text = message.get("content") or ""
-                reasoning = message.get("reasoning_content") or ""
-                if not text and not message.get("tool_calls") \
-                        and choice.get("finish_reason") == "length":
-                    raise rc.RaccoonServerError(
-                        "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），"
-                        "请换非思考模型或调大 max_tokens" % int(rc.ESCALATED_MAX_TOKENS),
-                        status=502)
-            if not result.get("usage"):
-                result["usage"] = estimate_usage(ctx["payload"], text, reasoning)
+            if not text and not message.get("tool_calls") \
+                    and choice.get("finish_reason") == "length":
+                raise rc.RaccoonServerError(
+                    "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），"
+                    "请换非思考模型或调大 max_tokens" % int(rc.ESCALATED_MAX_TOKENS),
+                    status=502)
+        if not result.get("usage"):
+            result["usage"] = estimate_usage(ctx["payload"], text, reasoning)
+        return result, account, model, escalated, auto_retry
+
+    def _chat_nonstream(self, stream, account, model, ctx):
+        escalated = False
+        auto_retry = bool(getattr(stream, "auto_retry", False))
+        try:
+            result, account, model, escalated, auto_retry = self._run_nonstream(
+                stream, account, model, ctx)
         except rc.RaccoonError as exc:
             record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
                           "account": getattr(account, "uid", ""), "stream": False,
@@ -1640,13 +1652,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _messages_nonstream(self, stream, account, model, ctx):
         try:
-            with stream:
-                result = aggregate_stream(stream, model)
-            if not result.get("usage"):
-                message = result["choices"][0].get("message") or {}
-                result["usage"] = estimate_usage(
-                    ctx["payload"], message.get("content") or "",
-                    message.get("reasoning_content") or "")
+            result, account, model, _escalated, _auto_retry = self._run_nonstream(
+                stream, account, model, ctx)
             message_obj = ra.from_chat_response(result, model=model)
         except rc.RaccoonError as exc:
             record_usage({"ts": int(ctx["started"]), "kind": "messages",
