@@ -44,6 +44,7 @@ import hmac
 import http.server
 import json
 import os
+import re
 import secrets
 import socket
 import socketserver
@@ -124,6 +125,22 @@ _LOGIN_FAILS_GLOBAL = [0.0, 0]    # [window_start, count]
 _PROXY_FORWARD_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP")
 # 管理面写操作的 CSRF 头：跨站表单无法设置自定义头
 _ADMIN_CSRF_HEADER = "X-Raccoon-Admin"
+# Stay 脚本 GATEWAY 来源校验：env 覆盖必须形如 http(s)://hostname[:port]
+_ORIGIN_OVERRIDE_RE = re.compile(r"^(https?)://(.+)$")
+_HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
+
+
+def _valid_host_header(host):
+    """Host 必须是 hostname[:port] 或 [ipv6][:port] 形态（防畸形值落进脚本）。"""
+    text = str(host or "")
+    if not text or len(text) > 255 or not _HOST_HEADER_RE.match(text):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit("http://" + text)
+        _ = parsed.port  # 端口非法/越界时抛 ValueError
+    except ValueError:
+        return False
+    return bool(parsed.hostname)
 
 
 class _LiveUsage(object):
@@ -1819,12 +1836,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._error(404, "unknown admin endpoint: %s" % path)
 
     def _public_origin(self):
-        """外部访问来源（用于渲染 Stay 用户脚本里的网关地址）。"""
+        """外部访问来源（用于渲染 Stay 用户脚本里的网关地址）。
+
+        优先使用 `RACCOON_PUBLIC_ORIGIN`（固定部署域名，不信任请求头）；未设置时
+        才由 X-Forwarded-Proto + Host 推导，Host 必须符合 hostname[:port] 形态，
+        不合法回落本机监听地址。
+        """
+        override = str(os.environ.get("RACCOON_PUBLIC_ORIGIN") or "").strip().rstrip("/")
+        m = _ORIGIN_OVERRIDE_RE.match(override) if override else None
+        if m and _valid_host_header(m.group(2)):
+            return override
         proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
         if proto not in ("http", "https"):
             proto = "https" if hasattr(self.connection, "getpeercert") else "http"
         host = str(self.headers.get("Host") or "").strip()
-        if not host or any(ch in host for ch in "\r\n /\\"):
+        if not host or not _valid_host_header(host):
             try:
                 host = "127.0.0.1:%d" % self.server.server_address[1]
             except Exception:
@@ -1933,6 +1959,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             acct = pool.get(uid)
             if acct is None:
                 return self._error(404, "account not found")
+            if acct.disabled or acct.needs_relogin or acct.restricted():
+                return self._error(409, "账号已停用/受限/需重新登录，不能签发领取票据")
             rc._ensure_token(acct, cfg)
             if not acct.access_token():
                 return self._error(409, "账号缺少 access_token，请重新导入或登录")

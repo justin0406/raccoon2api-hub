@@ -1194,8 +1194,9 @@ function startClaimWatch(uid) {
   w.timers.push(setTimeout(() => recheckClaim(uid, true), CLAIM_WATCH_MS));
 }
 
-// 免登录领取脚本（Stay 在官方页上下文执行）：面板的一次性票据通过 URL hash 和
-// window.name 传给官方页，由 /claim/stay.user.js 换取账号 Cookie 并刷新。
+// 免登录领取脚本（Stay 在官方页上下文执行）：面板的一次性票据只通过 URL hash
+// 传给官方页（不再写 window.name，避免官方页及其第三方脚本读取），由
+// /claim/stay.user.js 换取账号 Cookie 并刷新。
 function copyText(text, done) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
@@ -1218,7 +1219,6 @@ async function openClaim(uid) {
   try {
     const res = await api('POST', '/admin/accounts/claim-ticket', { uid });
     if (w) {
-      try { w.name = 'rc_ticket_' + res.ticket; } catch (e) {}
       try { w.opener = null; } catch (e) {}
       w.location.href = res.url;
     } else if (!window.open(res.url, '_blank', 'noopener')) {

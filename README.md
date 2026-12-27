@@ -69,6 +69,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | `RACCOON_MAX_IMAGE_PAYLOAD_BYTES` | 24 MiB | 生图/改图请求体上限 |
 | `RACCOON_MAX_CONCURRENT_CHAT` | 32 | 网关侧并发闸门（信号量） |
 | `RACCOON_MAX_HANDLERS` | 96 | 同时在处理的连接上限（超限直接 503 + Connection: close，防慢连接堆线程） |
+| `RACCOON_PUBLIC_ORIGIN` | 空 | Stay 用户脚本里 `GATEWAY` 的固定来源（如 `https://raccoon.example.com`）；设置后不信任请求 Host/X-Forwarded-Proto |
 | `RACCOON_CHAT_DEADLINE_SECONDS` | 360 | 单个对话请求的总墙钟预算（建连/首帧 + 换号/退避 + 读完流式正文）；到点以 `RaccoonTimeout`(504) 收尾，默认 360 > `body_timeout_seconds` 默认 300 使正文超时重开可达，长思考流可调大 |
 | `RACCOON_KEEPALIVE_INTERVAL` | 1800s | 保活续期间隔（必须 ≤ `refresh_skew_seconds`） |
 | `RACCOON_CREDITS_INTERVAL` | 3600s | 积分刷新间隔 |

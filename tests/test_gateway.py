@@ -1378,6 +1378,68 @@ class AnthropicStreamHardeningTest(GatewayBase):
         self.assertEqual(len(self.chat_requests()), 2, "首帧超时后应重开一次")
 
 
+class ClaimTicketHardeningTest(GatewayBase):
+    def setUp(self):
+        super().setUp()
+        gw.ADMIN_PASSWORD = "pw"
+        self.auth = {"Authorization": "Bearer pw"}
+
+    def test_public_origin_env_override_and_host_shape(self):
+        saved = os.environ.get("RACCOON_PUBLIC_ORIGIN")
+        try:
+            os.environ["RACCOON_PUBLIC_ORIGIN"] = "https://gw.example.com/"
+            status, _h, raw = H.call(self.base, "GET", "/claim/stay.user.js")
+            self.assertEqual(status, 200)
+            self.assertIn("var GATEWAY = 'https://gw.example.com'", raw.decode("utf-8"))
+            # 非法 env 值忽略，回落到 Host 推导
+            os.environ["RACCOON_PUBLIC_ORIGIN"] = "https://bad host/x"
+            status, _h, raw = H.call(self.base, "GET", "/claim/stay.user.js")
+            self.assertIn("var GATEWAY = '" + self.base + "'", raw.decode("utf-8"))
+            # 畸形 Host 回落本机监听地址，不落进脚本
+            del os.environ["RACCOON_PUBLIC_ORIGIN"]
+            hostpart = self.base.split("://", 1)[1]
+            conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1],
+                                              timeout=10)
+            try:
+                conn.request("GET", "/claim/stay.user.js", headers={"Host": "evil;x=1"})
+                resp = conn.getresponse()
+                text = resp.read().decode("utf-8")
+            finally:
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("var GATEWAY = 'http://" + hostpart + "'", text)
+            self.assertNotIn("evil", text)
+        finally:
+            if saved is None:
+                os.environ.pop("RACCOON_PUBLIC_ORIGIN", None)
+            else:
+                os.environ["RACCOON_PUBLIC_ORIGIN"] = saved
+        # 面板不再把票据写进 window.name
+        with open(os.path.join(H.ROOT, "panel.html"), encoding="utf-8") as fh:
+            panel = fh.read()
+        self.assertNotIn("w.name = 'rc_ticket_'", panel)
+
+    def test_disabled_or_restricted_account_cannot_issue_claim_ticket(self):
+        before = len(gw._CLAIM_TICKETS)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/accounts/disable",
+                                     body={"uid": "10086", "reason": "test"},
+                                     headers=self.auth)
+        self.assertEqual(status, 200)
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                       body={"uid": "10086"}, headers=self.auth)
+        self.assertEqual(status, 409, data)
+        self.assertEqual(len(gw._CLAIM_TICKETS), before)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/accounts/enable",
+                                     body={"uid": "10086"}, headers=self.auth)
+        self.assertEqual(status, 200)
+        pool = rc.pool_for(self.data_dir, trigger_auto=False)
+        pool.note_restriction(pool.get("10086"), "risk control", ttl=3600)
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                       body={"uid": "10086"}, headers=self.auth)
+        self.assertEqual(status, 409, data)
+        self.assertEqual(len(gw._CLAIM_TICKETS), before)
+
+
 class AdminHardeningTest(GatewayBase):
     """P0-5：带代理转发头就不认环回；管理面写操作要 JSON + 自定义头。"""
 
