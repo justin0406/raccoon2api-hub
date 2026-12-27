@@ -13,8 +13,23 @@ import threading
 import time
 import raccoon_settings
 
-from raccoon_base import EP_CHAT, REFRESH_SKEW
-from raccoon_base import _facade as _api
+from raccoon_errors import RaccoonBadRequest
+from raccoon_base import (
+    AUTH_COOLDOWN, AUTH_COOLDOWN_MAX, AUTH_ERR_CAP, DEFAULTS, ERR_COOLDOWN,
+    ERR_THRESHOLD, EP_CHAT, HOURLY_WINDOW_SECONDS, RATE_ERR_CAP,
+    RATE_PENALTY_WINDOW, RATE_WINDOW_SECONDS, REFRESH_SKEW, RESTRICT_JITTER,
+    RESTRICT_TTL, RISK_CONTROL_COOLDOWNS, SESSION_CAP_RECOVER, SOFT_COOLDOWN,
+    SOFT_COOLDOWN_MAX, _alert_webhook, _beijing_iso, _beijing_today,
+    _client_headers, _fmt_duration, _has_valid_refresh_token, _is_iam_token,
+    _jwt_expiry_ms, _normalize_millis, _parse_ts_millis, _strip_bearer,
+    _facade as _api,
+)
+from raccoon_config import (
+    _sanitize_auth_doc, accounts_path, delete_auth, load_auths, load_config,
+    save_auth,
+)
+from raccoon_http import _risk_control_code
+from raccoon_points import _maybe_auto_checkin
 
 
 # ---------------------------------------------------------------------------
@@ -77,14 +92,14 @@ class RaccoonAccount(object):
 
     def access_token(self):
         with self._lock:
-            return _api._strip_bearer(self.auth.get("access_token") or "")
+            return _strip_bearer(self.auth.get("access_token") or "")
 
     def refresh_token_value(self):
         with self._lock:
-            return _api._strip_bearer(self.auth.get("refresh_token") or "")
+            return _strip_bearer(self.auth.get("refresh_token") or "")
 
     def is_iam(self):
-        return _api._is_iam_token(self.access_token())
+        return _is_iam_token(self.access_token())
 
     def session_capped(self):
         with self._lock:
@@ -94,9 +109,9 @@ class RaccoonAccount(object):
         with self._lock:
             if self.auth.get("session_capped"):
                 return False
-            at = _api._strip_bearer(self.auth.get("access_token") or "")
-            rt = _api._strip_bearer(self.auth.get("refresh_token") or "")
-            return _api._has_valid_refresh_token(at, rt)
+            at = _strip_bearer(self.auth.get("access_token") or "")
+            rt = _strip_bearer(self.auth.get("refresh_token") or "")
+            return _has_valid_refresh_token(at, rt)
 
     def desktop_imported(self):
         """凭据是否来自官方桌面端快照（默认不自动续期，避免把桌面端顶掉登录）。"""
@@ -105,11 +120,11 @@ class RaccoonAccount(object):
 
     def expires_at(self):
         with self._lock:
-            ms = _api._parse_ts_millis(self.auth.get("expires_at"))
+            ms = _parse_ts_millis(self.auth.get("expires_at"))
             if not ms:
                 at = self.auth.get("access_token") or ""
                 if at:
-                    ms = _api._jwt_expiry_ms(at)
+                    ms = _jwt_expiry_ms(at)
             return ms / 1000.0 if ms > 0 else 0.0
 
     def token_remaining(self):
@@ -140,15 +155,15 @@ class RaccoonAccount(object):
     def update_tokens(self, access, refresh="", expires_at_ms=0, uid="", nickname=""):
         with self._lock:
             if access:
-                self.auth["access_token"] = _api._strip_bearer(access)
-            if refresh and _api._has_valid_refresh_token(self.auth.get("access_token"), refresh):
-                self.auth["refresh_token"] = _api._strip_bearer(refresh)
-            elif _api._is_iam_token(self.auth.get("access_token")):
+                self.auth["access_token"] = _strip_bearer(access)
+            if refresh and _has_valid_refresh_token(self.auth.get("access_token"), refresh):
+                self.auth["refresh_token"] = _strip_bearer(refresh)
+            elif _is_iam_token(self.auth.get("access_token")):
                 self.auth.pop("refresh_token", None)
             if expires_at_ms and expires_at_ms > 0:
-                self.auth["expires_at"] = _api._normalize_millis(expires_at_ms)
+                self.auth["expires_at"] = _normalize_millis(expires_at_ms)
             else:
-                exp = _api._jwt_expiry_ms(self.auth.get("access_token"))
+                exp = _jwt_expiry_ms(self.auth.get("access_token"))
                 if exp > 0:
                     self.auth["expires_at"] = exp
             if uid and str(uid).strip():
@@ -158,11 +173,11 @@ class RaccoonAccount(object):
             if nickname and str(nickname).strip():
                 self.nickname = str(nickname).strip()
                 self.auth["nickname"] = self.nickname
-            exp_ms = _api._parse_ts_millis(self.auth.get("expires_at"))
-            if self.auth.get("session_capped") and exp_ms > int((time.time() + _api.SESSION_CAP_RECOVER) * 1000):
+            exp_ms = _parse_ts_millis(self.auth.get("expires_at"))
+            if self.auth.get("session_capped") and exp_ms > int((time.time() + SESSION_CAP_RECOVER) * 1000):
                 self.auth["session_capped"] = False
             self.auth["updated_at"] = int(time.time())
-            self.auth = _api.save_auth(self.pool.accounts_dir, self.auth)
+            self.auth = save_auth(self.pool.accounts_dir, self.auth)
             self.needs_relogin = False
             self.auth_err_count = 0
             if not self.manual_disabled:
@@ -173,7 +188,7 @@ class RaccoonAccount(object):
     def mark_session_capped(self):
         with self._lock:
             self.auth["session_capped"] = True
-            self.auth = _api.save_auth(self.pool.accounts_dir, self.auth)
+            self.auth = save_auth(self.pool.accounts_dir, self.auth)
             self.needs_relogin = True
             self.last_error = "会话已达 30 天上限，需重新登录或同步官方客户端"
 
@@ -195,7 +210,7 @@ class RaccoonAccount(object):
                 and now >= self.cool_until and now >= self.restricted_until)
 
     def checked_in_today(self, now=None):
-        today = _api._beijing_today(now)
+        today = _beijing_today(now)
         entry = self.checkin if isinstance(self.checkin, dict) else {}
         if entry.get("ok") and str(entry.get("checked_at") or "").startswith(today):
             return True
@@ -231,14 +246,14 @@ class RaccoonAccount(object):
 
     def record_request(self, now=None):
         now = time.time() if now is None else float(now)
-        cutoff = now - _api.RATE_WINDOW_SECONDS
+        cutoff = now - RATE_WINDOW_SECONDS
         with self._lock:
             self.recent_requests = [ts for ts in self.recent_requests if ts >= cutoff]
             self.recent_requests.append(now)
 
     def recent_request_count(self, now=None):
         now = time.time() if now is None else float(now)
-        cutoff = now - _api.RATE_WINDOW_SECONDS
+        cutoff = now - RATE_WINDOW_SECONDS
         with self._lock:
             self.recent_requests = [ts for ts in self.recent_requests if ts >= cutoff]
             return len(self.recent_requests)
@@ -246,20 +261,20 @@ class RaccoonAccount(object):
     def record_hourly_success(self, now=None):
         """记录一次成功上游调用（滚动 1h；只放内存，与上游 Go 预算同语义）。"""
         now = time.time() if now is None else float(now)
-        cutoff = now - _api.HOURLY_WINDOW_SECONDS
+        cutoff = now - HOURLY_WINDOW_SECONDS
         with self._lock:
             self.recent_successes = [ts for ts in self.recent_successes if ts >= cutoff]
             self.recent_successes.append(now)
 
     def recent_success_count(self, now=None):
         now = time.time() if now is None else float(now)
-        cutoff = now - _api.HOURLY_WINDOW_SECONDS
+        cutoff = now - HOURLY_WINDOW_SECONDS
         with self._lock:
             self.recent_successes = [ts for ts in self.recent_successes if ts >= cutoff]
             return len(self.recent_successes)
 
     def hourly_available(self, now=None):
-        limit = int(self.pool.config.get("hourly_limit", _api.DEFAULTS["hourly_limit"]) or 0)
+        limit = int(self.pool.config.get("hourly_limit", DEFAULTS["hourly_limit"]) or 0)
         if limit <= 0:
             return True
         return self.recent_success_count(now) < limit
@@ -270,14 +285,14 @@ class RaccoonAccount(object):
 
     def record_429(self, now=None):
         now = time.time() if now is None else float(now)
-        cutoff = now - _api.RATE_PENALTY_WINDOW
+        cutoff = now - RATE_PENALTY_WINDOW
         with self._lock:
             self.recent_429s = [ts for ts in self.recent_429s if ts >= cutoff]
             self.recent_429s.append(now)
 
     def recent_429_count(self, now=None):
         now = time.time() if now is None else float(now)
-        cutoff = now - _api.RATE_PENALTY_WINDOW
+        cutoff = now - RATE_PENALTY_WINDOW
         with self._lock:
             self.recent_429s = [ts for ts in self.recent_429s if ts >= cutoff]
             return len(self.recent_429s)
@@ -393,9 +408,9 @@ class RaccoonAccount(object):
             "last_error": self.last_error,
             "active_concurrent": self.active_concurrent,
             "max_concurrent": self.max_concurrent,
-            "hourly_limit": int(self.pool.config.get("hourly_limit", _api.DEFAULTS["hourly_limit"]) or 0),
+            "hourly_limit": int(self.pool.config.get("hourly_limit", DEFAULTS["hourly_limit"]) or 0),
             "hourly_used": self.recent_success_count(now),
-            "token_remaining": _api._fmt_duration(self.token_remaining()) if exp_ts else "",
+            "token_remaining": _fmt_duration(self.token_remaining()) if exp_ts else "",
             "expires_at": (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(exp_ts))
                            if exp_ts else ""),
             "models": len(self.models),
@@ -418,7 +433,7 @@ STATE_SAVE_DELAY = 1.5
 class RaccoonPool(object):
     def __init__(self, accounts_dir, config):
         self.accounts_dir = accounts_dir
-        self.folder = _api.accounts_path(accounts_dir)
+        self.folder = accounts_path(accounts_dir)
         self.state_file = os.path.join(self.folder, "state.json")
         self.config = dict(config)
         self.accounts = []
@@ -437,11 +452,11 @@ class RaccoonPool(object):
         self.load()
 
     def load(self):
-        auths = _api.load_auths(self.accounts_dir)
+        auths = load_auths(self.accounts_dir)
         state = self._load_state()
         accounts = []
         for auth in auths:
-            acct = _api.RaccoonAccount(auth, self)
+            acct = RaccoonAccount(auth, self)
             entry = state.get(acct.uid) or {}
             acct.err_count = int(entry.get("err_count") or 0)
             acct.cool_until = float(entry.get("cool_until") or 0)
@@ -603,26 +618,26 @@ class RaccoonPool(object):
         }
 
     def add(self, auth):
-        doc = _api._sanitize_auth_doc(auth)
+        doc = _sanitize_auth_doc(auth)
         if doc is None:
-            raise _api.RaccoonBadRequest("凭证缺少有效的 access_token 或 uid")
+            raise RaccoonBadRequest("凭证缺少有效的 access_token 或 uid")
         with self._lock:
             existing = self.get(doc["uid"])
             if existing is not None:
                 merged = dict(existing.auth)
                 merged.pop("_path", None)
                 # 导入 IAM 桌面票时保留已有账号的 refresh_token，不降级
-                old_rt = _api._strip_bearer(merged.get("refresh_token") or "")
-                new_rt = _api._strip_bearer(doc.get("refresh_token") or "")
+                old_rt = _strip_bearer(merged.get("refresh_token") or "")
+                new_rt = _strip_bearer(doc.get("refresh_token") or "")
                 for k, v in doc.items():
                     if k != "_path":
                         merged[k] = v
-                if not new_rt and old_rt and not _api._is_iam_token(merged.get("access_token")):
+                if not new_rt and old_rt and not _is_iam_token(merged.get("access_token")):
                     merged["refresh_token"] = old_rt
                 if not merged.get("proxySlot") and existing.proxy_slot:
                     merged["proxySlot"] = existing.proxy_slot
                 merged["session_capped"] = False
-                saved = _api.save_auth(self.accounts_dir, merged)
+                saved = save_auth(self.accounts_dir, merged)
                 existing.auth = saved
                 existing.nickname = saved.get("nickname") or existing.uid
                 existing.email = str(saved.get("email") or existing.email)
@@ -641,9 +656,9 @@ class RaccoonPool(object):
                 self.apply_proxy_slots()
                 return existing
             if not doc.get("imported_at"):
-                doc["imported_at"] = _api._beijing_iso()
-            saved = _api.save_auth(self.accounts_dir, doc)
-            acct = _api.RaccoonAccount(saved, self)
+                doc["imported_at"] = _beijing_iso()
+            saved = save_auth(self.accounts_dir, doc)
+            acct = RaccoonAccount(saved, self)
             self.accounts.append(acct)
             self.version += 1
         self.save_state()
@@ -658,7 +673,7 @@ class RaccoonPool(object):
         with self._lock:
             self.accounts = [a for a in self.accounts if a.uid != uid]
             self.version += 1
-        _api.delete_auth(self.accounts_dir, uid, path=path)
+        delete_auth(self.accounts_dir, uid, path=path)
         self.save_state()
         return True
 
@@ -725,11 +740,11 @@ class RaccoonPool(object):
         if acct is None:
             return False
         if isinstance(weight, bool):
-            raise _api.RaccoonBadRequest("weight must be an integer")
+            raise RaccoonBadRequest("weight must be an integer")
         try:
             val = int(weight)
         except (TypeError, ValueError):
-            raise _api.RaccoonBadRequest("weight must be an integer")
+            raise RaccoonBadRequest("weight must be an integer")
         acct.weight = max(1, min(100, val))
         self.save_state()
         return True
@@ -742,13 +757,13 @@ class RaccoonPool(object):
             acct.reserve_credits = None
         else:
             if isinstance(value, bool):
-                raise _api.RaccoonBadRequest("reserve_credits must be a number")
+                raise RaccoonBadRequest("reserve_credits must be a number")
             try:
                 num = float(value)
             except (TypeError, ValueError):
-                raise _api.RaccoonBadRequest("reserve_credits must be a number")
+                raise RaccoonBadRequest("reserve_credits must be a number")
             if num < 0:
-                raise _api.RaccoonBadRequest("reserve_credits cannot be negative")
+                raise RaccoonBadRequest("reserve_credits cannot be negative")
             acct.reserve_credits = round(num, 2)
         self.save_state()
         return True
@@ -762,7 +777,7 @@ class RaccoonPool(object):
         elif isinstance(models, list):
             clean = sorted({str(m).strip().lower() for m in models if str(m).strip()})
         else:
-            raise _api.RaccoonBadRequest("models must be a list")
+            raise RaccoonBadRequest("models must be a list")
         acct.disabled_models = clean
         self.save_state()
         return True
@@ -908,9 +923,9 @@ class RaccoonPool(object):
         if not (acct.needs_relogin and acct.last_error):
             acct.last_error = text
         if not acct.needs_relogin:
-            acct.auth_err_count = min(acct.auth_err_count + 1, _api.AUTH_ERR_CAP)
-            base = float(self.config.get("auth_cooldown_seconds", _api.AUTH_COOLDOWN))
-            cap = float(self.config.get("auth_cooldown_max_seconds", _api.AUTH_COOLDOWN_MAX))
+            acct.auth_err_count = min(acct.auth_err_count + 1, AUTH_ERR_CAP)
+            base = float(self.config.get("auth_cooldown_seconds", AUTH_COOLDOWN))
+            cap = float(self.config.get("auth_cooldown_max_seconds", AUTH_COOLDOWN_MAX))
             delay = min(cap, base * (2 ** (acct.auth_err_count - 1)))
             if delay > 0:
                 acct.cool_until = time.time() + delay
@@ -923,17 +938,17 @@ class RaccoonPool(object):
             acct.disabled_reason = acct.last_error
         elif soft:
             if cooldown is None:
-                delay = float(self.config.get("soft_cooldown_seconds", _api.SOFT_COOLDOWN))
+                delay = float(self.config.get("soft_cooldown_seconds", SOFT_COOLDOWN))
             else:
                 delay = max(0.0, float(cooldown))
             if delay > 0:
                 acct.cool_until = time.time() + delay
         else:
             acct.err_count += 1
-            threshold = int(self.config.get("err_threshold", _api.ERR_THRESHOLD))
+            threshold = int(self.config.get("err_threshold", ERR_THRESHOLD))
             if acct.err_count >= threshold:
                 acct.err_count = 0
-                delay = float(self.config.get("err_cooldown_seconds", _api.ERR_COOLDOWN))
+                delay = float(self.config.get("err_cooldown_seconds", ERR_COOLDOWN))
                 if delay > 0:
                     acct.cool_until = time.time() + delay
         self.save_state(defer=not terminal)
@@ -941,10 +956,10 @@ class RaccoonPool(object):
     def note_rate_limit(self, acct, message, model=""):
         now = time.time()
         acct.last_error = str(message or "")[:200]
-        acct.rate_err_count = min(acct.rate_err_count + 1, _api.RATE_ERR_CAP)
+        acct.rate_err_count = min(acct.rate_err_count + 1, RATE_ERR_CAP)
         acct.record_429(now)
-        base = float(self.config.get("soft_cooldown_seconds", _api.SOFT_COOLDOWN))
-        cap = max(base, float(self.config.get("soft_cooldown_max_seconds", _api.SOFT_COOLDOWN_MAX)))
+        base = float(self.config.get("soft_cooldown_seconds", SOFT_COOLDOWN))
+        cap = max(base, float(self.config.get("soft_cooldown_max_seconds", SOFT_COOLDOWN_MAX)))
         delay = 0.0
         if base > 0.0:
             raw = min(cap, base * (2 ** (acct.rate_err_count - 1)))
@@ -969,15 +984,15 @@ class RaccoonPool(object):
         """
         now = time.time()
         risk_code = str(code or "") if ttl is None else ""
-        if risk_code not in _api.RISK_CONTROL_COOLDOWNS and ttl is None:
-            risk_code = _api._risk_control_code(message)
-        if risk_code in _api.RISK_CONTROL_COOLDOWNS:
-            base = _api.RISK_CONTROL_COOLDOWNS[risk_code]
+        if risk_code not in RISK_CONTROL_COOLDOWNS and ttl is None:
+            risk_code = _risk_control_code(message)
+        if risk_code in RISK_CONTROL_COOLDOWNS:
+            base = RISK_CONTROL_COOLDOWNS[risk_code]
             jitter = 0.0
         elif ttl is None:
-            base = float(self.config.get("restrict_ttl_seconds", _api.RESTRICT_TTL))
+            base = float(self.config.get("restrict_ttl_seconds", RESTRICT_TTL))
             jitter = max(0.0, float(self.config.get("restrict_jitter_seconds",
-                                                    _api.RESTRICT_JITTER)))
+                                                    RESTRICT_JITTER)))
         else:
             base = max(0.0, float(ttl))
             jitter = 0.0
@@ -986,34 +1001,34 @@ class RaccoonPool(object):
         if delay > 0.0:
             acct.restricted_until = max(acct.restricted_until, now + delay)
         self.save_state()
-        _api._alert_webhook(self.config, "restricted",
+        _alert_webhook(self.config, "restricted",
                        message or "账号级风控限制", uid=acct.uid)
         return delay
 
 
 def pool_for(accounts_dir, trigger_auto=True):
     key = os.path.abspath(str(accounts_dir or "."))
-    cfg = _api.load_config(accounts_dir)
-    with _api._POOLS_LOCK:
-        pool = _api._POOLS.get(key)
+    cfg = load_config(accounts_dir)
+    with _POOLS_LOCK:
+        pool = _POOLS.get(key)
         if pool is None:
-            pool = _api.RaccoonPool(accounts_dir, cfg)
-            _api._POOLS[key] = pool
+            pool = RaccoonPool(accounts_dir, cfg)
+            _POOLS[key] = pool
         else:
             pool.config = cfg
             for acct in pool.accounts:
                 acct.max_concurrent = cfg.get("max_concurrent", 5)
     if trigger_auto:
-        _api._maybe_auto_checkin(pool)
+        _maybe_auto_checkin(pool)
     return pool
 
 
 def invalidate_pool(accounts_dir=None):
-    with _api._POOLS_LOCK:
+    with _POOLS_LOCK:
         if accounts_dir is None:
-            _api._POOLS.clear()
+            _POOLS.clear()
         else:
-            _api._POOLS.pop(os.path.abspath(str(accounts_dir)), None)
+            _POOLS.pop(os.path.abspath(str(accounts_dir)), None)
 
 
 
@@ -1030,13 +1045,13 @@ _POOLS_LOCK = threading.Lock()
 
 # ---- 自「原分节」分节迁入 ----
 def _auth_headers(acct, config=None):
-    h = _api._client_headers(config)
+    h = _client_headers(config)
     h["Accept"] = "application/json"
-    token = acct.access_token() if isinstance(acct, _api.RaccoonAccount) else _api._strip_bearer(acct)
+    token = acct.access_token() if isinstance(acct, RaccoonAccount) else _strip_bearer(acct)
     if token:
         h["Authorization"] = "Bearer " + token
     # 控制面认证请求附带绑定的设备 ID；chat SDK 路径由 _client_chat_once 刻意剥离。
-    if isinstance(acct, _api.RaccoonAccount):
+    if isinstance(acct, RaccoonAccount):
         dev = str(acct.auth.get("client_device_id") or "").strip()
         if dev:
             h["X-Client-Device-ID"] = dev

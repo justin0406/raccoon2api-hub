@@ -97,7 +97,9 @@ from raccoon_http import (
     _session_dead_signal, _rejection_signal,
     _content_filter_signal, _context_limit_signal, _param_error_signal, _queue_unavailable,
     _classify_error, _classify_stream_text, _error_text, _error_code, _raise_classified,
-    _http, _json_http,
+    _http, _json_http, _open_upstream, _upstream_record_body,
+    upstream_timing_snapshot, reset_upstream_timing, upstream_pool_enabled,
+    upstream_pool_clear,
 )
 
 from raccoon_config import (
@@ -201,6 +203,8 @@ __all__ = [
     "SESSION_ID_TTL", "SESSION_ID_CAP", "open_chat", "is_image_model", "clamp_image_size",
     "image_cost_points", "generate_image", "edit_image", "fetch_balance", "fetch_income_bills",
     "fetch_recent_bills", "credit_detail", "checkin_account", "probe_daily_claim", "checkin",
+    "upstream_timing_snapshot", "reset_upstream_timing", "upstream_pool_enabled",
+    "upstream_pool_clear",
     "overview", "health", "invalidate_overview", "enable", "disable",
     "remove", "clear_cooldown", "set_note", "set_group", "set_weight",
     "set_reserve_credits", "set_disabled_models", "set_tasks_enabled", "test_account", "refresh_credits",

@@ -13,7 +13,12 @@ import secrets
 import threading
 import raccoon_settings
 
-from raccoon_base import _facade as _api
+from raccoon_base import (
+    DEFAULTS, MAX_TOKEN_LENGTH, _alert_kind, _has_valid_refresh_token,
+    _hourly_limit, _jwt_expiry_ms, _jwt_user_id, _norm_version,
+    _parse_ts_millis, _positive_float, _positive_int, _strip_bearer,
+    _truthy_flag, _facade as _api,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -71,53 +76,53 @@ def _clean_extra_fields(raw):
 def _normalize_config(raw, accounts_dir):
     if not isinstance(raw, dict):
         raw = {}
-    min_out = raw.get("min_output_tokens", _api.DEFAULTS["min_output_tokens"])
+    min_out = raw.get("min_output_tokens", DEFAULTS["min_output_tokens"])
     try:
         min_out_i = int(min_out)
     except (TypeError, ValueError):
-        min_out_i = _api.DEFAULTS["min_output_tokens"]
+        min_out_i = DEFAULTS["min_output_tokens"]
     if min_out_i > 131072:
         min_out_i = 131072
     if min_out_i < -1:
         min_out_i = -1
-    compact_min = raw.get("compact_min_max_tokens", _api.DEFAULTS["compact_min_max_tokens"])
+    compact_min = raw.get("compact_min_max_tokens", DEFAULTS["compact_min_max_tokens"])
     try:
         compact_min_i = int(compact_min)
     except (TypeError, ValueError):
-        compact_min_i = _api.DEFAULTS["compact_min_max_tokens"]
+        compact_min_i = DEFAULTS["compact_min_max_tokens"]
     if compact_min_i > 131072:
         compact_min_i = 131072
     if compact_min_i < 0:
         compact_min_i = 0
     return {
         "enabled": raw.get("enabled") is True,
-        "timeout_seconds": _api._positive_float(
-            raw.get("timeout_seconds"), _api.DEFAULTS["timeout_seconds"], 1.0, 600.0),
-        "stream_timeout_seconds": _api._positive_float(
+        "timeout_seconds": _positive_float(
+            raw.get("timeout_seconds"), DEFAULTS["timeout_seconds"], 1.0, 600.0),
+        "stream_timeout_seconds": _positive_float(
             raw.get("stream_timeout_seconds"),
-            _api.DEFAULTS["stream_timeout_seconds"], 1.0, 3600.0),
-        "body_timeout_seconds": _api._positive_float(
+            DEFAULTS["stream_timeout_seconds"], 1.0, 3600.0),
+        "body_timeout_seconds": _positive_float(
             raw.get("body_timeout_seconds"),
-            _api.DEFAULTS["body_timeout_seconds"], 0.0, 3600.0),
-        "stream_heartbeat_seconds": _api._positive_float(
+            DEFAULTS["body_timeout_seconds"], 0.0, 3600.0),
+        "stream_heartbeat_seconds": _positive_float(
             raw.get("stream_heartbeat_seconds"),
-            _api.DEFAULTS["stream_heartbeat_seconds"], 0.0, 300.0),
-        "image_timeout_seconds": _api._positive_float(
+            DEFAULTS["stream_heartbeat_seconds"], 0.0, 300.0),
+        "image_timeout_seconds": _positive_float(
             raw.get("image_timeout_seconds"),
-            _api.DEFAULTS["image_timeout_seconds"], 5.0, 1200.0),
-        "image_cost_points": _api._positive_float(
+            DEFAULTS["image_timeout_seconds"], 5.0, 1200.0),
+        "image_cost_points": _positive_float(
             raw.get("image_cost_points"),
-            _api.DEFAULTS["image_cost_points"], 0.0, 100000.0),
-        "models_ttl_seconds": _api._positive_float(
+            DEFAULTS["image_cost_points"], 0.0, 100000.0),
+        "models_ttl_seconds": _positive_float(
             raw.get("models_ttl_seconds"),
-            _api.DEFAULTS["models_ttl_seconds"], 60.0, 86400.0),
-        "max_concurrent": _api._positive_int(
-            raw.get("max_concurrent"), _api.DEFAULTS["max_concurrent"], 1, 10),
-        "hourly_limit": _api._hourly_limit(raw.get("hourly_limit")),
-        "busy_wait_seconds": _api._positive_float(
+            DEFAULTS["models_ttl_seconds"], 60.0, 86400.0),
+        "max_concurrent": _positive_int(
+            raw.get("max_concurrent"), DEFAULTS["max_concurrent"], 1, 10),
+        "hourly_limit": _hourly_limit(raw.get("hourly_limit")),
+        "busy_wait_seconds": _positive_float(
             raw.get("busy_wait_seconds"),
-            _api.DEFAULTS["busy_wait_seconds"], 0.0, 120.0),
-        "client_version": _api._norm_version(raw.get("client_version")),
+            DEFAULTS["busy_wait_seconds"], 0.0, 120.0),
+        "client_version": _norm_version(raw.get("client_version")),
         "min_output_tokens": min_out_i,
         "compact_min_max_tokens": compact_min_i,
         "compact_hallucination_guard":
@@ -125,55 +130,55 @@ def _normalize_config(raw, accounts_dir):
         "strip_temperature": raw.get("strip_temperature", True) is not False,
         "include_upstream_hidden": raw.get("include_upstream_hidden", True) is not False,
         "images_enabled": raw.get("images_enabled", True) is not False,
-        "credits_auto_claim": _api._truthy_flag(raw.get("credits_auto_claim", True)),
+        "credits_auto_claim": _truthy_flag(raw.get("credits_auto_claim", True)),
         "callback_base": str(raw.get("callback_base") or "").strip()[:300],
-        "client_dirs": _api._clean_dirs(raw.get("client_dirs")),
-        "soft_cooldown_seconds": _api._positive_float(
+        "client_dirs": _clean_dirs(raw.get("client_dirs")),
+        "soft_cooldown_seconds": _positive_float(
             raw.get("soft_cooldown_seconds"),
-            _api.DEFAULTS["soft_cooldown_seconds"], 0.0, 3600.0),
-        "soft_cooldown_max_seconds": _api._positive_float(
+            DEFAULTS["soft_cooldown_seconds"], 0.0, 3600.0),
+        "soft_cooldown_max_seconds": _positive_float(
             raw.get("soft_cooldown_max_seconds"),
-            _api.DEFAULTS["soft_cooldown_max_seconds"], 0.0, 86400.0),
-        "err_cooldown_seconds": _api._positive_float(
+            DEFAULTS["soft_cooldown_max_seconds"], 0.0, 86400.0),
+        "err_cooldown_seconds": _positive_float(
             raw.get("err_cooldown_seconds"),
-            _api.DEFAULTS["err_cooldown_seconds"], 0.0, 86400.0),
-        "err_threshold": _api._positive_int(
-            raw.get("err_threshold"), _api.DEFAULTS["err_threshold"], 1, 100),
-        "credit_cooldown_seconds": _api._positive_float(
+            DEFAULTS["err_cooldown_seconds"], 0.0, 86400.0),
+        "err_threshold": _positive_int(
+            raw.get("err_threshold"), DEFAULTS["err_threshold"], 1, 100),
+        "credit_cooldown_seconds": _positive_float(
             raw.get("credit_cooldown_seconds"),
-            _api.DEFAULTS["credit_cooldown_seconds"], 0.0, 86400.0),
-        "auth_cooldown_seconds": _api._positive_float(
+            DEFAULTS["credit_cooldown_seconds"], 0.0, 86400.0),
+        "auth_cooldown_seconds": _positive_float(
             raw.get("auth_cooldown_seconds"),
-            _api.DEFAULTS["auth_cooldown_seconds"], 0.0, 3600.0),
-        "auth_cooldown_max_seconds": _api._positive_float(
+            DEFAULTS["auth_cooldown_seconds"], 0.0, 3600.0),
+        "auth_cooldown_max_seconds": _positive_float(
             raw.get("auth_cooldown_max_seconds"),
-            _api.DEFAULTS["auth_cooldown_max_seconds"], 0.0, 86400.0),
-        "refresh_skew_seconds": _api._positive_float(
+            DEFAULTS["auth_cooldown_max_seconds"], 0.0, 86400.0),
+        "refresh_skew_seconds": _positive_float(
             raw.get("refresh_skew_seconds"),
-            _api.DEFAULTS["refresh_skew_seconds"], 60.0, 172800.0),
+            DEFAULTS["refresh_skew_seconds"], 60.0, 172800.0),
         "strict_models": raw.get("strict_models", True) is not False,
-        "model_aliases": _api._clean_aliases(raw.get("model_aliases")),
+        "model_aliases": _clean_aliases(raw.get("model_aliases")),
         "loop_guard": raw.get("loop_guard", True) is not False,
         "reasoning_escalation": raw.get("reasoning_escalation", True) is not False,
         "refresh_desktop_imports": raw.get("refresh_desktop_imports", False) is True,
-        "chat_extra_fields": _api._clean_extra_fields(raw.get("chat_extra_fields")),
-        "restrict_ttl_seconds": _api._positive_float(
-            raw.get("restrict_ttl_seconds"), _api.DEFAULTS["restrict_ttl_seconds"],
+        "chat_extra_fields": _clean_extra_fields(raw.get("chat_extra_fields")),
+        "restrict_ttl_seconds": _positive_float(
+            raw.get("restrict_ttl_seconds"), DEFAULTS["restrict_ttl_seconds"],
             0.0, 86400.0),
-        "restrict_jitter_seconds": _api._positive_float(
-            raw.get("restrict_jitter_seconds"), _api.DEFAULTS["restrict_jitter_seconds"],
+        "restrict_jitter_seconds": _positive_float(
+            raw.get("restrict_jitter_seconds"), DEFAULTS["restrict_jitter_seconds"],
             0.0, 3600.0),
-        "image_limiter_retries": _api._positive_int(
-            raw.get("image_limiter_retries"), _api.DEFAULTS["image_limiter_retries"], 0, 10),
-        "image_limiter_wait_seconds": _api._positive_float(
+        "image_limiter_retries": _positive_int(
+            raw.get("image_limiter_retries"), DEFAULTS["image_limiter_retries"], 0, 10),
+        "image_limiter_wait_seconds": _positive_float(
             raw.get("image_limiter_wait_seconds"),
-            _api.DEFAULTS["image_limiter_wait_seconds"], 0.0, 30.0),
-        "image_timeout_retries": _api._positive_int(
-            raw.get("image_timeout_retries"), _api.DEFAULTS["image_timeout_retries"], 0, 5),
+            DEFAULTS["image_limiter_wait_seconds"], 0.0, 30.0),
+        "image_timeout_retries": _positive_int(
+            raw.get("image_timeout_retries"), DEFAULTS["image_timeout_retries"], 0, 5),
         "alert_webhook_url": str(raw.get("alert_webhook_url") or "").strip()[:500],
-        "alert_webhook_kind": _api._alert_kind(raw.get("alert_webhook_kind")),
-        "alert_dedup_seconds": _api._positive_float(
-            raw.get("alert_dedup_seconds"), _api.DEFAULTS["alert_dedup_seconds"],
+        "alert_webhook_kind": _alert_kind(raw.get("alert_webhook_kind")),
+        "alert_dedup_seconds": _positive_float(
+            raw.get("alert_dedup_seconds"), DEFAULTS["alert_dedup_seconds"],
             0.0, 86400.0),
         "accounts_dir": accounts_dir,
     }
@@ -181,27 +186,27 @@ def _normalize_config(raw, accounts_dir):
 
 def load_config(accounts_dir):
     raw = raccoon_settings.load(accounts_dir).get("raccoon")
-    return _api._normalize_config(raw, accounts_dir)
+    return _normalize_config(raw, accounts_dir)
 
 
 def save_config(accounts_dir, patch):
     if not isinstance(patch, dict):
         raise ValueError("raccoon settings must be an object")
-    with _api._LOCK:
-        current = _api.load_config(accounts_dir)
+    with _LOCK:
+        current = load_config(accounts_dir)
         merged = dict(current)
-        for key in _api.DEFAULTS:
+        for key in DEFAULTS:
             if key in patch:
                 merged[key] = patch[key]
-        cleaned = _api._normalize_config(merged, accounts_dir)
+        cleaned = _normalize_config(merged, accounts_dir)
         data = raccoon_settings.load(accounts_dir)
-        data["raccoon"] = {k: cleaned[k] for k in _api.DEFAULTS}
+        data["raccoon"] = {k: cleaned[k] for k in DEFAULTS}
         raccoon_settings.save(accounts_dir, data)
-        return _api.load_config(accounts_dir)
+        return load_config(accounts_dir)
 
 
 def configured(accounts_dir):
-    return _api.load_config(accounts_dir)["enabled"]
+    return load_config(accounts_dir)["enabled"]
 
 
 def configured_config(config):
@@ -209,7 +214,7 @@ def configured_config(config):
 
 
 def masked_config(accounts_dir):
-    cfg = _api.load_config(accounts_dir)
+    cfg = load_config(accounts_dir)
     pool = _api.pool_for(accounts_dir, trigger_auto=False)
     out = {k: v for k, v in cfg.items() if k != "accounts_dir"}
     out["configured"] = bool(cfg["enabled"])
@@ -252,7 +257,7 @@ def _atomic_write(path, payload):
         except OSError:
             pass
         raise
-    _api._fsync_dir(folder)
+    _fsync_dir(folder)
 
 
 def _fsync_dir(folder):
@@ -292,25 +297,25 @@ def _pick_first_text(payload, keys):
 def _sanitize_auth_doc(data):
     if not isinstance(data, dict):
         return None
-    access = _api._strip_bearer(_api._pick_first_text(
+    access = _strip_bearer(_pick_first_text(
         data, ("access_token", "accessToken", "token", "auth_token", "accessTokenValue")))
-    refresh = _api._strip_bearer(_api._pick_first_text(
+    refresh = _strip_bearer(_pick_first_text(
         data, ("refresh_token", "refreshToken", "refresh")))
     if not access and not refresh:
         return None
-    if len(access) > _api.MAX_TOKEN_LENGTH or len(refresh) > _api.MAX_TOKEN_LENGTH:
+    if len(access) > MAX_TOKEN_LENGTH or len(refresh) > MAX_TOKEN_LENGTH:
         return None
-    if not _api._has_valid_refresh_token(access, refresh):
+    if not _has_valid_refresh_token(access, refresh):
         refresh = ""
-    uid = _api._pick_first_text(data, ("uid", "user_id", "userId", "id"))
+    uid = _pick_first_text(data, ("uid", "user_id", "userId", "id"))
     if not uid and access:
-        uid = _api._jwt_user_id(access)
+        uid = _jwt_user_id(access)
     if not uid:
         return None
-    nickname = _api._pick_first_text(data, ("nickname", "name", "office_org_name")) or uid
-    expires_at = _api._parse_ts_millis(data.get("expires_at") or data.get("expiresAt"))
+    nickname = _pick_first_text(data, ("nickname", "name", "office_org_name")) or uid
+    expires_at = _parse_ts_millis(data.get("expires_at") or data.get("expiresAt"))
     if not expires_at and access:
-        expires_at = _api._jwt_expiry_ms(access)
+        expires_at = _jwt_expiry_ms(access)
     doc = dict(data)
     doc["uid"] = uid
     doc["nickname"] = nickname
@@ -327,7 +332,7 @@ def _sanitize_auth_doc(data):
 
 
 def load_auths(accounts_dir):
-    folder = _api.accounts_path(accounts_dir)
+    folder = accounts_path(accounts_dir)
     out = []
     try:
         names = sorted(os.listdir(folder))
@@ -343,7 +348,7 @@ def load_auths(accounts_dir):
                 raw = json.load(fh)
         except Exception:
             continue
-        doc = _api._sanitize_auth_doc(raw)
+        doc = _sanitize_auth_doc(raw)
         if not doc:
             continue
         doc["_path"] = path
@@ -356,11 +361,11 @@ def load_auths(accounts_dir):
 
 
 def save_auth(accounts_dir, auth):
-    doc = _api._sanitize_auth_doc(auth)
+    doc = _sanitize_auth_doc(auth)
     if doc is None:
         doc = dict(auth)
     uid = doc.get("uid") or "unknown"
-    target = os.path.join(_api.accounts_path(accounts_dir), _api._safe_uid_filename(uid))
+    target = os.path.join(accounts_path(accounts_dir), _safe_uid_filename(uid))
     old_path = auth.get("_path")
     doc.pop("_path", None)
     _api._atomic_write(target, doc)
@@ -375,7 +380,7 @@ def save_auth(accounts_dir, auth):
 
 def delete_auth(accounts_dir, uid, path=None):
     removed = False
-    for candidate in (path, os.path.join(_api.accounts_path(accounts_dir), _api._safe_uid_filename(uid))):
+    for candidate in (path, os.path.join(accounts_path(accounts_dir), _safe_uid_filename(uid))):
         if not candidate:
             continue
         try:

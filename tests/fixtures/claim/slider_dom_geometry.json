@@ -1,0 +1,133 @@
+{
+  "scenarios": {
+    "wrapper_layout": {
+      "viewport": {
+        "width": 1366,
+        "height": 900
+      },
+      "geom": {
+        "visible": true,
+        "slider": {
+          "x": 100,
+          "y": 400,
+          "w": 44,
+          "h": 44,
+          "right": 144,
+          "bottom": 444
+        },
+        "wrapper": {
+          "x": 80,
+          "y": 390,
+          "w": 368,
+          "h": 64,
+          "right": 448,
+          "bottom": 454
+        },
+        "track": null,
+        "body": null,
+        "refreshVisible": false
+      },
+      "expect": {
+        "basis": "wrapper"
+      }
+    },
+    "track_layout": {
+      "viewport": {
+        "width": 1366,
+        "height": 900
+      },
+      "geom": {
+        "visible": true,
+        "slider": {
+          "x": 100,
+          "y": 400,
+          "w": 44,
+          "h": 44,
+          "right": 144,
+          "bottom": 444
+        },
+        "wrapper": null,
+        "track": {
+          "x": 80,
+          "y": 400,
+          "w": 320,
+          "h": 44,
+          "right": 400,
+          "bottom": 444
+        },
+        "body": null,
+        "refreshVisible": true
+      },
+      "expect": {
+        "basis": "track"
+      }
+    },
+    "slider_only": {
+      "viewport": {
+        "width": 1366,
+        "height": 900
+      },
+      "geom": {
+        "visible": true,
+        "slider": {
+          "x": 100,
+          "y": 400,
+          "w": 44,
+          "h": 44,
+          "right": 144,
+          "bottom": 444
+        },
+        "wrapper": null,
+        "track": null,
+        "body": null,
+        "refreshVisible": false
+      },
+      "expect": {
+        "basis": "slider"
+      }
+    },
+    "hidden": {
+      "viewport": {
+        "width": 1366,
+        "height": 900
+      },
+      "geom": {
+        "visible": false
+      },
+      "expect": {
+        "skipped": true
+      }
+    },
+    "small_viewport_clamp": {
+      "viewport": {
+        "width": 320,
+        "height": 600
+      },
+      "geom": {
+        "visible": true,
+        "slider": {
+          "x": 250,
+          "y": 300,
+          "w": 40,
+          "h": 40,
+          "right": 290,
+          "bottom": 340
+        },
+        "wrapper": {
+          "x": 200,
+          "y": 290,
+          "w": 300,
+          "h": 60,
+          "right": 500,
+          "bottom": 350
+        },
+        "track": null,
+        "body": null,
+        "refreshVisible": false
+      },
+      "expect": {
+        "basis": "wrapper"
+      }
+    }
+  }
+}

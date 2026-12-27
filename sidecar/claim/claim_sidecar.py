@@ -180,27 +180,62 @@ def _api_get(doc, path, timeout=15):
         return {"http": 0, "json": None, "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
 
 
-def probe_account(doc, today):
-    """Read-only probe: setting_info + today's income bills."""
-    out = {"status": "", "enabled": False, "points": None, "available_points": None,
-           "bill_points_today": 0, "http": 0, "error": None}
-    res = _api_get(doc, "/api/web/office/v3/setting_info")
-    out["http"] = res.get("http")
-    out["error"] = res.get("error")
-    payload = res.get("json") or {}
+def _setting_claim_fields(res):
+    """从 setting_info 响应提取领取状态字段（纯函数，便于录制回放）。"""
+    res = res if isinstance(res, dict) else {}
+    payload = res.get("json") if isinstance(res.get("json"), dict) else {}
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     claim = data.get("daily_point_claim") if isinstance(data.get("daily_point_claim"), dict) else {}
-    out["enabled"] = claim.get("enabled") is True
-    out["status"] = str(claim.get("status") or "")
-    out["points"] = claim.get("points")
-    out["available_points"] = data.get("available_points")
-    bills = _api_get(doc, INCOME_BILLS_PATH)
-    if bills.get("http") == 200:
-        bj = bills.get("json") or {}
-        bdata = bj.get("data") if isinstance(bj.get("data"), dict) else {}
-        items = bdata.get("items") if isinstance(bdata.get("items"), list) else []
-        out["bill_points_today"] = _grant_total(items, today)
+    return {
+        "http": res.get("http"),
+        "error": res.get("error"),
+        "enabled": claim.get("enabled") is True,
+        "status": str(claim.get("status") or ""),
+        "points": claim.get("points"),
+        "available_points": data.get("available_points"),
+    }
+
+
+def _bills_grant_points_today(res, today):
+    """从收入流水响应求当日 daily_grant 合计；非 200 / 畸形结构按 0。"""
+    res = res if isinstance(res, dict) else {}
+    if res.get("http") != 200:
+        return 0
+    payload = res.get("json") if isinstance(res.get("json"), dict) else {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    items = data.get("items") if isinstance(data.get("items"), list) else []
+    return _grant_total(items, today)
+
+
+def probe_from_responses(setting_res, bills_res, today):
+    """把录播/实测的 setting_info 与 bills 响应合成账号探测结果。"""
+    out = {"status": "", "enabled": False, "points": None, "available_points": None,
+           "bill_points_today": 0, "http": 0, "error": None}
+    out.update(_setting_claim_fields(setting_res))
+    out["bill_points_today"] = _bills_grant_points_today(bills_res, today)
     return out
+
+
+def classify_probe(pre):
+    """按探测结果判定账号当日处置：done / inactive / claimable。
+
+    判定顺序与 run_batch 一致：账单已入账或 setting_info 已 claimed 才算 done；
+    未启用或状态不是 claimable 算 inactive；其余 claimable 进入领取流程。
+    """
+    pre = pre if isinstance(pre, dict) else {}
+    if pre.get("bill_points_today", 0) > 0 or pre.get("status") == "claimed":
+        credit = pre.get("bill_points_today") or pre.get("points") or 0
+        return "done", credit, "今日已领取（账单或 setting_info）"
+    if not pre.get("enabled") or pre.get("status") != "claimable":
+        return "inactive", 0, "not claimable (%s)" % (pre.get("status") or "unknown")
+    return "claimable", 0, ""
+
+
+def probe_account(doc, today):
+    """Read-only probe: setting_info + today's income bills."""
+    setting_res = _api_get(doc, "/api/web/office/v3/setting_info")
+    bills_res = _api_get(doc, INCOME_BILLS_PATH)
+    return probe_from_responses(setting_res, bills_res, today)
 
 
 def load_gateway_account_state(accounts_dir=None):
@@ -637,16 +672,15 @@ class Sidecar:
                 rec["before"] = {k: pre.get(k) for k in
                                  ("http", "status", "enabled", "points", "available_points",
                                   "bill_points_today", "error")}
-                if pre.get("bill_points_today", 0) > 0 or pre.get("status") == "claimed":
-                    rec.update(outcome="done", ok=True,
-                               credit=pre.get("bill_points_today") or pre.get("points") or 0,
-                               message="今日已领取（账单或 setting_info）")
+                verdict, credit, verdict_msg = classify_probe(pre)
+                if verdict == "done":
+                    rec.update(outcome="done", ok=True, credit=credit,
+                               message=verdict_msg)
                     rec["_state_outcome"] = "done"
                     self._record(day, uid, rec)
                     continue
-                if not pre.get("enabled") or pre.get("status") != "claimable":
-                    rec.update(outcome="inactive",
-                               message="not claimable (%s)" % (pre.get("status") or "unknown"))
+                if verdict == "inactive":
+                    rec.update(outcome="inactive", message=verdict_msg)
                     rec["_state_outcome"] = "inactive"
                     self._record(day, uid, rec)
                     continue

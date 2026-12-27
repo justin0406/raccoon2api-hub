@@ -10,7 +10,13 @@ import os
 import threading
 import time
 
-from raccoon_base import _facade as _api
+from raccoon_errors import RaccoonError, RaccoonServerError
+from raccoon_base import (
+    CATALOG_TTL, DEFAULTS, DEFAULT_MODEL, EP_CATALOG, IMAGE_MODEL_ID,
+    _RACCOON_LEVEL_TO_EFFORT, _facade as _api,
+)
+from raccoon_config import _pick_first_text, accounts_path
+from raccoon_pool import _POOLS, _POOLS_LOCK, _auth_headers
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +58,7 @@ def _raccoon_thinking_capability(params):
         if raw_level and raw_level not in seen_raw:
             seen_raw.add(raw_level)
             raw_levels.append(raw_level)
-        effort = _api._RACCOON_LEVEL_TO_EFFORT.get(raw_level)
+        effort = _RACCOON_LEVEL_TO_EFFORT.get(raw_level)
         if effort and effort not in efforts:
             efforts.append(effort)
     if not supported and not efforts:
@@ -65,7 +71,7 @@ def _raccoon_thinking_capability(params):
             and str(item.get("value") or "").strip().lower() == "off"
             for item in levels or ()
         )
-    default_effort = _api._RACCOON_LEVEL_TO_EFFORT.get(
+    default_effort = _RACCOON_LEVEL_TO_EFFORT.get(
         str(raw.get("default_level") or "").strip().lower()) if supported else None
     return {"efforts": efforts, "can_disable": can_disable,
             "default_effort": default_effort, "raw_levels": raw_levels}
@@ -102,11 +108,11 @@ def _provider_catalog_doc(models):
 def _save_provider_catalog(accounts_dir, models):
     if not accounts_dir:
         return
-    doc = _api._provider_catalog_doc(models)
+    doc = _provider_catalog_doc(models)
     if not doc["metadata"]:
         return
     try:
-        _api._atomic_write(os.path.join(_api.accounts_path(accounts_dir), "provider-catalog.json"), doc)
+        _api._atomic_write(os.path.join(accounts_path(accounts_dir), "provider-catalog.json"), doc)
     except (OSError, TypeError, ValueError):
         pass
 
@@ -114,11 +120,11 @@ def _save_provider_catalog(accounts_dir, models):
 def _normalize_catalog_entry(entry, category="", default_id=""):
     if not isinstance(entry, dict):
         return None
-    mid = _api._pick_first_text(entry, ("name", "model_name", "id"))
+    mid = _pick_first_text(entry, ("name", "model_name", "id"))
     if not mid:
         return None
-    name = _api._pick_first_text(entry, ("display_name", "displayName", "title", "description")) or mid
-    desc = _api._pick_first_text(entry, ("display_description", "displayDescription"))
+    name = _pick_first_text(entry, ("display_name", "displayName", "title", "description")) or mid
+    desc = _pick_first_text(entry, ("display_description", "displayDescription"))
     if desc == name:
         desc = ""
     is_default = bool(default_id and mid.lower() == str(default_id).strip().lower())
@@ -126,26 +132,26 @@ def _normalize_catalog_entry(entry, category="", default_id=""):
 
     def pick_num(*keys):
         for k in keys:
-            v = _api._as_int(entry.get(k))
+            v = _as_int(entry.get(k))
             if v:
                 return v
             if params:
-                v = _api._as_int(params.get(k))
+                v = _as_int(params.get(k))
                 if v:
                     return v
         return 0
 
     tags = [str(t).strip().lower() for t in (entry.get("tags") or []) if isinstance(t, str)]
     visible = entry.get("visible", True) is not False
-    thinking = _api._raccoon_thinking_capability(params)
+    thinking = _raccoon_thinking_capability(params)
     credits = ""
-    mult = _api._as_float(entry.get("billing_multiplier"))
+    mult = _as_float(entry.get("billing_multiplier"))
     if mult is not None and mult > 0:
         credits = "x%g" % mult
     b_status = str(entry.get("billing_status") or "").strip()
     free_note = str(entry.get("billing_status_note") or "").strip()
     base_credits = ""
-    eff = _api._as_float(entry.get("billing_effective_multiplier"))
+    eff = _as_float(entry.get("billing_effective_multiplier"))
     if b_status == "limited_free" or (eff is not None and eff == 0):
         base_credits = credits
         credits = "x0"
@@ -153,7 +159,7 @@ def _normalize_catalog_entry(entry, category="", default_id=""):
         if not free_note:
             for d in (entry.get("billing_discounts") or []):
                 if isinstance(d, dict) and d.get("active", True) is not False:
-                    n = _api._pick_first_text(d, ("name", "note", "title"))
+                    n = _pick_first_text(d, ("name", "note", "title"))
                     if n:
                         free_note = n
                         break
@@ -187,16 +193,16 @@ def _parse_catalog(data):
     for cat in (data.get("categories") or []):
         if not isinstance(cat, dict):
             continue
-        cat_name = _api._pick_first_text(cat, ("type", "name", "title"))
-        cat_default = _api._pick_first_text(cat, ("default_model", "defaultModel"))
+        cat_name = _pick_first_text(cat, ("type", "name", "title"))
+        cat_default = _pick_first_text(cat, ("default_model", "defaultModel"))
         for entry in (cat.get("models") or []):
-            norm = _api._normalize_catalog_entry(entry, category=cat_name, default_id=cat_default)
+            norm = _normalize_catalog_entry(entry, category=cat_name, default_id=cat_default)
             if norm and norm["id"].lower() not in seen:
                 seen.add(norm["id"].lower())
                 out.append(norm)
     if not out:
         for entry in (data.get("models") or []):
-            norm = _api._normalize_catalog_entry(entry)
+            norm = _normalize_catalog_entry(entry)
             if norm and norm["id"].lower() not in seen:
                 seen.add(norm["id"].lower())
                 out.append(norm)
@@ -204,19 +210,19 @@ def _parse_catalog(data):
 
 
 def fetch_models(acct, cfg=None, timeout=20.0):
-    cfg = cfg or getattr(acct.pool, "config", _api.DEFAULTS)
-    headers = _api._auth_headers(acct, cfg)
-    data = _api._json_http("GET", _api.LLM_BASE + _api.EP_CATALOG, headers=headers,
+    cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
+    headers = _auth_headers(acct, cfg)
+    data = _api._json_http("GET", _api.LLM_BASE + EP_CATALOG, headers=headers,
                       timeout=float(timeout), proxy=getattr(acct, "proxy", ""), unwrap=True)
-    models = _api._parse_catalog(data)
+    models = _parse_catalog(data)
     if not models:
-        raise _api.RaccoonServerError("小浣熊模型目录为空", status=502)
+        raise RaccoonServerError("小浣熊模型目录为空", status=502)
     with acct._models_lock:
         acct.models = models
         acct.models_fetched_at = time.time()
         accounts_dir = ((cfg.get("accounts_dir") if isinstance(cfg, dict) else "")
                         or getattr(getattr(acct, "pool", None), "accounts_dir", ""))
-        _api._save_provider_catalog(accounts_dir, models)
+        _save_provider_catalog(accounts_dir, models)
     pool = getattr(acct, "pool", None)
     if pool is not None:
         pool.version = getattr(pool, "version", 0) + 1
@@ -224,15 +230,15 @@ def fetch_models(acct, cfg=None, timeout=20.0):
 
 
 def ensure_models(acct, cfg=None, force=False, timeout=15.0):
-    cfg = cfg or getattr(acct.pool, "config", _api.DEFAULTS)
-    ttl = float(cfg.get("models_ttl_seconds", _api.CATALOG_TTL))
+    cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
+    ttl = float(cfg.get("models_ttl_seconds", CATALOG_TTL))
     now = time.time()
     if not force and acct.models and (now - acct.models_fetched_at) < ttl:
         return acct.models
     with acct._models_lock:
         if not force and acct.models and (now - acct.models_fetched_at) < ttl:
             return acct.models
-        return _api.fetch_models(acct, cfg, timeout=timeout)
+        return fetch_models(acct, cfg, timeout=timeout)
 
 
 def _format_model_entry(item, now):
@@ -325,11 +331,11 @@ def model_entries(config):
             continue
         try:
             _api._ensure_token(acct, config)
-        except _api.RaccoonError:
+        except RaccoonError:
             pass
         try:
             models = _api.ensure_models(acct, config, timeout=10.0)
-        except _api.RaccoonError:
+        except RaccoonError:
             models = acct.models or []
         for item in models:
             mid = str(item.get("id") or "").lower()
@@ -340,7 +346,7 @@ def model_entries(config):
         # 目录取不到时的兜底条目：180000/80000 是客户端内置档位，不是上游目录值，
         # 打上 fallback 标记，避免客户端把它当成实测能力。
         merged = [{
-            "id": _api.DEFAULT_MODEL,
+            "id": DEFAULT_MODEL,
             "name": "Raccoon Chat",
             "context_window": 180000,
             "max_tokens": 80000,
@@ -354,9 +360,9 @@ def model_entries(config):
         filtered = [m for m in merged if m.get("visible", True)]
         if filtered:
             merged = filtered
-    if config.get("images_enabled", True) and _api.IMAGE_MODEL_ID not in seen:
+    if config.get("images_enabled", True) and IMAGE_MODEL_ID not in seen:
         merged.append({
-            "id": _api.IMAGE_MODEL_ID,
+            "id": IMAGE_MODEL_ID,
             "name": "Raccoon Image Gen",
             "is_image": True,
             "vision": False,
@@ -365,7 +371,7 @@ def model_entries(config):
             "category": "image",
         })
     now = int(time.time())
-    return [_api._format_model_entry(item, now) for item in merged]
+    return [_format_model_entry(item, now) for item in merged]
 
 
 def catalog_id_set(config):
@@ -407,8 +413,8 @@ def models_meta(config):
 
 
 def invalidate_models():
-    with _api._POOLS_LOCK:
-        pools = list(_api._POOLS.values())
+    with _POOLS_LOCK:
+        pools = list(_POOLS.values())
     for pool in pools:
         for acct in pool.accounts:
             acct.models = []
@@ -424,10 +430,10 @@ def refresh_models(config):
         try:
             _api._ensure_token(acct, config)
             _api.ensure_models(acct, config, force=True, timeout=15.0)
-        except _api.RaccoonError:
+        except RaccoonError:
             pass
-    entries = _api.model_entries(config)
-    return {"ok": True, "models": len(entries), "catalog": _api.models_meta(config)}
+    entries = model_entries(config)
+    return {"ok": True, "models": len(entries), "catalog": models_meta(config)}
 
 
 

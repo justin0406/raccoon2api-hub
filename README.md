@@ -48,7 +48,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 
 ### 管理面
 
-`GET /`（面板）、`POST /admin/login` `/admin/logout`、`GET /admin/state` `/admin/accounts` `/admin/desktop/scan` `/admin/usage`、
+`GET /`（面板）、`POST /admin/login` `/admin/logout`、`GET /admin/state`（含 `upstream_http` 上游 DNS/connect/TLS/TTFB/正文打点与连接池统计） `/admin/accounts` `/admin/desktop/scan` `/admin/usage`、
 `POST /admin/settings` `/admin/test` `/admin/keepalive` `/admin/credits/refresh` `/admin/models/refresh` `/admin/desktop/import`、
 `POST /admin/accounts/{import,oauth/start,oauth/poll,oauth/callback,enable,disable,delete,test,note,tasks,credits,checkin,set-all,proxy,clear-cooldown,bind-device,group,weight,reserve-credits,disabled-models,claim-ticket}`、
 `GET /auth/callback`（OAuth 浏览器环回）、`GET /health`。
@@ -72,6 +72,9 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | `RACCOON_MAX_HANDLERS` | 96 | 同时在处理的连接上限（超限直接 503 + Connection: close，防慢连接堆线程） |
 | `RACCOON_PUBLIC_ORIGIN` | 空 | Stay 用户脚本里 `GATEWAY` 的固定来源（如 `https://raccoon.example.com`）；设置后不信任请求 Host/X-Forwarded-Proto |
 | `RACCOON_CHAT_DEADLINE_SECONDS` | 360 | 单个对话请求的总墙钟预算（建连/首帧 + 换号/退避 + 读完流式正文）；到点以 `RaccoonTimeout`(504) 收尾，默认 360 > `body_timeout_seconds` 默认 300 使正文超时重开可达，长思考流可调大 |
+| `RACCOON_UPSTREAM_POOL` | `1` | 上游 keep-alive 连接池开关（`0`/`false`/`no`/`off` 回退逐请求新建连接）；按 `(proxy, scheme, host, port)` 复用，SSE 与 `Connection: close` 响应读完即弃；直连、SOCKS5、HTTP 代理均支持 |
+| `RACCOON_UPSTREAM_POOL_IDLE_SECONDS` | `60` | 池内空闲连接回收秒数（最小 1）；过期/被对端关闭的连接在下次借用前丢弃重建 |
+| `RACCOON_UPSTREAM_POOL_MAX_IDLE` | `4` | 每个 `(proxy, scheme, host, port)` 键最多保留的空闲连接数 |
 | `RACCOON_KEEPALIVE_INTERVAL` | 1800s | 保活续期间隔（必须 ≤ `refresh_skew_seconds`） |
 | `RACCOON_CREDITS_INTERVAL` | 3600s | 积分刷新间隔 |
 | `RACCOON_CHECKIN_INTERVAL` | 21600s | 签到兜底间隔（仅 `credits_auto_claim=true` 时生效） |
@@ -143,7 +146,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 全量（432 个用例）
+python3 tests/run_all.py        # 全量（445 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```
@@ -175,6 +178,7 @@ raccoon_sanitize.py   客户端身份/计费指纹清洗
 raccoon_media.py      图片输入解析与改图 multipart
 raccoon_anthropic.py  Anthropic Messages ⇄ OpenAI 纯翻译层
 raccoon_loopguard.py  思考复读守卫
+raccoon_sse.py        SSE Frame 统一解析模型
 raccoon_scheduler.py  保活 / 积分 / 签到定时任务
 panel.html            管理面板（单文件、零外链）
 tests/                测试套件与假上游
