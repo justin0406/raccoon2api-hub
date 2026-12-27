@@ -964,19 +964,23 @@ def _conversation_session_id(uid, body):
     官方桌面端（niyou #171 / 601d870）的 chat 指纹要求这一形状；账号轮询/
     会话亲和仍由 session_key 与 pool.bind_session 单独决定，不绑死同一账号。
 
-    key 只留 uid + 首条 user 消息的 SHA-256 前 32 位：首条消息带 base64 图片
-    （上限 16MB）或大 system prompt 时，完整 JSON 当 key 会让 256 条映射常驻
-    数百 MB，把 407MB 的机器直接撑爆。value 形状不变（仍是 sess-0-<8hex>）。
+    key 只留 uid + 首条 user 消息的轻量指纹（SHA-256 前 32 位）：摘要逐块 update，
+    文本全文参与、图片块只取长度与首尾各 64 字符，不再对整条消息 json.dumps
+    （含 MB 级 base64 图片时省下几十 ms 与几十 MB 临时串）；value 形状不变。
     """
-    first_user = None
+    digest = hashlib.sha256()
+    found = False
     try:
         for message in (body or {}).get("messages") or []:
             if isinstance(message, dict) and message.get("role") == "user":
-                first_user = json.dumps(message, ensure_ascii=False, sort_keys=True)
+                _api._update_message_digest(digest, "user", message.get("content"))
+                found = True
                 break
     except Exception:
-        first_user = None
-    key = "%s|%s" % (uid, hashlib.sha256((first_user or "default").encode()).hexdigest()[:32])
+        found = False
+    if not found:
+        digest = hashlib.sha256(b"default")
+    key = "%s|%s" % (uid, digest.hexdigest()[:32])
     now = time.time()
     with _api._SESSION_IDS_LOCK:
         entry = _api._SESSION_IDS.get(key)

@@ -83,6 +83,7 @@ from raccoon_base import (
     _positive_float, _truthy_flag, _positive_int, _hourly_limit,
     _alert_kind, _ALERT_LOCK, _ALERT_SENT, _alert_webhook,
     _beijing_today, _beijing_hour, _beijing_iso, _strip_bearer, _const_eq,
+    _update_message_digest,
     _b64url_decode, _jwt_payload, _normalize_millis, _parse_ts_millis,
     _parse_iso_seconds, _jwt_expiry_ms, _jwt_user_id, _is_iam_token,
     _has_valid_refresh_token, _fmt_duration, _mask_token, _norm_version,

@@ -408,6 +408,50 @@ def _const_eq(a, b):
         return False
 
 
+def _update_message_digest(hasher, role, content):
+    """把一条消息的角色/内容轻量喂给 hashlib（供 session key / session id 用）。
+
+    不序列化整条消息：文本块全文参与；图片等大块只记长度 + 首尾各 64 字符，
+    避免对含 MB 级 base64 图片的 content 做 json.dumps / 整段 encode。
+    """
+    hasher.update(("r:%s|" % (role or "")).encode("utf-8", "replace"))
+    if isinstance(content, str):
+        hasher.update(b"s:")
+        hasher.update(content.encode("utf-8", "replace"))
+        hasher.update(b"|")
+        return
+    if isinstance(content, (list, tuple)):
+        hasher.update(b"l:")
+        for block in content:
+            if isinstance(block, str):
+                hasher.update(b"t:")
+                hasher.update(block.encode("utf-8", "replace"))
+                hasher.update(b"|")
+                continue
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "")
+            hasher.update(btype.encode("utf-8", "replace") + b":")
+            text = block.get("text")
+            if isinstance(text, str):
+                hasher.update(text.encode("utf-8", "replace"))
+            else:
+                url = block.get("image_url")
+                if isinstance(url, dict):
+                    url = url.get("url")
+                if isinstance(url, str):
+                    hasher.update(str(len(url)).encode("ascii") + b":")
+                    hasher.update(url[:64].encode("utf-8", "replace"))
+                    if len(url) > 64:
+                        hasher.update(url[-64:].encode("utf-8", "replace"))
+            hasher.update(b"|")
+        hasher.update(b";")
+        return
+    if content is not None:
+        hasher.update(repr(content).encode("utf-8", "replace"))
+    hasher.update(b"|")
+
+
 def _b64url_decode(segment):
     seg = str(segment or "").strip()
     pad = (-len(seg)) % 4

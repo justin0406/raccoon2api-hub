@@ -382,15 +382,16 @@ def session_key_for(payload, headers):
             return "p:%s:%s" % (key, hashlib.sha1(val.encode("utf-8")).hexdigest()[:24])
     messages = (payload or {}).get("messages")
     if isinstance(messages, list) and messages:
-        head = []
+        digest = hashlib.sha1()
+        count = 0
         for msg in messages[:2]:
             if isinstance(msg, dict):
-                head.append(json.dumps({"r": msg.get("role"),
-                                        "c": msg.get("content")},
-                                       ensure_ascii=False, sort_keys=True))
-        if head:
-            seed = "|".join(head) + "|" + str((payload or {}).get("model") or "")
-            return "m:" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:24]
+                rc._update_message_digest(digest, msg.get("role"), msg.get("content"))
+                count += 1
+        if count:
+            digest.update(("|%s" % ((payload or {}).get("model") or "")).encode(
+                "utf-8", "replace"))
+            return "m:" + digest.hexdigest()[:24]
     return None
 
 

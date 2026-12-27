@@ -2279,6 +2279,41 @@ class AnthropicStreamPlumbingTest(unittest.TestCase):
         self.assertEqual(starts, [0, 1])
 
 
+class SessionKeyLightFingerprintTest(unittest.TestCase):
+    """R-10：会话键/会话 ID 不对大图 base64 做整段 json.dumps。"""
+
+    BLOB = "A" * (4 * 1024 * 1024)
+
+    def _body(self):
+        return {"model": "raccoon-8c4485", "messages": [{
+            "role": "user", "content": [
+                {"type": "text", "text": "看看这张图"},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64," + self.BLOB}}]}]}
+
+    def test_session_key_is_stable_and_light(self):
+        body = self._body()
+        started = time.perf_counter()
+        first = gw.session_key_for(body, {})
+        elapsed = time.perf_counter() - started
+        self.assertTrue(first.startswith("m:"))
+        self.assertEqual(first, gw.session_key_for(body, {}))
+        self.assertLess(elapsed, 0.05, "session_key_for 耗时 %.1fms" % (elapsed * 1000))
+        other = {"messages": [{"role": "user", "content": "纯文本"}]}
+        self.assertNotEqual(first, gw.session_key_for(other, {}))
+
+    def test_conversation_session_id_is_stable_and_light(self):
+        rc._SESSION_IDS.clear()
+        body = self._body()
+        started = time.perf_counter()
+        sid = rc._conversation_session_id("10086", body)
+        elapsed = time.perf_counter() - started
+        self.assertRegex(sid, r"^sess-0-[0-9a-f]{8}$")
+        self.assertEqual(sid, rc._conversation_session_id("10086", body))
+        self.assertLess(elapsed, 0.05,
+                        "_conversation_session_id 耗时 %.1fms" % (elapsed * 1000))
+
+
 class SessionIdKeyTest(unittest.TestCase):
     """P0-4：会话映射的 key 不能是整条首条消息（MB 级 × 256 条会 OOM）。"""
 
