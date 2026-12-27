@@ -623,7 +623,8 @@ def suppress_reasoning_frame(raw):
         new_obj, changed = raccoon_sse.strip_delta_keys(raw.obj, _REASONING_KEYS)
         if not changed:
             return raw
-        return ("data: " + json.dumps(new_obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+        out_raw = ("data: " + json.dumps(new_obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+        return raccoon_sse.Frame(out_raw, new_obj, raccoon_sse.KIND_DATA)
     out = []
     changed = False
     for line, frame in raccoon_sse.decode_lines(raw):

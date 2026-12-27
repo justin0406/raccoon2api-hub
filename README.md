@@ -143,7 +143,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 全量（408 个用例）
+python3 tests/run_all.py        # 全量（432 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```

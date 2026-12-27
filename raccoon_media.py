@@ -347,7 +347,9 @@ def _iter_multipart_parts(body, content_type):
 def parse_edit_multipart(body, content_type):
     """把 OpenAI `/v1/images/edits` 的 multipart 转成标准 payload 字典。
 
-    - `image` / `image[]` 文件部分校验 8 MB 上限并编码为 `data:image/*;base64,...`；
+    - `image` / `image[]` 文件部分校验 8 MB 上限后**直接保留原始字节**（bytes-like
+      memoryview，零拷贝、不再 base64 往返，总字节受 RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES
+      约束），下游 `_decode_image_input` 原生接受；
       纯文本 URL / data URL 部分保留原文，交给下游 SSRF / 格式校验。
     - 文本表单字段（`prompt` / `model` / `size` / `n` / `response_format` 等）按 UTF-8 解码。
     """

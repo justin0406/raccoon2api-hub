@@ -211,7 +211,8 @@ def drop_frame_content(raw):
         new_obj, changed = raccoon_sse.strip_delta_keys(raw.obj, ("content",))
         if not changed:
             return raw
-        return ("data: " + json.dumps(new_obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+        out_raw = ("data: " + json.dumps(new_obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+        return raccoon_sse.Frame(out_raw, new_obj, raccoon_sse.KIND_DATA)
     out = []
     changed = False
     for line, frame in _decode_lines(raw):
