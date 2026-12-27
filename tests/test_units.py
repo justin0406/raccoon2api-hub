@@ -978,6 +978,86 @@ class DefaultsTest(unittest.TestCase):
         self.assertFalse(cfg["refresh_desktop_imports"])
 
 
+class ConfigClientVersionTest(unittest.TestCase):
+    """client_version 必须是可打印 ASCII；存量写坏时允许禁用自救。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-clientver-")
+        self.path = os.path.join(self.tmp.name, "settings.json")
+
+    def test_non_ascii_rejected_without_persisting(self):
+        with self.assertRaises(ValueError):
+            rc.save_config(self.tmp.name, {"enabled": True, "client_version": "1．3．2"})
+        raw = ""
+        if os.path.exists(self.path):
+            with open(self.path, encoding="utf-8") as fh:
+                raw = fh.read()
+        self.assertNotIn("1．3．2", raw)
+        saved = rc.save_config(self.tmp.name, {"enabled": True, "client_version": "1.3.2"})
+        self.assertTrue(saved["enabled"])
+        self.assertEqual(saved["client_version"], "v1.3.2")
+
+    def test_disable_bypasses_stale_bad_version(self):
+        rc.save_config(self.tmp.name, {"enabled": True, "client_version": "v1.3.2"})
+        with open(self.path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["raccoon"]["client_version"] = "v1．3．2"
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        raccoon_settings._LOAD_CACHE.clear()
+        with self.assertRaises(ValueError):
+            rc.save_config(self.tmp.name, {"client_version": "v1．3．2"})
+        saved = rc.save_config(self.tmp.name, {"enabled": False})
+        self.assertFalse(saved["enabled"])
+        saved = rc.save_config(self.tmp.name, {"enabled": False, "client_version": "v1．3．2"})
+        self.assertFalse(saved["enabled"])
+
+
+class ProxySlotCapTest(unittest.TestCase):
+    """代理槽 max_accounts 上限：绑定/启用/批量启用不得突破。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-slotcap-")
+        for uid in ("u1", "u2", "u3"):
+            H.seed_account(self.tmp.name, uid=uid)
+        self.cfg = H.enable(self.tmp.name, credits_auto_claim=False)
+        raccoon_settings.set_proxy_slots(self.tmp.name, [
+            {"id": "slot-1", "url": "http://127.0.0.1:1080", "max_accounts": 1},
+            {"id": "slot-2", "url": "http://127.0.0.1:1081"},
+        ])
+        self.pool = rc.pool_for(self.tmp.name, trigger_auto=False)
+
+    def test_bind_and_enable_respect_cap(self):
+        rc.set_proxy_slot(self.cfg, "u1", "slot-1")
+        with self.assertRaises(rc.RaccoonSlotFullError):
+            rc.set_proxy_slot(self.cfg, "u2", "slot-1")
+        self.assertEqual(self.pool.get("u2").proxy_slot, "")
+        rc.set_proxy_slot(self.cfg, "u1", "slot-2")  # 释放 slot-1
+        rc.set_proxy_slot(self.cfg, "u2", "slot-1")
+        rc.disable(self.cfg, "u2")                    # 停用占用不计数
+        rc.set_proxy_slot(self.cfg, "u3", "slot-1")
+        with self.assertRaises(rc.RaccoonSlotFullError):
+            rc.enable(self.cfg, "u2")
+        self.assertTrue(self.pool.get("u2").disabled)
+
+    def test_set_all_skips_full_slot_accounts(self):
+        for uid in ("u1", "u2", "u3"):
+            rc.disable(self.cfg, uid)
+            rc.set_proxy_slot(self.cfg, uid, "slot-1")
+        res = rc.set_all(self.cfg, True)
+        self.assertEqual(res["updated"], 1)
+        self.assertEqual(res["skipped_full"], 2)
+        self.assertIn("代理槽已满额跳过", res["message"])
+        self.assertEqual(sum(1 for a in self.pool.accounts if not a.disabled), 1)
+
+    def test_slot_without_cap_accepts_multiple_accounts(self):
+        rc.set_proxy_slot(self.cfg, "u1", "slot-2")
+        rc.set_proxy_slot(self.cfg, "u2", "slot-2")
+        rc.set_proxy_slot(self.cfg, "u3", "slot-2")
+        self.assertEqual(sum(1 for a in self.pool.accounts
+                             if a.proxy_slot == "slot-2"), 3)
+
+
 class HeartbeatRawTest(unittest.TestCase):
     """静默期保活帧：只在首字节之后发，且不破坏帧边界。"""
 

@@ -32,6 +32,10 @@ class RaccoonBadRequest(RaccoonError):
     pass
 
 
+class RaccoonSlotFullError(RaccoonBadRequest):
+    """代理槽已满：绑定或启用账号会超过槽位 max_accounts 上限。"""
+
+
 class RaccoonContextLimit(RaccoonBadRequest):
     """输入超过模型上下文上限：请求本身的问题，不换号、不冷却、不重试。
 

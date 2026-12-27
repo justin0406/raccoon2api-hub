@@ -52,7 +52,8 @@ import raccoon_socks5
 
 from raccoon_errors import (
     RaccoonError, RaccoonUnavailable, RaccoonBusy, RaccoonAuthError,
-    RaccoonBadRequest, RaccoonContextLimit, CONTEXT_LIMIT_MESSAGE, RaccoonNotFound,
+    RaccoonBadRequest, RaccoonSlotFullError, RaccoonContextLimit,
+    CONTEXT_LIMIT_MESSAGE, RaccoonNotFound,
     RaccoonConflict, RaccoonUpstreamError, RaccoonRestricted, RaccoonRejected,
     RaccoonServerError, RaccoonTimeout,
 )
@@ -191,7 +192,7 @@ __all__ = [
     "RESTRICT_JITTER", "RISK_CONTROL_COOLDOWNS", "HOURLY_LIMIT_DEFAULT", "HOURLY_LIMIT_MAX", "IMAGE_LIMITER_RETRIES",
     "IMAGE_LIMITER_WAIT", "BODY_TIMEOUT", "ALERT_DEDUP", "DEFAULTS", "AUTO_CHECKIN_MAX_ATTEMPTS",
     "AUTO_CHECKIN_RETRY_GAP", "RaccoonError", "RaccoonUnavailable", "RaccoonBusy", "RaccoonAuthError",
-    "RaccoonBadRequest", "RaccoonContextLimit", "CONTEXT_LIMIT_MESSAGE", "RaccoonNotFound", "RaccoonConflict",
+    "RaccoonBadRequest", "RaccoonSlotFullError", "RaccoonContextLimit", "CONTEXT_LIMIT_MESSAGE", "RaccoonNotFound", "RaccoonConflict",
     "RaccoonUpstreamError", "RaccoonRestricted", "RaccoonRejected", "RaccoonServerError", "RaccoonTimeout",
     "load_config", "save_config", "configured", "configured_config", "masked_config",
     "accounts_path", "load_auths", "save_auth", "delete_auth", "RaccoonAccount",

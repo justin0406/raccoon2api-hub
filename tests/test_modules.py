@@ -413,6 +413,18 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(len(slots), 1)
         self.assertEqual(slots[0]["url"], "legacy-garbage")
 
+    def test_slot_max_accounts_parse_and_clamp(self):
+        slots = raccoon_settings.set_proxy_slots(self.tmp.name, [
+            {"url": "http://h:1", "max_accounts": "3"},
+            {"url": "http://h:2", "max_accounts": 0},
+            {"url": "http://h:3", "max_accounts": True},
+            {"url": "http://h:4", "max_accounts": 99999},
+            {"url": "http://h:5", "max_accounts": -2},
+            {"url": "http://h:6", "max_accounts": 1.5},
+        ])
+        self.assertEqual([s["max_accounts"] for s in slots],
+                         [3, 0, 0, 10000, 0, 0])
+
 
 # ---------------------------------------------------------------------------
 # sidecar/claim：账单日 / 状态裁剪 / 槽位状态机 / /claim 闸门

@@ -862,13 +862,15 @@ class AdminTest(GatewayBase):
 
     def test_settings_proxy_slots_and_efforts(self):
         status, _h, _data = H.call_json(self.base, "POST", "/admin/settings", body={
-            "proxy_slots": [{"url": "http://127.0.0.1:1080", "enabled": True}],
+            "proxy_slots": [{"url": "http://127.0.0.1:1080", "enabled": True,
+                             "max_accounts": 2}],
             "model_reasoning_efforts": {"sn-glm-5-3": {"effort": "high"}},
         }, headers=self.auth)
         self.assertEqual(status, 200)
         slots = raccoon_settings.proxy_slots(self.data_dir)
         self.assertEqual(len(slots), 1)
         self.assertEqual(slots[0]["url"], "http://127.0.0.1:1080")
+        self.assertEqual(slots[0]["max_accounts"], 2)
         rules = raccoon_settings.model_reasoning_efforts(self.data_dir)
         self.assertEqual(rules["sn-glm-5-3"]["effort"], "high")
 
@@ -1626,6 +1628,22 @@ class AdminProxyMaskingTest(GatewayBase):
         self.assertEqual(status, 400, "改了地址却留着脱敏口令必须报错，不能静默丢弃")
         self.assertEqual(raccoon_settings.proxy_slots(self.data_dir)[0]["url"],
                          "http://user:secret@proxy.example:8080")
+
+    def test_slot_max_accounts_bind_cap_returns_400(self):
+        H.seed_account(self.data_dir, uid="10087")
+        rc.invalidate_pool()
+        raccoon_settings.set_proxy_slots(self.data_dir, [
+            {"url": "http://127.0.0.1:1080", "max_accounts": 1}])
+        slot_id = raccoon_settings.proxy_slots(self.data_dir)[0]["id"]
+        status, _h, _data = H.call_json(
+            self.base, "POST", "/admin/accounts/proxy",
+            body={"uid": "10086", "slot_id": slot_id})
+        self.assertEqual(status, 200)
+        status, _h, data = H.call_json(
+            self.base, "POST", "/admin/accounts/proxy",
+            body={"uid": "10087", "slot_id": slot_id})
+        self.assertEqual(status, 400)
+        self.assertIn("is full", data["error"]["message"])
 
 
 # ---------------------------------------------------------------------------

@@ -45,7 +45,8 @@
       "id": "slot-1",
       "name": "示例出口",
       "url": "http://user:pass@host:port",
-      "enabled": true
+      "enabled": true,
+      "max_accounts": 0
     }
   ],
   "model_reasoning_efforts": {

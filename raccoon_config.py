@@ -199,6 +199,13 @@ def save_config(accounts_dir, patch):
             if key in patch:
                 merged[key] = patch[key]
         cleaned = _normalize_config(merged, accounts_dir)
+        # 请求头只装 latin-1 可打印字符：非 ASCII 版本号（如输入法全角）落盘后
+        # 会在每次发上游请求时抛 UnicodeEncodeError。仅在启用时拦截；存量已写坏
+        # 时必须允许 {"enabled": False} 自救关闭。
+        if cleaned.get("enabled"):
+            ver = str(cleaned.get("client_version") or "").strip()
+            if any(ord(ch) < 32 or ord(ch) > 126 for ch in ver):
+                raise ValueError("client_version must be printable ASCII")
         data = raccoon_settings.load(accounts_dir)
         data["raccoon"] = {k: cleaned[k] for k in DEFAULTS}
         raccoon_settings.save(accounts_dir, data)

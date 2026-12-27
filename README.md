@@ -139,14 +139,14 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 告警 | `alert_dedup_seconds` | 1800 | 同一 uid 同一事件的去重窗口 |
 | 其他 | `client_version` / `callback_base` / `client_dirs` | — | 客户端版本号、OAuth 回调基址、桌面端额外扫描目录 |
 
-另有三组顶层键：`proxy_slots`（出口代理槽，每账号可绑一个；支持 `http://` / `https://` / `socks5://` / `socks5h://`）、`model_reasoning_efforts`（按模型配思考档位：`{"模型": {"effort": "high", "override": false}}`）、`checkin_delay_min/max`（批量签到的账号间随机延时）。示例见 `settings.example.json`。
+另有三组顶层键：`proxy_slots`（出口代理槽，每账号可绑一个；支持 `http://` / `https://` / `socks5://` / `socks5h://`；`max_accounts` 为该槽最多绑定多少个启用账号，0=不限）、`model_reasoning_efforts`（按模型配思考档位：`{"模型": {"effort": "high", "override": false}}`）、`checkin_delay_min/max`（批量签到的账号间随机延时）。示例见 `settings.example.json`。
 
 ---
 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 全量（445 个用例）
+python3 tests/run_all.py        # 全量（452 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```
@@ -241,6 +241,8 @@ tests/                测试套件与假上游
 | 余额不足认业务码 | rsfree（`14c8547` / v0.1.58） | `_quota_signal` 认业务码 `1000007`（HTTP 400「积分余额不足」），消息被转译/省略时也不漏判 `plan_limit` |
 | 业务码细分：未授权 / 服务错误 / 短限流 | Johorion 0.2.26–0.2.27、soapwong 0.1.5、5115qwq 0.1.5、nircikt 0.4.22（2026-12-17~22） | `_session_dead_signal` 认 `200001` / `200003` / `200009`；`_service_error_signal` 把 `200901–200905` 归 `server`（不踢号）；`_limiter_signal` 认 `200113`（「短时间内使用量较高」）走普通 429 退避而非风控/参数错；HTTP 200 业务信封按码分类并保留 `code`（`200901` 仍能触发 IAM confirm） |
 | 续期请求带被替换的 access token | Johorion 0.2.26 / soapwong 0.1.5（转述官方 1.3.3 `accountRequests.request('refresh', {refresh_token}, token(accessToken))`） | `_refresh_once` 在 body `refresh_token` 之外附 `Authorization: Bearer <当前 access_token>`；续期信封只有 `200001` / `200003` / `200009` 判登录过期，`200901–200905` 按服务错误、`200113` 按限流、未知业务码不再一律踢号 |
+| `client_version` 必须是可打印 ASCII | niyou（`f7e9a7b`，v2.8.8+） | `save_config` 在 `enabled=true` 时校验 `client_version` 全为 32..126；非 ASCII（如全角点）拒绝落盘，避免发请求时 `UnicodeEncodeError`。存量写坏版本号仍允许 `{"enabled": false}` 自救关闭 |
+| 代理槽 `max_accounts` 账号上限 | niyou（`9a2544a`，PR #261 / v2.9.0） | 槽位新增 `max_accounts`（0=不限，上限 10000）；只统计绑定该槽且未停用的账号。`set_proxy_slot`（启用态改绑）、`enable` 超限抛 `RaccoonSlotFullError`（400）；`set_all(enabled=true)` 跳过满额槽并返回 `skipped_full`/提示。面板代理槽可编辑上限 |
 
 明确**没有**照搬的：
 

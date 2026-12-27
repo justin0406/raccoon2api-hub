@@ -73,8 +73,39 @@ def invalidate_overview():
     _api._HEALTH_CACHE["at"] = 0.0
 
 
+def _check_slot_cap(pool, slot_id):
+    """绑定/启用前检查代理槽剩余名额；max_accounts=0 表示不限。"""
+    slot_id = str(slot_id or "").strip()
+    if not slot_id:
+        return
+    slot = next((s for s in raccoon_settings.proxy_slots(pool.accounts_dir)
+                 if s.get("id") == slot_id), None)
+    if not slot:
+        return
+    try:
+        max_accounts = int(slot.get("max_accounts") or 0)
+    except (TypeError, ValueError):
+        max_accounts = 0
+    if max_accounts <= 0:
+        return
+    with pool._lock:
+        bound = sum(
+            1 for acct in pool.accounts
+            if acct.proxy_slot == slot_id and not acct.disabled)
+    if bound >= max_accounts:
+        raise _api.RaccoonSlotFullError(
+            "proxy slot %s is full (%d/%d enabled accounts)"
+            % (slot_id, bound, max_accounts))
+
+
 def enable(config, uid):
-    if not _api.pool_for(config["accounts_dir"], trigger_auto=False).enable(uid):
+    pool = _api.pool_for(config["accounts_dir"], trigger_auto=False)
+    acct = pool.get(uid)
+    if acct is None:
+        raise _api.RaccoonNotFound("account not found")
+    if acct.disabled and acct.proxy_slot:
+        _check_slot_cap(pool, acct.proxy_slot)
+    if not pool.enable(uid):
         raise _api.RaccoonNotFound("account not found")
     _api.invalidate_overview()
     return {"ok": True, "message": "已启用 %s" % uid}
@@ -306,20 +337,31 @@ def set_all(config, enabled, uids=None, reason=""):
         if uid_set is None or acct.uid in uid_set
     ]
     updated = 0
+    skipped_full = 0
     for acct in targets:
         if enabled:
+            if acct.disabled and acct.proxy_slot:
+                try:
+                    _check_slot_cap(pool, acct.proxy_slot)
+                except _api.RaccoonSlotFullError:
+                    skipped_full += 1
+                    continue
             if pool.enable(acct.uid):
                 updated += 1
         else:
             if pool.disable(acct.uid, reason=reason or "manual disable"):
                 updated += 1
     _api.invalidate_overview()
+    msg = ("已启用 %d 个小浣熊账号" if enabled else "已停用 %d 个小浣熊账号") % updated
+    if skipped_full:
+        msg += "（%d 个因代理槽已满额跳过）" % skipped_full
     return {
         "ok": True,
         "enabled": bool(enabled),
         "updated": updated,
+        "skipped_full": skipped_full,
         "total": len(targets),
-        "message": ("已启用 %d 个小浣熊账号" if enabled else "已停用 %d 个小浣熊账号") % updated,
+        "message": msg,
     }
 
 
@@ -333,6 +375,8 @@ def set_proxy_slot(config, uid, slot_id):
     if acct is None:
         raise _api.RaccoonNotFound("account not found")
     slot_id = str(slot_id or "").strip()
+    if slot_id and slot_id != acct.proxy_slot and not acct.disabled:
+        _check_slot_cap(pool, slot_id)
     with acct._lock:
         acct.proxy_slot = slot_id
         acct.auth["proxySlot"] = slot_id
