@@ -24,11 +24,16 @@ _SPACE_RE = re.compile(r"\s+")
 
 # 没有换行的超长行：_buf 只保留尾部这么多字符，避免逐字符 append 无上限增长
 _BUF_KEEP = 4096
+# 短流（已喂 < 这么多字符）按半个 check_every 检查：避免复读刚好在两次检查之间
+# 结束的短输出被漏掉（长流仍按完整 check_every 步进，省 CPU）。
+_EARLY_CHECK_CHARS = 512
 
 
 def _normalize(text):
     """数字统一成 `#`、空白折叠成单空格：带序号/变量的复读也能被认出来。"""
-    return _SPACE_RE.sub(" ", _DIGIT_RE.sub("#", text)).strip()
+    if _DIGIT_RE.search(text):
+        text = _DIGIT_RE.sub("#", text)
+    return _SPACE_RE.sub(" ", text).strip()
 
 
 def _substantive(text, min_len):
@@ -37,12 +42,15 @@ def _substantive(text, min_len):
     纯数字表格 / 计数器（`2024-01-01 100` / `2024-01-02 101` …）归一化后会变得
     完全相同，但那是正常输出，必须放过——宁可漏放，不可误杀。
     """
-    return len(_DIGIT_RE.sub("", _SPACE_RE.sub("", text))) >= min_len
+    stripped = _SPACE_RE.sub("", text)
+    if _DIGIT_RE.search(stripped):
+        stripped = _DIGIT_RE.sub("", stripped)
+    return len(stripped) >= min_len
 
 
 class LoopGuard(object):
     def __init__(self, line_repeat=8, min_line_len=12, period_max=40,
-                 period_repeat=16, period_chars=160, window=8192, check_every=64):
+                 period_repeat=16, period_chars=160, window=1024, check_every=256):
         self.line_repeat = max(2, int(line_repeat))
         self.min_line_len = max(1, int(min_line_len))
         self.period_max = max(2, int(period_max))
@@ -58,6 +66,7 @@ class LoopGuard(object):
         self._recent_norm = ""
         self._pending = []
         self._since_check = 0
+        self._fed = 0
         self.tripped = ""
 
     def feed(self, text):
@@ -76,10 +85,16 @@ class LoopGuard(object):
                 if len(self._buf) > _BUF_KEEP:
                     del self._buf[:-_BUF_KEEP]
         self._pending.append(text)
+        self._fed += len(text)
         self._since_check += len(text)
-        if self._since_check < self.check_every:
+        step = self.check_every
+        if self._fed < _EARLY_CHECK_CHARS:
+            step = max(32, step // 2)
+        if self._since_check < step:
             return False
-        self._since_check = 0
+        # 保留超出的余数（等价于每 step 字符检查一次），大块一次喂入时直接清零
+        self._since_check = (self._since_check - step
+                             if self._since_check < 2 * step else 0)
         self._rebuild_recent()
         if self._check_period():
             self.tripped = "period"

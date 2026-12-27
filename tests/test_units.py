@@ -6,6 +6,8 @@
 
 import json
 import os
+import random
+import string
 import sys
 import time
 import unittest
@@ -418,6 +420,46 @@ class LoopGuardTest(unittest.TestCase):
         for _ in range(40):
             hit = guard.feed("ok") or hit
         self.assertFalse(hit)
+
+    def test_variable_digits_still_trip_after_normalize(self):
+        guard = raccoon_loopguard.LoopGuard()
+        hit = False
+        for i in range(12):
+            hit = guard.feed("第 %d 步：检查配置并重启服务\n" % i) or hit
+        self.assertTrue(hit)
+        self.assertEqual(guard.tripped, "line")
+
+    def test_numeric_table_not_tripped(self):
+        guard = raccoon_loopguard.LoopGuard()
+        hit = False
+        for i in range(40):
+            hit = guard.feed("2024-01-%02d 100\n" % (i % 28 + 1)) or hit
+        self.assertFalse(hit)
+
+
+class LoopGuardPerfTest(unittest.TestCase):
+    """R-08：优化后参数与 100KB 混合流耗时上限（防性能回退）。"""
+
+    def test_defaults_tuned(self):
+        guard = raccoon_loopguard.LoopGuard()
+        self.assertEqual(guard.window, 1024)
+        self.assertEqual(guard.check_every, 256)
+
+    def test_hundred_kb_mixed_stream_fast_and_no_trip(self):
+        rng = random.Random(7)
+        alphabet = string.ascii_letters + "中文测试内容混排" + "  \n" + "0123456789"
+        text = "".join(rng.choice(alphabet) for _ in range(100 * 1024))
+        guard = raccoon_loopguard.LoopGuard()
+        started = time.perf_counter()
+        hit = False
+        for i in range(0, len(text), 40):
+            if guard.feed(text[i:i + 40]):
+                hit = True
+                break
+        elapsed = time.perf_counter() - started
+        self.assertFalse(hit)
+        # 调参前本机 ~290ms / 报告 209ms；调参后 ~40ms。上限放宽防 CI 抖动
+        self.assertLess(elapsed, 0.15, "100KB 混合流耗时 %.1fms 超上限" % (elapsed * 1000))
 
 
 class AnthropicTranslateTest(unittest.TestCase):
