@@ -887,6 +887,68 @@ class RestrictionTest(unittest.TestCase):
         self.assertEqual(out["results"][0]["status"], "restricted")
 
 
+class StateSaveCoalesceTest(unittest.TestCase):
+    """save_state 合并写：错误风暴窗口内只落盘一次，显式 save_state() 立即 flush。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-state-")
+        H.seed_account(self.tmp.name)
+        H.enable(self.tmp.name, credits_auto_claim=False)
+        self.pool = rc.pool_for(self.tmp.name, trigger_auto=False)
+        self.acct = self.pool.accounts[0]
+        self.pool.save_delay = 0.15
+
+    def tearDown(self):
+        self.pool.save_state()
+
+    def test_error_storm_coalesces_to_single_write(self):
+        from unittest import mock
+        calls = []
+        orig = rc._atomic_write
+
+        def counting(path, obj):
+            calls.append(1)
+            return orig(path, obj)
+
+        with mock.patch.object(rc, "_atomic_write", side_effect=counting):
+            self.pool.save_state()          # 基线立即写
+            self.assertEqual(len(calls), 1)
+            for i in range(10):
+                self.pool.note_error(self.acct, "boom %d" % i, soft=True, cooldown=0.01)
+            self.pool.note_rate_limit(self.acct, "rl", model="m")
+            self.pool.note_auth_failure(self.acct, "auth")
+            self.pool.note_success(self.acct)  # 清空错误状态也走合并写
+            self.assertEqual(len(calls), 1, "合并窗口内不能逐次 fsync")
+            time.sleep(0.35)
+            self.assertEqual(len(calls), 2, "窗口到期后只补写一次")
+        with open(self.pool.state_file, encoding="utf-8") as fh:
+            state = json.load(fh)
+        row = [x for x in state if x.get("name") == self.acct.uid][0]
+        self.assertEqual(row["last_error"], "")
+        self.assertEqual(row["auth_err_count"], 0)
+        self.assertEqual(row["err_count"], 0)
+
+    def test_immediate_save_flushes_pending_and_cancels_timer(self):
+        from unittest import mock
+        calls = []
+        orig = rc._atomic_write
+
+        def counting(path, obj):
+            calls.append(1)
+            return orig(path, obj)
+
+        with mock.patch.object(rc, "_atomic_write", side_effect=counting):
+            self.pool.note_error(self.acct, "boom", soft=True, cooldown=0.01)
+            self.assertEqual(len(calls), 0)
+            self.pool.save_state()          # 显式调用立即 flush
+            self.assertEqual(len(calls), 1)
+            time.sleep(0.3)
+            self.assertEqual(len(calls), 1, "已立即写盘后定时器不得重复写")
+            self.pool.note_rate_limit(self.acct, "rl", model="m")
+            time.sleep(0.3)
+            self.assertEqual(len(calls), 2, "下一轮合并窗口正常补写")
+
+
 class DefaultsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = H.new_data_dir("raccoon-defaults-")
