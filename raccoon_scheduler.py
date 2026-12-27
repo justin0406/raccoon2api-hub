@@ -184,13 +184,14 @@ class Scheduler(object):
             "%s=%ds" % (name, int(interval)) for name, interval, _fn in tasks))
         return self
 
-    def stop(self):
+    def stop(self, join_timeout=2.0):
+        """停止调度并等待线程退出；join_timeout 可注入（测试用，默认 2s）。"""
         self._stop.set()
         for thread in self._threads:
-            thread.join(timeout=2.0)
+            thread.join(timeout=join_timeout)
         stuck = [name for name, worker in self._workers.items() if worker.is_alive()]
         for worker in self._workers.values():
-            worker.join(timeout=2.0)
+            worker.join(timeout=join_timeout)
         if stuck:
             self._log("定时任务未退出（已放弃）：%s" % ", ".join(sorted(stuck)))
         self._workers = {}

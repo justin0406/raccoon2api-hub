@@ -88,7 +88,7 @@ def start_gateway():
     httpd = gw.ThreadingHTTPServer(("127.0.0.1", 0), gw.Handler)
     # poll_interval 默认 0.5s：每个用例 shutdown 都要白等，整套多花几十秒
     thread = threading.Thread(target=httpd.serve_forever, daemon=True,
-                              kwargs={"poll_interval": 0.02})
+                              kwargs={"poll_interval": 0.01})
     thread.start()
     return httpd, "http://127.0.0.1:%d" % httpd.server_address[1]
 

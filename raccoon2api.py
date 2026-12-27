@@ -44,6 +44,7 @@ import hmac
 import http.server
 import json
 import os
+import re
 import secrets
 import socket
 import socketserver
@@ -58,6 +59,7 @@ import raccoon_compact_guard as rcg
 import raccoon_loopguard
 import raccoon_media
 import raccoon_settings
+import raccoon_sse
 import raccoon_stay
 
 VERSION = "1.0.0"
@@ -124,6 +126,26 @@ _LOGIN_FAILS_GLOBAL = [0.0, 0]    # [window_start, count]
 _PROXY_FORWARD_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP")
 # 管理面写操作的 CSRF 头：跨站表单无法设置自定义头
 _ADMIN_CSRF_HEADER = "X-Raccoon-Admin"
+# 管理面 POST 中「未启用」时也放行的入口（否则无法从零开始配置）
+_ADMIN_OPEN_PATHS = ("/admin/test", "/admin/desktop/import", "/admin/accounts/import",
+                     "/admin/accounts/oauth/start", "/admin/accounts/oauth/poll",
+                     "/admin/accounts/oauth/callback", "/admin/settings")
+# Stay 脚本 GATEWAY 来源校验：env 覆盖必须形如 http(s)://hostname[:port]
+_ORIGIN_OVERRIDE_RE = re.compile(r"^(https?)://(.+)$")
+_HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
+
+
+def _valid_host_header(host):
+    """Host 必须是 hostname[:port] 或 [ipv6][:port] 形态（防畸形值落进脚本）。"""
+    text = str(host or "")
+    if not text or len(text) > 255 or not _HOST_HEADER_RE.match(text):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit("http://" + text)
+        _ = parsed.port  # 端口非法/越界时抛 ValueError
+    except ValueError:
+        return False
+    return bool(parsed.hostname)
 
 
 class _LiveUsage(object):
@@ -307,9 +329,39 @@ def _rotate_usage_locked(path):
         log("usage 轮转失败：%s" % exc)
 
 
+USAGE_READ_LIMIT_MAX = 2000
+
+
+def _usage_int(value):
+    """把 usage 里的数值字段安全转 int；畸形值（None/字符串/对象/NaN）记 0。"""
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _usage_status(row):
+    """行状态码安全转换；缺失/畸形按 200 处理，不因单条脏数据让用量页 500。"""
+    value = row.get("status", 200)
+    if isinstance(value, bool) or value is None:
+        return 200
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError, OverflowError):
+        return 200
+
+
 def read_usage(limit=200):
     """读尾部 limit 行：只 seek 文件末尾附近，不把整个文件解析成 list。"""
-    limit = max(1, int(limit))
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 200
+    limit = min(max(1, limit), USAGE_READ_LIMIT_MAX)
     path = usage_path()
     try:
         with open(path, "rb") as fh:
@@ -335,9 +387,11 @@ def read_usage(limit=200):
         if not line:
             continue
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except Exception:
             continue
+        if isinstance(row, dict):
+            rows.append(row)
     return rows[-limit:]
 
 
@@ -345,24 +399,26 @@ def usage_summary(rows):
     by_model, by_account = {}, {}
     totals = {"requests": 0, "errors": 0, "prompt_tokens": 0,
               "completion_tokens": 0, "total_tokens": 0}
-    for row in rows:
+    for row in (rows if isinstance(rows, list) else []):
+        if not isinstance(row, dict):
+            continue
         totals["requests"] += 1
-        if row.get("status", 200) >= 400:
+        status = _usage_status(row)
+        failed = status >= 400
+        if failed:
             totals["errors"] += 1
-        usage = row.get("usage") or {}
+        raw_usage = row.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
         for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            try:
-                totals[key] += int(usage.get(key) or 0)
-            except (TypeError, ValueError):
-                pass
+            totals[key] += _usage_int(usage.get(key))
         model = str(row.get("model") or "?")
         slot = by_model.setdefault(model, {"requests": 0, "total_tokens": 0})
         slot["requests"] += 1
-        slot["total_tokens"] += int(usage.get("total_tokens") or 0)
+        slot["total_tokens"] += _usage_int(usage.get("total_tokens"))
         account = str(row.get("account") or "-")
         slot = by_account.setdefault(account, {"requests": 0, "errors": 0})
         slot["requests"] += 1
-        if row.get("status", 200) >= 400:
+        if failed:
             slot["errors"] += 1
     return {"totals": totals, "by_model": by_model, "by_account": by_account}
 
@@ -411,31 +467,15 @@ def aggregate_stream(stream, model, deadline=None):
     for raw in stream:
         if deadline is not None and time.time() > deadline:
             raise rc.RaccoonTimeout("上游正文超时（读完正文的总预算已用尽）")
-        for line in (raw or b"").split(b"\n"):
-            line = line.strip()
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if not data or data == b"[DONE]":
-                continue
-            try:
-                frame = json.loads(data.decode("utf-8", "replace"))
-            except Exception:
-                continue
-            if not isinstance(frame, dict):
-                continue
+        for frame in raccoon_sse.frame_objects(raw):
             chunk_id = frame.get("id") or chunk_id
             created = int(frame.get("created") or created)
             if isinstance(frame.get("usage"), dict):
                 usage = frame["usage"]
-            choices = frame.get("choices")
-            if not isinstance(choices, list) or not choices:
-                continue
-            choice = choices[0] if isinstance(choices[0], dict) else {}
+            choice, delta = raccoon_sse.choice_delta(frame)
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
-            delta = choice.get("delta")
-            if not isinstance(delta, dict):
+            if not delta:
                 continue
             if isinstance(delta.get("content"), str):
                 content.append(delta["content"])
@@ -534,38 +574,7 @@ def resolve_model(name, cfg):
 
 def scan_frame(raw):
     """从一帧 SSE 里取出 (content, reasoning, finish_reason, usage)；解析失败一律返回空。"""
-    content = reasoning = finish = ""
-    usage = None
-    for line in (raw or b"").split(b"\n"):
-        line = line.strip()
-        if not line.startswith(b"data:"):
-            continue
-        data = line[5:].strip()
-        if not data or data == b"[DONE]":
-            continue
-        try:
-            frame = json.loads(data.decode("utf-8", "replace"))
-        except Exception:  # noqa: BLE001 - 帧解析必须宽松，绝不抛
-            continue
-        if not isinstance(frame, dict):
-            continue
-        if isinstance(frame.get("usage"), dict):
-            usage = frame["usage"]
-        choices = frame.get("choices")
-        if not isinstance(choices, list) or not choices:
-            continue
-        choice = choices[0] if isinstance(choices[0], dict) else {}
-        if choice.get("finish_reason"):
-            finish = str(choice["finish_reason"])
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            continue
-        if isinstance(delta.get("content"), str):
-            content += delta["content"]
-        for key in ("reasoning_content", "reasoning"):
-            if isinstance(delta.get(key), str):
-                reasoning += delta[key]
-    return content, reasoning, finish, usage
+    return raccoon_sse.scan_frame(raw)
 
 
 def estimate_usage(payload, text="", reasoning=""):
@@ -603,36 +612,29 @@ def new_guard(cfg):
     return raccoon_loopguard.LoopGuard()
 
 
+_REASONING_KEYS = ("reasoning_content", "reasoning")
+
+
 def suppress_reasoning_frame(raw):
     """重试流里丢掉 reasoning 增量（客户端已经看过第一轮的思考），保留正文/工具/usage。"""
+    if isinstance(raw, raccoon_sse.Frame):
+        if not isinstance(raw.obj, dict):
+            return raw
+        new_obj, changed = raccoon_sse.strip_delta_keys(raw.obj, _REASONING_KEYS)
+        if not changed:
+            return raw
+        out_raw = ("data: " + json.dumps(new_obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+        return raccoon_sse.Frame(out_raw, new_obj, raccoon_sse.KIND_DATA)
     out = []
     changed = False
-    for line in (raw or b"").split(b"\n"):
-        stripped = line.strip()
-        if not stripped.startswith(b"data:"):
+    for line, frame in raccoon_sse.decode_lines(raw):
+        if frame is None:
             out.append(line)
             continue
-        data = stripped[5:].strip()
-        if not data or data == b"[DONE]":
-            out.append(line)
-            continue
-        try:
-            frame = json.loads(data.decode("utf-8", "replace"))
-        except Exception:  # noqa: BLE001
-            out.append(line)
-            continue
-        if not isinstance(frame, dict):
-            out.append(line)
-            continue
-        choices = frame.get("choices")
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            delta = choices[0].get("delta")
-            if isinstance(delta, dict):
-                for key in ("reasoning_content", "reasoning"):
-                    if key in delta:
-                        delta.pop(key, None)
-                        changed = True
-        out.append(("data: " + json.dumps(frame, ensure_ascii=False)).encode("utf-8"))
+        new_obj, stripped = raccoon_sse.strip_delta_keys(frame, _REASONING_KEYS)
+        if stripped:
+            changed = True
+        out.append(("data: " + json.dumps(new_obj, ensure_ascii=False)).encode("utf-8"))
     if not changed:
         return raw
     return b"\n".join(out)
@@ -643,6 +645,8 @@ _DONE_FRAME = b"data: [DONE]\n\n"
 
 def _is_done_frame(frame):
     """是否是上游流的终止帧 `data: [DONE]`（要扣住，不能提前下发）。"""
+    if isinstance(frame, raccoon_sse.Frame):
+        return frame.kind == raccoon_sse.KIND_DONE
     try:
         return bytes(frame).strip() == b"data: [DONE]"
     except Exception:  # noqa: BLE001
@@ -918,13 +922,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(status, json.dumps(obj, ensure_ascii=False),
                    extra_headers=extra_headers)
 
+    @staticmethod
+    def _error_payload(message, err_type="invalid_request_error", code=None):
+        payload = {"error": {"message": str(message), "type": err_type}}
+        if code:
+            payload["error"]["code"] = code
+        return payload
+
     def _error(self, status, message, err_type="invalid_request_error",
                code=None, extra_headers=None):
         if getattr(self, "_headers_sent", False):
             return
-        payload = {"error": {"message": str(message), "type": err_type}}
-        if code:
-            payload["error"]["code"] = code
+        payload = self._error_payload(message, err_type, code)
         self._json(status, payload, extra_headers=extra_headers)
 
     def _reject_unread(self, status, message, err_type="invalid_request_error",
@@ -1277,25 +1286,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ---- 对话 -------------------------------------------------------------
 
-    def _post_chat(self):
-        payload = self._read_json()
-        if not isinstance(payload, dict):
-            return self._error(400, "请求体必须是 JSON 对象")
+    def _open_chat(self, payload, kind, translate=None):
+        """OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 的公共初始化。
+
+        payload 已解析成 dict；translate 为 Anthropic 翻译（None 表示 OpenAI 原生）。
+        成功返回 (want_stream, stream, account, model, ctx)；失败路径已写响应并返回 None。
+        """
         cfg = rc.load_config(DATA_DIR)
         if not rc.configured_config(cfg):
-            return self._error(503, "小浣熊出口未启用：请在面板打开「启用」。")
-        model, model_err = resolve_model(payload.get("model"), cfg)
+            self._error(503, "小浣熊出口未启用：请在面板打开「启用」。")
+            return None
+        try:
+            chat_payload = translate(payload) if translate is not None else dict(payload)
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return None
+        model, model_err = resolve_model(chat_payload.get("model"), cfg)
         if model_err:
-            return self._error(400, model_err, code="model_not_found")
-        payload = dict(payload)
-        payload["model"] = model
-        want_stream = bool(payload.get("stream"))
+            self._error(400, model_err, code="model_not_found")
+            return None
+        chat_payload["model"] = model
+        want_stream = bool(chat_payload.get("stream"))
         started = time.time()
         if not _enter_chat():
-            return self._error(503, "并发已满，请稍后重试", "server_error")
-        session_key = session_key_for(payload, self.headers)
+            self._error(503, "并发已满，请稍后重试", "server_error")
+            return None
+        session_key = session_key_for(chat_payload, self.headers)
         try:
-            body, turn_title = rc.build_chat_body(payload, cfg)
+            body, turn_title = rc.build_chat_body(chat_payload, cfg)
             if not want_stream:
                 # 非流式客户端改走同源 /llm/v1 的非流式（见 rc._chat_url）
                 body["stream"] = False
@@ -1305,20 +1323,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stream = guard_stream(stream, body, cfg)
         except rc.RaccoonError as exc:
             _leave_chat()
-            record_usage({"ts": int(started), "kind": "chat", "model": model,
+            record_usage({"ts": int(started), "kind": kind, "model": model,
                           "status": getattr(exc, "status", 502) or 502,
                           "elapsed_ms": int((time.time() - started) * 1000),
                           "error": str(exc)[:200]})
-            return self._raccoon_error(exc)
+            self._raccoon_error(exc)
+            return None
         except Exception:
             _leave_chat()
             raise
-        ctx = {"cfg": cfg, "body": body, "payload": payload,
+        ctx = {"cfg": cfg, "body": body, "payload": chat_payload,
                "session_key": session_key, "turn_title": turn_title,
                "started": started, "deadline": started + CHAT_DEADLINE_SECONDS}
+        return want_stream, stream, account, served_model, ctx
+
+    def _post_chat(self):
+        payload = self._read_json()
+        if not isinstance(payload, dict):
+            return self._error(400, "请求体必须是 JSON 对象")
+        opened = self._open_chat(payload, "chat")
+        if opened is None:
+            return None
+        want_stream, stream, account, model, ctx = opened
         if want_stream:
-            return self._chat_stream(stream, account, served_model, ctx)
-        return self._chat_nonstream(stream, account, served_model, ctx)
+            return self._chat_stream(stream, account, model, ctx)
+        return self._chat_nonstream(stream, account, model, ctx)
 
     def _write_stream_error(self, exc):
         try:
@@ -1518,47 +1547,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = self._read_json()
         if not isinstance(payload, dict):
             return self._error(400, "请求体必须是 JSON 对象")
-        cfg = rc.load_config(DATA_DIR)
-        if not rc.configured_config(cfg):
-            return self._error(503, "小浣熊出口未启用：请在面板打开「启用」。")
-        try:
-            chat_payload = ra.to_chat_payload(payload, default_model=rc.DEFAULT_MODEL)
-        except ValueError as exc:
-            return self._error(400, str(exc))
-        model, model_err = resolve_model(chat_payload.get("model"), cfg)
-        if model_err:
-            return self._error(400, model_err, code="model_not_found")
-        chat_payload["model"] = model
-        want_stream = bool(chat_payload.get("stream"))
-        started = time.time()
-        if not _enter_chat():
-            return self._error(503, "并发已满，请稍后重试", "server_error")
-        session_key = session_key_for(chat_payload, self.headers)
-        try:
-            body, turn_title = rc.build_chat_body(chat_payload, cfg)
-            if not want_stream:
-                # 非流式客户端改走同源 /llm/v1 的非流式（见 rc._chat_url）
-                body["stream"] = False
-            stream, account, served_model = rc.open_chat(
-                cfg, body, session_key, turn_title=turn_title,
-                deadline=started + CHAT_DEADLINE_SECONDS)
-            stream = guard_stream(stream, body, cfg)
-        except rc.RaccoonError as exc:
-            _leave_chat()
-            record_usage({"ts": int(started), "kind": "messages", "model": model,
-                          "status": getattr(exc, "status", 502) or 502,
-                          "elapsed_ms": int((time.time() - started) * 1000),
-                          "error": str(exc)[:200]})
-            return self._raccoon_error(exc)
-        except Exception:
-            _leave_chat()
-            raise
-        ctx = {"cfg": cfg, "body": body, "payload": chat_payload,
-               "session_key": session_key, "turn_title": turn_title,
-               "started": started, "deadline": started + CHAT_DEADLINE_SECONDS}
+        opened = self._open_chat(
+            payload, "messages",
+            translate=lambda p: ra.to_chat_payload(p, default_model=rc.DEFAULT_MODEL))
+        if opened is None:
+            return None
+        want_stream, stream, account, model, ctx = opened
         if want_stream:
-            return self._messages_stream(stream, account, served_model, ctx)
-        return self._messages_nonstream(stream, account, served_model, ctx)
+            return self._messages_stream(stream, account, model, ctx)
+        return self._messages_nonstream(stream, account, model, ctx)
 
     def _messages_stream(self, stream, account, model, ctx):
         session = StreamSession(self, "messages", stream, account, model, ctx)
@@ -1819,12 +1816,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._error(404, "unknown admin endpoint: %s" % path)
 
     def _public_origin(self):
-        """外部访问来源（用于渲染 Stay 用户脚本里的网关地址）。"""
+        """外部访问来源（用于渲染 Stay 用户脚本里的网关地址）。
+
+        优先使用 `RACCOON_PUBLIC_ORIGIN`（固定部署域名，不信任请求头）；未设置时
+        才由 X-Forwarded-Proto + Host 推导，Host 必须符合 hostname[:port] 形态，
+        不合法回落本机监听地址。
+        """
+        override = str(os.environ.get("RACCOON_PUBLIC_ORIGIN") or "").strip().rstrip("/")
+        m = _ORIGIN_OVERRIDE_RE.match(override) if override else None
+        if m and _valid_host_header(m.group(2)):
+            return override
         proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
         if proto not in ("http", "https"):
             proto = "https" if hasattr(self.connection, "getpeercert") else "http"
         host = str(self.headers.get("Host") or "").strip()
-        if not host or any(ch in host for ch in "\r\n /\\"):
+        if not host or not _valid_host_header(host):
             try:
                 host = "127.0.0.1:%d" % self.server.server_address[1]
             except Exception:
@@ -1860,6 +1866,101 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ---- 管理面 POST ------------------------------------------------------
 
+    def _admin_save_settings(self, cfg, payload, uid, uids):
+        patch = payload.get("raccoon") if isinstance(payload.get("raccoon"), dict) else payload
+        before = rc.load_config(DATA_DIR)
+        after = rc.save_config(DATA_DIR, patch)
+        if (before["models_ttl_seconds"] != after["models_ttl_seconds"]
+                or before["include_upstream_hidden"] != after["include_upstream_hidden"]
+                or before["enabled"] != after["enabled"]
+                or before["images_enabled"] != after["images_enabled"]):
+            rc.invalidate_models()
+        rc.invalidate_overview()
+        if "proxy_slots" in payload and isinstance(payload["proxy_slots"], list):
+            # 面板回填的脱敏地址（user:***@host:port）按槽位 id 沿用落盘明文
+            slots = raccoon_settings.set_proxy_slots(
+                DATA_DIR, _merge_masked_slots(payload["proxy_slots"]))
+            rc.drop_missing_bindings(DATA_DIR, slots)
+        if isinstance(payload.get("model_reasoning_efforts"), dict):
+            raccoon_settings.set_model_reasoning_efforts(
+                DATA_DIR, payload["model_reasoning_efforts"])
+        if "checkin_delay" in payload and isinstance(payload["checkin_delay"], (list, tuple)):
+            lo, hi = payload["checkin_delay"][:2]
+            raccoon_settings.set_checkin_delay_range(DATA_DIR, lo, hi)
+        return {"ok": True, "raccoon": rc.masked_config(DATA_DIR)}
+
+    def _admin_claim_ticket(self, cfg, payload, uid, uids):
+        if not uid:
+            return 400, self._error_payload("uid required")
+        pool = rc.pool_for(cfg["accounts_dir"], trigger_auto=False)
+        acct = pool.get(uid)
+        if acct is None:
+            return 404, self._error_payload("account not found")
+        if acct.disabled or acct.needs_relogin or acct.restricted():
+            return 409, self._error_payload("账号已停用/受限/需重新登录，不能签发领取票据")
+        rc._ensure_token(acct, cfg)
+        if not acct.access_token():
+            return 409, self._error_payload("账号缺少 access_token，请重新导入或登录")
+        ticket, ttl = _issue_claim_ticket(uid)
+        return {
+            "ok": True, "uid": uid, "ticket": ticket,
+            "url": "%s#rc_ticket=%s" % (rc.CLAIM_PAGE, ticket),
+            "expires_in": int(ttl),
+        }
+
+    def _admin_post_routes(self):
+        """管理面 POST 路由表：path -> handler(cfg, payload, uid, uids)。
+
+        handler 返回 dict（200）或 (status, dict) 表示非 200 响应。
+        """
+        def _test(cfg, payload, uid, uids):
+            health = rc.health(cfg, force=True)
+            data = rc.overview(cfg, force=True)
+            return {"ok": True, "health": health,
+                    "accounts": data.get("accounts") or [],
+                    "stats": data.get("stats") or {}}
+
+        def _oauth_start(cfg, payload, uid, uids):
+            port = self.server.server_address[1] if self.server else PORT
+            return rc.oauth_start(cfg, port)
+
+        return {
+            "/admin/settings": self._admin_save_settings,
+            "/admin/test": _test,
+            "/admin/desktop/import": lambda cfg, p, uid, uids: rc.desktop_import(cfg, p.get("paths")),
+            "/admin/accounts/import": lambda cfg, p, uid, uids: rc.import_credentials(cfg, p),
+            "/admin/accounts/oauth/start": _oauth_start,
+            "/admin/accounts/oauth/poll": lambda cfg, p, uid, uids: rc.oauth_poll(cfg, p.get("session_id")),
+            "/admin/accounts/oauth/callback": lambda cfg, p, uid, uids: rc.oauth_callback(
+                cfg, p.get("session_id"), p.get("callback_url")),
+            "/admin/keepalive": lambda cfg, p, uid, uids: rc.keepalive(cfg, uids=uids),
+            "/admin/models/refresh": lambda cfg, p, uid, uids: rc.refresh_models(cfg),
+            "/admin/credits/refresh": lambda cfg, p, uid, uids: rc.refresh_credits(cfg, uids=uids),
+            "/admin/accounts/checkin": lambda cfg, p, uid, uids: rc.checkin(cfg, uid, uids=uids),
+            "/admin/accounts/claim-ticket": self._admin_claim_ticket,
+            "/admin/accounts/set-all": lambda cfg, p, uid, uids: rc.set_all(
+                cfg, bool(p.get("enabled")), uids=uids,
+                reason=str(p.get("reason") or "")),
+            "/admin/accounts/credits": lambda cfg, p, uid, uids: rc.credit_detail(cfg, uid),
+            "/admin/accounts/bind-device": lambda cfg, p, uid, uids: rc.bind_device(cfg, uid),
+            "/admin/accounts/proxy": lambda cfg, p, uid, uids: rc.set_proxy_slot(cfg, uid, p.get("slot_id")),
+            "/admin/accounts/note": lambda cfg, p, uid, uids: rc.set_note(cfg, uid, str(p.get("note") or "")),
+            "/admin/accounts/group": lambda cfg, p, uid, uids: rc.set_group(cfg, uid, str(p.get("group") or "")),
+            "/admin/accounts/weight": lambda cfg, p, uid, uids: rc.set_weight(cfg, uid, p.get("weight")),
+            "/admin/accounts/reserve-credits": lambda cfg, p, uid, uids: rc.set_reserve_credits(
+                cfg, uid, p.get("reserve_credits")),
+            "/admin/accounts/disabled-models": lambda cfg, p, uid, uids: rc.set_disabled_models(
+                cfg, uid, p.get("disabled_models")),
+            "/admin/accounts/tasks": lambda cfg, p, uid, uids: rc.set_tasks_enabled(
+                cfg, uid, bool(p.get("enabled"))),
+            "/admin/accounts/test": lambda cfg, p, uid, uids: rc.test_account(cfg, uid),
+            "/admin/accounts/enable": lambda cfg, p, uid, uids: rc.enable(cfg, uid),
+            "/admin/accounts/disable": lambda cfg, p, uid, uids: rc.disable(
+                cfg, uid, str(p.get("reason") or "manual disable")),
+            "/admin/accounts/delete": lambda cfg, p, uid, uids: rc.remove(cfg, uid),
+            "/admin/accounts/clear-cooldown": lambda cfg, p, uid, uids: rc.clear_cooldown(cfg, uid),
+        }
+
     def _admin_post(self, path):
         payload = self._read_json(4 * 1024 * 1024)
         if not isinstance(payload, dict):
@@ -1869,114 +1970,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         uids = payload.get("uids")
         if uids is not None and (not isinstance(uids, list) or not uids):
             return self._error(400, "uids must be a non-empty list")
-
-        if path == "/admin/settings":
-            patch = payload.get("raccoon") if isinstance(payload.get("raccoon"), dict) else payload
-            before = rc.load_config(DATA_DIR)
-            after = rc.save_config(DATA_DIR, patch)
-            if (before["models_ttl_seconds"] != after["models_ttl_seconds"]
-                    or before["include_upstream_hidden"] != after["include_upstream_hidden"]
-                    or before["enabled"] != after["enabled"]
-                    or before["images_enabled"] != after["images_enabled"]):
-                rc.invalidate_models()
-            rc.invalidate_overview()
-            if "proxy_slots" in payload and isinstance(payload["proxy_slots"], list):
-                # 面板回填的脱敏地址（user:***@host:port）按槽位 id 沿用落盘明文
-                slots = raccoon_settings.set_proxy_slots(
-                    DATA_DIR, _merge_masked_slots(payload["proxy_slots"]))
-                rc.drop_missing_bindings(DATA_DIR, slots)
-            if isinstance(payload.get("model_reasoning_efforts"), dict):
-                raccoon_settings.set_model_reasoning_efforts(
-                    DATA_DIR, payload["model_reasoning_efforts"])
-            if "checkin_delay" in payload and isinstance(payload["checkin_delay"], (list, tuple)):
-                lo, hi = payload["checkin_delay"][:2]
-                raccoon_settings.set_checkin_delay_range(DATA_DIR, lo, hi)
-            return self._json(200, {"ok": True, "raccoon": rc.masked_config(DATA_DIR)})
-
         # 下面这些入口在「未启用」时也要能用（否则无法从零开始配置）
-        open_paths = ("/admin/test", "/admin/desktop/import", "/admin/accounts/import",
-                      "/admin/accounts/oauth/start", "/admin/accounts/oauth/poll",
-                      "/admin/accounts/oauth/callback", "/admin/settings")
-        if not rc.configured_config(cfg) and path not in open_paths:
+        if not rc.configured_config(cfg) and path not in _ADMIN_OPEN_PATHS:
             return self._error(503, "小浣熊出口未启用：请先在设置里打开「启用」。")
-
-        if path == "/admin/test":
-            health = rc.health(cfg, force=True)
-            data = rc.overview(cfg, force=True)
-            return self._json(200, {"ok": True, "health": health,
-                                    "accounts": data.get("accounts") or [],
-                                    "stats": data.get("stats") or {}})
-        if path == "/admin/desktop/import":
-            return self._json(200, rc.desktop_import(cfg, payload.get("paths")))
-        if path == "/admin/accounts/import":
-            return self._json(200, rc.import_credentials(cfg, payload))
-        if path == "/admin/accounts/oauth/start":
-            port = self.server.server_address[1] if self.server else PORT
-            return self._json(200, rc.oauth_start(cfg, port))
-        if path == "/admin/accounts/oauth/poll":
-            return self._json(200, rc.oauth_poll(cfg, payload.get("session_id")))
-        if path == "/admin/accounts/oauth/callback":
-            return self._json(200, rc.oauth_callback(
-                cfg, payload.get("session_id"), payload.get("callback_url")))
-        if path == "/admin/keepalive":
-            return self._json(200, rc.keepalive(cfg, uids=uids))
-        if path == "/admin/models/refresh":
-            return self._json(200, rc.refresh_models(cfg))
-        if path == "/admin/credits/refresh":
-            return self._json(200, rc.refresh_credits(cfg, uids=uids))
-        if path == "/admin/accounts/checkin":
-            return self._json(200, rc.checkin(cfg, uid, uids=uids))
-        if path == "/admin/accounts/claim-ticket":
-            if not uid:
-                return self._error(400, "uid required")
-            pool = rc.pool_for(cfg["accounts_dir"], trigger_auto=False)
-            acct = pool.get(uid)
-            if acct is None:
-                return self._error(404, "account not found")
-            rc._ensure_token(acct, cfg)
-            if not acct.access_token():
-                return self._error(409, "账号缺少 access_token，请重新导入或登录")
-            ticket, ttl = _issue_claim_ticket(uid)
-            return self._json(200, {
-                "ok": True, "uid": uid, "ticket": ticket,
-                "url": "%s#rc_ticket=%s" % (rc.CLAIM_PAGE, ticket),
-                "expires_in": int(ttl),
-            })
-        if path == "/admin/accounts/set-all":
-            return self._json(200, rc.set_all(
-                cfg, bool(payload.get("enabled")), uids=uids,
-                reason=str(payload.get("reason") or "")))
-        if path == "/admin/accounts/credits":
-            return self._json(200, rc.credit_detail(cfg, uid))
-        if path == "/admin/accounts/bind-device":
-            return self._json(200, rc.bind_device(cfg, uid))
-        if path == "/admin/accounts/proxy":
-            return self._json(200, rc.set_proxy_slot(cfg, uid, payload.get("slot_id")))
-        if path == "/admin/accounts/note":
-            return self._json(200, rc.set_note(cfg, uid, str(payload.get("note") or "")))
-        if path == "/admin/accounts/group":
-            return self._json(200, rc.set_group(cfg, uid, str(payload.get("group") or "")))
-        if path == "/admin/accounts/weight":
-            return self._json(200, rc.set_weight(cfg, uid, payload.get("weight")))
-        if path == "/admin/accounts/reserve-credits":
-            return self._json(200, rc.set_reserve_credits(cfg, uid, payload.get("reserve_credits")))
-        if path == "/admin/accounts/disabled-models":
-            return self._json(200, rc.set_disabled_models(cfg, uid, payload.get("disabled_models")))
-        if path == "/admin/accounts/tasks":
-            return self._json(200, rc.set_tasks_enabled(
-                cfg, uid, bool(payload.get("enabled"))))
-        if path == "/admin/accounts/test":
-            return self._json(200, rc.test_account(cfg, uid))
-        if path == "/admin/accounts/enable":
-            return self._json(200, rc.enable(cfg, uid))
-        if path == "/admin/accounts/disable":
-            return self._json(200, rc.disable(
-                cfg, uid, str(payload.get("reason") or "manual disable")))
-        if path == "/admin/accounts/delete":
-            return self._json(200, rc.remove(cfg, uid))
-        if path == "/admin/accounts/clear-cooldown":
-            return self._json(200, rc.clear_cooldown(cfg, uid))
-        return self._error(404, "unknown admin endpoint: %s" % path)
+        handler = self._admin_post_routes().get(path)
+        if handler is None:
+            return self._error(404, "unknown admin endpoint: %s" % path)
+        result = handler(cfg, payload, uid, uids)
+        if isinstance(result, tuple):
+            status, body = result
+            return self._json(status, body)
+        return self._json(200, result)
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

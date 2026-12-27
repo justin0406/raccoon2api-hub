@@ -251,10 +251,10 @@ class SchedulerTest(unittest.TestCase):
             calls.append(1)
             release.wait(5.0)
 
-        thread = threading.Thread(target=sched._loop, args=("keepalive", 0.2, fn),
+        thread = threading.Thread(target=sched._loop, args=("keepalive", 0.1, fn),
                                   daemon=True)
         thread.start()
-        time.sleep(1.0)
+        time.sleep(0.4)
         sched._stop.set()
         release.set()
         thread.join(timeout=3.0)
@@ -270,11 +270,11 @@ class SchedulerTest(unittest.TestCase):
         def fn():
             release.wait(5.0)
 
-        thread = threading.Thread(target=sched._loop, args=("credits", 0.2, fn),
+        thread = threading.Thread(target=sched._loop, args=("credits", 0.1, fn),
                                   daemon=True)
         thread.start()
-        time.sleep(0.5)
-        sched.stop()
+        time.sleep(0.25)
+        sched.stop(join_timeout=0.05)
         release.set()
         self.assertIn("定时任务未退出", "\n".join(self.logs))
 
@@ -856,6 +856,40 @@ class GatewayUsageTest(unittest.TestCase):
     def test_read_usage_missing_file(self):
         self.assertEqual(gw.read_usage(5), [])
 
+    def test_read_usage_skips_non_dict_and_caps_limit(self):
+        path = gw.usage_path()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("not json\n")
+            fh.write("[1, 2, 3]\n")
+            fh.write('"just a string"\n')
+            for i in range(2500):
+                fh.write(json.dumps({"kind": "chat", "n": i}) + "\n")
+        rows = gw.read_usage(10 ** 8)
+        self.assertEqual(len(rows), gw.USAGE_READ_LIMIT_MAX)
+        self.assertTrue(all(isinstance(r, dict) for r in rows))
+        self.assertEqual(rows[-1]["n"], 2499)
+        self.assertEqual(len(gw.read_usage("bad-limit")), 200)
+
+    def test_usage_summary_tolerates_malformed_rows(self):
+        rows = [
+            "not-a-dict", None, 42,
+            {"status": None, "model": "m", "usage": {"total_tokens": "12",
+                                                     "prompt_tokens": {"x": 1}}},
+            {"status": "500", "model": "m", "account": "a",
+             "usage": {"completion_tokens": "bad", "total_tokens": 5}},
+            {"status": 200, "model": None, "account": None, "usage": "oops"},
+            {"status": 502, "model": "m2", "account": "a", "usage": [1, 2]},
+        ]
+        summary = gw.usage_summary(rows)
+        totals = summary["totals"]
+        self.assertEqual(totals["requests"], 4)
+        self.assertEqual(totals["errors"], 2)
+        self.assertEqual(totals["total_tokens"], 17)
+        self.assertEqual(totals["completion_tokens"], 0)
+        self.assertEqual(summary["by_model"]["m"]["total_tokens"], 17)
+        self.assertEqual(summary["by_account"]["a"]["errors"], 2)
+        self.assertEqual(gw.usage_summary("bad")["totals"]["requests"], 0)
+
     def test_client_socket_timeout_default(self):
         self.assertEqual(gw.Handler.timeout, 120)
         self.assertFalse(gw.Handler._headers_sent)
@@ -983,3 +1017,79 @@ class SidecarStatusAuthTest(unittest.TestCase):
         cs.CLAIM_TOKEN = "secret"
         status, _ = self._get("/health")
         self.assertEqual(status, 200)
+
+
+class PanelSmokeTest(unittest.TestCase):
+    """面板单文件冒烟：id 唯一、$('id') 引用全部命中、标签闭合、JS 语法（有 node 时）。"""
+
+    @staticmethod
+    def _html():
+        with open(os.path.join(H.ROOT, "panel.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_ids_unique_and_all_dollar_references_resolve(self):
+        import re
+        html = self._html()
+        ids = re.findall(r'\bid="([^"]+)"', html)
+        self.assertEqual(len(ids), len(set(ids)), "panel.html 存在重复 id")
+        refs = set(re.findall(r"\$\('([^']+)'\)", html))
+        self.assertTrue(refs)
+        self.assertEqual(sorted(refs - set(ids)), [], "面板脚本引用了不存在的 id")
+        # R-23：设置表单脏检查 + 模型筛选防抖在位
+        self.assertIn("if (CFG_DIRTY) return;", html)
+        self.assertIn("if (SLOT_DIRTY) return;", html)
+        self.assertIn("setTimeout(renderModels, 120)", html)
+        self.assertNotIn("w.name = 'rc_ticket_'", html)
+
+    def test_tags_balanced(self):
+        from html.parser import HTMLParser
+        void = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                "link", "meta", "param", "source", "track", "wbr"}
+
+        class _P(HTMLParser):
+            def __init__(self):
+                HTMLParser.__init__(self, convert_charrefs=True)
+                self.stack = []
+                self.errors = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag not in void:
+                    self.stack.append(tag)
+
+            def handle_startendtag(self, tag, attrs):
+                pass
+
+            def handle_endtag(self, tag):
+                if tag in void:
+                    return
+                if not self.stack or self.stack[-1] != tag:
+                    self.errors.append((tag, self.getpos()))
+                    return
+                self.stack.pop()
+
+        parser = _P()
+        parser.feed(self._html())
+        self.assertEqual(parser.errors, [])
+        self.assertEqual(parser.stack, [])
+
+    def test_inline_scripts_parse_with_node_when_available(self):
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", self._html(), re.S)
+        self.assertTrue(scripts)
+        for script in scripts:
+            fd, path = tempfile.mkstemp(suffix=".js")
+            os.close(fd)
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(script)
+                proc = subprocess.run([node, "--check", path],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            finally:
+                os.unlink(path)

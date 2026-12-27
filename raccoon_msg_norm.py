@@ -16,9 +16,13 @@
 """
 
 import copy
+import hashlib
+import json
 import math
 import os
 import re
+import threading
+from collections import OrderedDict
 
 from raccoon_sanitize import sanitize_text as _sanitize_text
 
@@ -111,6 +115,55 @@ def _merge_reasoning_content(dst, src):
         dst["reasoning_content"] = rc
 
 
+# 工具 Schema 归一化结果 LRU 缓存：客户端每轮请求带的工具定义几乎不变，
+# 高工具数/深 schema 场景（Claude Code / MCP 20–50 个工具）每次整份 deepcopy +
+# 递归收紧要 3–5ms。按规范化 JSON 的 sha256 做键（不存整份 schema 字符串），
+# 命中直接复用已归一化 dict（下游只读，不再 deepcopy）；上限 512 条防内存膨胀。
+_SCHEMA_CACHE_MAX = 512
+_SCHEMA_CACHE = OrderedDict()
+_SCHEMA_CACHE_LOCK = threading.Lock()
+_SCHEMA_CACHE_STATS = {"hits": 0, "misses": 0}
+
+
+def _schema_cache_key(params):
+    try:
+        canonical = json.dumps(params, sort_keys=True, ensure_ascii=False,
+                               separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).digest()
+    except (TypeError, ValueError):
+        return None
+
+
+def _clear_schema_cache():
+    with _SCHEMA_CACHE_LOCK:
+        _SCHEMA_CACHE.clear()
+        _SCHEMA_CACHE_STATS["hits"] = 0
+        _SCHEMA_CACHE_STATS["misses"] = 0
+
+
+def _schema_cache_get(key):
+    with _SCHEMA_CACHE_LOCK:
+        cached = _SCHEMA_CACHE.get(key)
+        if cached is not None:
+            _SCHEMA_CACHE.move_to_end(key)
+            _SCHEMA_CACHE_STATS["hits"] += 1
+            return cached
+        _SCHEMA_CACHE_STATS["misses"] += 1
+        return None
+
+
+def _schema_cache_put(key, value):
+    with _SCHEMA_CACHE_LOCK:
+        existing = _SCHEMA_CACHE.get(key)
+        if existing is not None:
+            _SCHEMA_CACHE.move_to_end(key)
+            return existing
+        _SCHEMA_CACHE[key] = value
+        while len(_SCHEMA_CACHE) > _SCHEMA_CACHE_MAX:
+            _SCHEMA_CACHE.popitem(last=False)
+        return value
+
+
 def _normalize_tool_parameters(fn):
     """Ensure function parameters comply with strict upstream schema (avoids code 11129).
 
@@ -135,12 +188,17 @@ def _normalize_tool_parameters(fn):
     if params is None or not isinstance(params, dict):
         fn["parameters"] = {"type": "object", "properties": {}}
         return
-    p = copy.deepcopy(params)
-    if p.get("type") != "object":
-        p["type"] = "object"
-    if "properties" not in p or not isinstance(p.get("properties"), dict):
-        p["properties"] = {}
-    _deep_normalize_schema(p)
+    key = _schema_cache_key(params)
+    p = _schema_cache_get(key) if key is not None else None
+    if p is None:
+        p = copy.deepcopy(params)
+        if p.get("type") != "object":
+            p["type"] = "object"
+        if "properties" not in p or not isinstance(p.get("properties"), dict):
+            p["properties"] = {}
+        _deep_normalize_schema(p)
+        if key is not None:
+            p = _schema_cache_put(key, p)
     fn["parameters"] = p
     if fn.get("description") is not None and not isinstance(fn["description"], str):
         fn["description"] = str(fn["description"])

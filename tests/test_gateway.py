@@ -671,9 +671,9 @@ class HeartbeatGatewayTest(GatewayBase):
     """上游静默时网关必须下发 SSE 注释保活帧，且不破坏 data 帧。"""
 
     def test_comment_frames_are_forwarded_during_silence(self):
-        H.enable(self.data_dir, stream_heartbeat_seconds=0.3)
+        H.enable(self.data_dir, stream_heartbeat_seconds=0.1)
         rc.invalidate_pool()
-        self.state.silence_after_first = 1.2
+        self.state.silence_after_first = 0.4
         status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
                                  body=dict(CHAT, stream=True))
         self.assertEqual(status, 200)
@@ -690,7 +690,7 @@ class HeartbeatGatewayTest(GatewayBase):
     def test_heartbeat_can_be_disabled(self):
         H.enable(self.data_dir, stream_heartbeat_seconds=0)
         rc.invalidate_pool()
-        self.state.silence_after_first = 1.2
+        self.state.silence_after_first = 0.3
         status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
                                  body=dict(CHAT, stream=True))
         self.assertEqual(status, 200)
@@ -936,6 +936,20 @@ class AdminTest(GatewayBase):
         self.assertTrue(data["rows"])
         self.assertGreaterEqual(data["summary"]["totals"]["requests"], 1)
 
+    def test_usage_endpoint_tolerates_malformed_rows_and_caps_limit(self):
+        with open(gw.usage_path(), "a", encoding="utf-8") as fh:
+            fh.write("garbage\n")
+            fh.write(json.dumps({"status": None, "model": "m",
+                                 "usage": {"total_tokens": {"bad": 1}}}) + "\n")
+            fh.write(json.dumps({"status": "500", "model": "m",
+                                 "usage": {"total_tokens": "abc"}}) + "\n")
+        status, _h, data = H.call_json(self.base, "GET",
+                                       "/admin/usage?limit=999999999", headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["summary"]["totals"]["requests"], 2)
+        self.assertEqual(data["summary"]["totals"]["errors"], 1)
+        self.assertEqual(data["summary"]["totals"]["total_tokens"], 0)
+
     def test_credits_refresh(self):
         status, _h, data = H.call_json(self.base, "POST", "/admin/credits/refresh",
                                        body={}, headers=self.auth)
@@ -1072,9 +1086,9 @@ class BodyTimeoutRetryTest(GatewayBase):
     """正文超时（niyou #103）：首帧前静默先同账号重开一次，仍失败才换号。"""
 
     def test_stream_reopens_when_no_content_before_body_timeout(self):
-        H.enable(self.data_dir, body_timeout_seconds=0.4, stream_heartbeat_seconds=0)
+        H.enable(self.data_dir, body_timeout_seconds=0.2, stream_heartbeat_seconds=0)
         rc.invalidate_pool()
-        self.state.stall_before_first = 1.0
+        self.state.stall_before_first = 0.8
         status, _h, raw = H.call(self.base, "POST", "/v1/chat/completions",
                                  body=dict(CHAT, stream=True))
         self.assertEqual(status, 200)
@@ -1089,9 +1103,9 @@ class BodyTimeoutRetryTest(GatewayBase):
         self.assertTrue(rows and rows[-1].get("auto_retry"), rows[-1] if rows else None)
 
     def test_nonstream_retries_within_body_budget(self):
-        H.enable(self.data_dir, body_timeout_seconds=0.4)
+        H.enable(self.data_dir, body_timeout_seconds=0.2)
         rc.invalidate_pool()
-        self.state.stall_before_first = 1.0
+        self.state.stall_before_first = 0.8
         status, _h, data = H.call_json(self.base, "POST", "/v1/chat/completions",
                                        body=dict(CHAT, stream=False))
         self.assertEqual(status, 200)
@@ -1312,9 +1326,9 @@ class AnthropicStreamHardeningTest(GatewayBase):
         return [f for f in H.sse_frames(raw) if isinstance(f, dict)]
 
     def test_keepalive_frames_reach_anthropic_client(self):
-        H.enable(self.data_dir, stream_heartbeat_seconds=0.3)
+        H.enable(self.data_dir, stream_heartbeat_seconds=0.1)
         rc.invalidate_pool()
-        self.state.silence_after_first = 1.2
+        self.state.silence_after_first = 0.4
         status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
         self.assertEqual(status, 200)
         comments = [line for line in raw.split(b"\n") if line.startswith(b":")]
@@ -1368,14 +1382,163 @@ class AnthropicStreamHardeningTest(GatewayBase):
                          rc.ESCALATED_MAX_TOKENS)
 
     def test_body_timeout_reopens_before_first_event(self):
-        H.enable(self.data_dir, body_timeout_seconds=0.4, stream_heartbeat_seconds=0)
+        H.enable(self.data_dir, body_timeout_seconds=0.2, stream_heartbeat_seconds=0)
         rc.invalidate_pool()
-        self.state.stall_before_first = 1.0
+        self.state.stall_before_first = 0.8
         status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
         self.assertEqual(status, 200)
         frames = self._frames(raw)
         self.assertEqual(H.anthropic_text(frames), self.state.chat_text)
         self.assertEqual(len(self.chat_requests()), 2, "首帧超时后应重开一次")
+
+
+class ClaimTicketHardeningTest(GatewayBase):
+    def setUp(self):
+        super().setUp()
+        gw.ADMIN_PASSWORD = "pw"
+        self.auth = {"Authorization": "Bearer pw"}
+
+    def test_public_origin_env_override_and_host_shape(self):
+        saved = os.environ.get("RACCOON_PUBLIC_ORIGIN")
+        try:
+            os.environ["RACCOON_PUBLIC_ORIGIN"] = "https://gw.example.com/"
+            status, _h, raw = H.call(self.base, "GET", "/claim/stay.user.js")
+            self.assertEqual(status, 200)
+            self.assertIn("var GATEWAY = 'https://gw.example.com'", raw.decode("utf-8"))
+            # 非法 env 值忽略，回落到 Host 推导
+            os.environ["RACCOON_PUBLIC_ORIGIN"] = "https://bad host/x"
+            status, _h, raw = H.call(self.base, "GET", "/claim/stay.user.js")
+            self.assertIn("var GATEWAY = '" + self.base + "'", raw.decode("utf-8"))
+            # 畸形 Host 回落本机监听地址，不落进脚本
+            del os.environ["RACCOON_PUBLIC_ORIGIN"]
+            hostpart = self.base.split("://", 1)[1]
+            conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1],
+                                              timeout=10)
+            try:
+                conn.request("GET", "/claim/stay.user.js", headers={"Host": "evil;x=1"})
+                resp = conn.getresponse()
+                text = resp.read().decode("utf-8")
+            finally:
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("var GATEWAY = 'http://" + hostpart + "'", text)
+            self.assertNotIn("evil", text)
+        finally:
+            if saved is None:
+                os.environ.pop("RACCOON_PUBLIC_ORIGIN", None)
+            else:
+                os.environ["RACCOON_PUBLIC_ORIGIN"] = saved
+        # 面板不再把票据写进 window.name
+        with open(os.path.join(H.ROOT, "panel.html"), encoding="utf-8") as fh:
+            panel = fh.read()
+        self.assertNotIn("w.name = 'rc_ticket_'", panel)
+
+    def test_disabled_or_restricted_account_cannot_issue_claim_ticket(self):
+        before = len(gw._CLAIM_TICKETS)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/accounts/disable",
+                                     body={"uid": "10086", "reason": "test"},
+                                     headers=self.auth)
+        self.assertEqual(status, 200)
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                       body={"uid": "10086"}, headers=self.auth)
+        self.assertEqual(status, 409, data)
+        self.assertEqual(len(gw._CLAIM_TICKETS), before)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/accounts/enable",
+                                     body={"uid": "10086"}, headers=self.auth)
+        self.assertEqual(status, 200)
+        pool = rc.pool_for(self.data_dir, trigger_auto=False)
+        pool.note_restriction(pool.get("10086"), "risk control", ttl=3600)
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                       body={"uid": "10086"}, headers=self.auth)
+        self.assertEqual(status, 409, data)
+        self.assertEqual(len(gw._CLAIM_TICKETS), before)
+
+
+class RouteTableTest(GatewayBase):
+    """R-20：共享对话初始化 + 管理面 POST 字典路由的行为回归。"""
+
+    def setUp(self):
+        super().setUp()
+        gw.ADMIN_PASSWORD = "pw"
+        self.auth = {"Authorization": "Bearer pw"}
+
+    def test_admin_post_route_table_matches_endpoints(self):
+        handler = gw.Handler.__new__(gw.Handler)
+        routes = handler._admin_post_routes()
+        expected = {
+            "/admin/settings", "/admin/test", "/admin/desktop/import",
+            "/admin/accounts/import", "/admin/accounts/oauth/start",
+            "/admin/accounts/oauth/poll", "/admin/accounts/oauth/callback",
+            "/admin/keepalive", "/admin/models/refresh", "/admin/credits/refresh",
+            "/admin/accounts/checkin", "/admin/accounts/claim-ticket",
+            "/admin/accounts/set-all", "/admin/accounts/credits",
+            "/admin/accounts/bind-device", "/admin/accounts/proxy",
+            "/admin/accounts/note", "/admin/accounts/group", "/admin/accounts/weight",
+            "/admin/accounts/reserve-credits", "/admin/accounts/disabled-models",
+            "/admin/accounts/tasks", "/admin/accounts/test", "/admin/accounts/enable",
+            "/admin/accounts/disable", "/admin/accounts/delete",
+            "/admin/accounts/clear-cooldown",
+        }
+        self.assertEqual(set(routes), expected)
+        self.assertEqual(set(gw._ADMIN_OPEN_PATHS),
+                         {"/admin/test", "/admin/desktop/import", "/admin/accounts/import",
+                          "/admin/accounts/oauth/start", "/admin/accounts/oauth/poll",
+                          "/admin/accounts/oauth/callback", "/admin/settings"})
+        status, _h, data = H.call_json(self.base, "POST", "/admin/nope", body={},
+                                       headers=self.auth)
+        self.assertEqual(status, 404)
+        self.assertIn("unknown admin endpoint", data["error"]["message"])
+        # 未启用时：未知端点和非开放端点 503，开放端点（设置/测试）仍可用
+        H.enable(self.data_dir, enabled=False)
+        status, _h, data = H.call_json(self.base, "POST", "/admin/nope", body={},
+                                       headers=self.auth)
+        self.assertEqual(status, 503)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                     body={"uid": "10086"}, headers=self.auth)
+        self.assertEqual(status, 503)
+        status, _h, data = H.call_json(self.base, "POST", "/admin/settings",
+                                       body={"raccoon": {"enabled": True}}, headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        # 路由前统一校验 uids
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/settings",
+                                     body={"uids": []}, headers=self.auth)
+        self.assertEqual(status, 400)
+        # claim-ticket 参数校验
+        status, _h, data = H.call_json(self.base, "POST", "/admin/accounts/claim-ticket",
+                                       body={}, headers=self.auth)
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["message"], "uid required")
+
+    def test_chat_and_messages_share_init_validation(self):
+        # 非对象请求体
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            status, _h, raw = H.call(self.base, "POST", path, body=[],
+                                     headers={"Content-Type": "application/json"})
+            self.assertEqual(status, 400, path)
+            self.assertIn("JSON 对象", raw.decode("utf-8"))
+        # 未知模型（两面同一套 resolve_model 错误）
+        status, _h, data = H.call_json(self.base, "POST", "/v1/chat/completions",
+                                       body=dict(CHAT, model="no-such-model"))
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"].get("code"), "model_not_found")
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages",
+                                       body={"model": "no-such-model", "max_tokens": 10,
+                                             "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"].get("code"), "model_not_found")
+        # Anthropic 翻译层 ValueError → 400
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages",
+                                       body={"model": "raccoon-8c4485", "messages": []})
+        self.assertEqual(status, 400)
+        # 未启用 → 503（两面一致）
+        H.enable(self.data_dir, enabled=False)
+        for path, body in (("/v1/chat/completions", CHAT),
+                           ("/v1/messages", {"model": "raccoon-8c4485", "max_tokens": 10,
+                                             "messages": [{"role": "user", "content": "hi"}]})):
+            status, _h, data = H.call_json(self.base, "POST", path, body=body)
+            self.assertEqual(status, 503, path)
+            self.assertIn("未启用", data["error"]["message"])
 
 
 class AdminHardeningTest(GatewayBase):
@@ -1478,7 +1641,7 @@ class StreamBodyDeadlineTest(GatewayBase):
         self.addCleanup(lambda: setattr(gw, "CHAT_DEADLINE_SECONDS",
                                         self._saved_deadline))
 
-    def _arm(self, seconds=0.6):
+    def _arm(self, seconds=0.3):
         gw.CHAT_DEADLINE_SECONDS = seconds
         H.enable(self.data_dir, body_timeout_seconds=30, stream_timeout_seconds=30,
                  stream_heartbeat_seconds=0.2)
@@ -1526,7 +1689,7 @@ class StreamBodyDeadlineTest(GatewayBase):
 
     def test_pre_first_byte_stall_respects_deadline(self):
         # R-06：总预算必须约束建连+首帧预读；上游首字节前静默超过 deadline 时按 504 收尾
-        gw.CHAT_DEADLINE_SECONDS = 0.5
+        gw.CHAT_DEADLINE_SECONDS = 0.25
         H.enable(self.data_dir, body_timeout_seconds=30, stream_timeout_seconds=30,
                  stream_heartbeat_seconds=0)
         rc.invalidate_pool()
@@ -1536,7 +1699,7 @@ class StreamBodyDeadlineTest(GatewayBase):
                                        body=dict(CHAT, stream=True), timeout=20)
         elapsed = time.time() - started
         self.assertEqual(status, 504)
-        self.assertLess(elapsed, 2.0, "deadline 0.5s 却等了 %.2fs 才返回" % elapsed)
+        self.assertLess(elapsed, 1.5, "deadline 0.25s 却等了 %.2fs 才返回" % elapsed)
         self.assertIn("总预算", data["error"]["message"])
         self.assertEqual(len(self.chat_requests()), 1, "超过总预算后不得再换号重试")
 

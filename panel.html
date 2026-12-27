@@ -840,11 +840,23 @@ let OAUTH = null;
 let ACCOUNT_ROWS = [];
 let MODEL_DATA = null;
 let CFG_SNAPSHOT = null;
+// 设置表单/代理槽/思考档位有未保存编辑时置脏：loadState() 重渲染不覆盖用户输入
+let CFG_DIRTY = false;
+let SLOT_DIRTY = false;
 let CURRENT_VIEW = 'status';
 const CLAIM_WATCH = {};
 const CLAIM_PAGE_FALLBACK = 'https://xiaohuanxiong.com/work/home';
 const CLAIM_WATCH_MS = 180000;
 const CLAIM_WATCH_AT = [20000, 60000];
+
+function markFormDirty(ev) {
+  const t = ev.target;
+  if (!t || !t.closest) return;
+  if (t.closest('#cfgForm') || t.id === 'efforts') CFG_DIRTY = true;
+  else if (t.closest('#slotForm')) SLOT_DIRTY = true;
+}
+document.addEventListener('input', markFormDirty);
+document.addEventListener('change', markFormDirty);
 
 function toast(msg, bad) {
   const el = $('toast');
@@ -1194,8 +1206,9 @@ function startClaimWatch(uid) {
   w.timers.push(setTimeout(() => recheckClaim(uid, true), CLAIM_WATCH_MS));
 }
 
-// 免登录领取脚本（Stay 在官方页上下文执行）：面板的一次性票据通过 URL hash 和
-// window.name 传给官方页，由 /claim/stay.user.js 换取账号 Cookie 并刷新。
+// 免登录领取脚本（Stay 在官方页上下文执行）：面板的一次性票据只通过 URL hash
+// 传给官方页（不再写 window.name，避免官方页及其第三方脚本读取），由
+// /claim/stay.user.js 换取账号 Cookie 并刷新。
 function copyText(text, done) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
@@ -1218,7 +1231,6 @@ async function openClaim(uid) {
   try {
     const res = await api('POST', '/admin/accounts/claim-ticket', { uid });
     if (w) {
-      try { w.name = 'rc_ticket_' + res.ticket; } catch (e) {}
       try { w.opener = null; } catch (e) {}
       w.location.href = res.url;
     } else if (!window.open(res.url, '_blank', 'noopener')) {
@@ -1355,6 +1367,7 @@ const CFG_GROUPS = [
 ];
 
 function renderSettings() {
+  if (CFG_DIRTY) return;  // 有未保存编辑：保留现场，保存/还原后再重建
   const r = STATE.raccoon || {};
   const groups = CFG_GROUPS.map((g) => {
     const bools = g.fields.filter(f => f[2] === 'bool');
@@ -1445,8 +1458,13 @@ $('btnSave').addEventListener('click', async () => {
     if (CFG_SNAPSHOT && JSON.stringify(efforts) !== CFG_SNAPSHOT.efforts) {
       payload.model_reasoning_efforts = efforts;
     }
-    if (!payload.raccoon && !payload.model_reasoning_efforts) { toast('没有改动'); return; }
+    if (SLOT_DIRTY) payload.proxy_slots = collectSlots();
+    if (!payload.raccoon && !payload.model_reasoning_efforts && !payload.proxy_slots) {
+      toast('没有改动'); return;
+    }
     await api('POST', '/admin/settings', payload);
+    CFG_DIRTY = false;
+    SLOT_DIRTY = false;
     toast('设置已保存');
     await loadState();
   } catch (e) { toast(e.message, true); }
@@ -1454,6 +1472,8 @@ $('btnSave').addEventListener('click', async () => {
 
 $('btnResetCfg').addEventListener('click', () => {
   if (!STATE) return;
+  CFG_DIRTY = false;
+  SLOT_DIRTY = false;
   renderSettings();
   renderSlots();
   toast('已还原为上次加载的值');
@@ -1461,6 +1481,7 @@ $('btnResetCfg').addEventListener('click', () => {
 
 // ---- 代理槽 ----
 function renderSlots() {
+  if (SLOT_DIRTY) return;  // 有未保存编辑：保留现场
   const slots = STATE.proxy_slots || [];
   $('slotForm').innerHTML = slots.map((s, i) => `
     <div class="slot-row">
@@ -1487,6 +1508,7 @@ $('btnAddSlot').addEventListener('click', async () => {
     slots.push({ url: '', enabled: true });
     const res = await api('POST', '/admin/settings', { proxy_slots: slots });
     STATE.proxy_slots = res.proxy_slots || slots;
+    SLOT_DIRTY = false;
     renderSlots();
   } catch (e) { toast(e.message, true); }
 });
@@ -1630,9 +1652,17 @@ async function loadModels() {
   renderModels();
 }
 
+let modelRenderTimer = null;
+function scheduleRenderModels() {
+  clearTimeout(modelRenderTimer);
+  modelRenderTimer = setTimeout(renderModels, 120);
+}
 ['mdQ', 'mdVis', 'mdCap', 'mdPrice', 'mdSort'].forEach((id) => {
-  $(id).addEventListener('input', renderModels);
-  $(id).addEventListener('change', renderModels);
+  $(id).addEventListener('input', scheduleRenderModels);
+  $(id).addEventListener('change', () => {
+    clearTimeout(modelRenderTimer);
+    renderModels();
+  });
 });
 $('mdReset').addEventListener('click', () => {
   $('mdQ').value = '';

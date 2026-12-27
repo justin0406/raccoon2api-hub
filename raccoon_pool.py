@@ -411,6 +411,10 @@ class RaccoonAccount(object):
         }
 
 
+#: 错误类状态落盘的合并窗口（秒）：窗口内多次写合并成一次原子写
+STATE_SAVE_DELAY = 1.5
+
+
 class RaccoonPool(object):
     def __init__(self, accounts_dir, config):
         self.accounts_dir = accounts_dir
@@ -423,6 +427,13 @@ class RaccoonPool(object):
         self._lock = threading.RLock()
         self._release_cond = threading.Condition()
         self._affinity = {}
+        # state.json 合并写：note_error/note_rate_limit/note_auth_failure 这类错误风暴
+        # 热路径不每个请求 fsync，而是 1.5s 窗口内合并成一次原子写；save_state()
+        # 默认仍然立即落盘（管理操作/测试可随时强制 flush）。
+        self.save_delay = STATE_SAVE_DELAY
+        self._save_timer_lock = threading.Lock()
+        self._save_dirty = False
+        self._save_timer = None
         self.load()
 
     def load(self):
@@ -484,7 +495,41 @@ class RaccoonPool(object):
                     out[str(item["name"])] = item
         return out
 
-    def save_state(self):
+    def save_state(self, defer=False):
+        """写 state.json；defer=True 时进入 1.5s 合并窗口，由后台定时器/下次
+        save_state() 立即 flush。显式 save_state() 永远立即写盘并取消待写。"""
+        if defer:
+            self._schedule_state_save()
+            return
+        with self._save_timer_lock:
+            self._save_dirty = False
+            timer = self._save_timer
+            self._save_timer = None
+        if timer is not None:
+            timer.cancel()
+        self._write_state_now()
+
+    def _schedule_state_save(self):
+        with self._save_timer_lock:
+            self._save_dirty = True
+            timer = self._save_timer
+            if timer is not None and timer.is_alive():
+                return
+            delay = max(0.0, float(self.save_delay))
+            timer = threading.Timer(delay, self._flush_deferred_state)
+            timer.daemon = True
+            self._save_timer = timer
+            timer.start()
+
+    def _flush_deferred_state(self):
+        with self._save_timer_lock:
+            self._save_timer = None
+            if not self._save_dirty:
+                return
+            self._save_dirty = False
+        self._write_state_now()
+
+    def _write_state_now(self):
         items = []
         with self._lock:
             accounts = list(self.accounts)
@@ -856,7 +901,7 @@ class RaccoonPool(object):
         if count_hourly:
             acct.record_hourly_success()
         if changed:
-            self.save_state()
+            self.save_state(defer=True)
 
     def note_auth_failure(self, acct, message):
         text = str(message or "")[:200]
@@ -869,7 +914,7 @@ class RaccoonPool(object):
             delay = min(cap, base * (2 ** (acct.auth_err_count - 1)))
             if delay > 0:
                 acct.cool_until = time.time() + delay
-        self.save_state()
+        self.save_state(defer=True)
 
     def note_error(self, acct, message, soft=False, terminal=False, cooldown=None):
         acct.last_error = str(message or "")[:200]
@@ -891,7 +936,7 @@ class RaccoonPool(object):
                 delay = float(self.config.get("err_cooldown_seconds", _api.ERR_COOLDOWN))
                 if delay > 0:
                     acct.cool_until = time.time() + delay
-        self.save_state()
+        self.save_state(defer=not terminal)
 
     def note_rate_limit(self, acct, message, model=""):
         now = time.time()
@@ -912,7 +957,7 @@ class RaccoonPool(object):
                 acct.cool_until = max(acct.cool_until, now + delay)
                 if mid:
                     acct.set_model_cooldown(mid, delay, now=now)
-        self.save_state()
+        self.save_state(defer=True)
         return delay
 
     def note_restriction(self, acct, message, ttl=None, code=None):

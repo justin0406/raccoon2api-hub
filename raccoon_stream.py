@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import raccoon_settings
+import raccoon_sse
 
 from raccoon_base import _facade as _api
 
@@ -796,7 +797,8 @@ class RaccoonStream(object):
             "model": self.model,
             "choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}],
         }
-        return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
+        raw = ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
+        return raccoon_sse.Frame(raw, payload, raccoon_sse.KIND_DATA)
 
     def _check_deadline(self):
         if self.deadline is not None and time.time() >= self.deadline:
@@ -813,7 +815,8 @@ class RaccoonStream(object):
             stripped = line.strip()
             if stripped.startswith(b":"):
                 # 保活注释帧：不解析，原样交给下游转发，别吞掉
-                yield line if line.endswith(b"\n") else line + b"\n"
+                out_line = line if line.endswith(b"\n") else line + b"\n"
+                yield raccoon_sse.Frame(out_line, None, raccoon_sse.KIND_COMMENT)
                 continue
             if not stripped.startswith(b"data:"):
                 continue
@@ -883,7 +886,8 @@ class RaccoonStream(object):
                         "finish_reason": choice.get("finish_reason"),
                     }],
                 }
-                yield ("data: " + json.dumps(out, ensure_ascii=False) + "\n\n").encode("utf-8")
+                raw = ("data: " + json.dumps(out, ensure_ascii=False) + "\n\n").encode("utf-8")
+                yield raccoon_sse.Frame(raw, out, raccoon_sse.KIND_DATA)
                 if choice.get("finish_reason"):
                     self._finish_sent = True
         # 读循环正常结束（[DONE] 或上游 EOF）才算一次成功调用；中途抛错或被
@@ -892,15 +896,18 @@ class RaccoonStream(object):
         if not self._finish_sent:
             yield self._chunk({}, "stop")
         if self._usage:
-            yield ("data: " + json.dumps({
+            usage_payload = {
                 "id": "chatcmpl-raccoon",
                 "object": "chat.completion.chunk",
                 "created": self._created,
                 "model": self.model,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
                 "usage": self._usage,
-            }, ensure_ascii=False) + "\n\n").encode("utf-8")
-        yield b"data: [DONE]\n\n"
+            }
+            raw = ("data: " + json.dumps(usage_payload, ensure_ascii=False)
+                   + "\n\n").encode("utf-8")
+            yield raccoon_sse.Frame(raw, usage_payload, raccoon_sse.KIND_DATA)
+        yield raccoon_sse.Frame(b"data: [DONE]\n\n", None, raccoon_sse.KIND_DONE)
 
 
 def _peek_first_sse_frame(resp, deadline=None):

@@ -67,8 +67,10 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | `RACCOON_HOST` / `RACCOON_PORT` | `127.0.0.1` / `8788` | 监听地址 |
 | `RACCOON_MAX_PAYLOAD_BYTES` | 16 MiB | 请求体上限（按实际读取字节数计，chunked 也拦得住） |
 | `RACCOON_MAX_IMAGE_PAYLOAD_BYTES` | 24 MiB | 生图/改图请求体上限 |
+| `RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES` | 12 MiB | 改图所有输入图（解码后）总字节上限，超限 400；防多图改图内存放大 |
 | `RACCOON_MAX_CONCURRENT_CHAT` | 32 | 网关侧并发闸门（信号量） |
 | `RACCOON_MAX_HANDLERS` | 96 | 同时在处理的连接上限（超限直接 503 + Connection: close，防慢连接堆线程） |
+| `RACCOON_PUBLIC_ORIGIN` | 空 | Stay 用户脚本里 `GATEWAY` 的固定来源（如 `https://raccoon.example.com`）；设置后不信任请求 Host/X-Forwarded-Proto |
 | `RACCOON_CHAT_DEADLINE_SECONDS` | 360 | 单个对话请求的总墙钟预算（建连/首帧 + 换号/退避 + 读完流式正文）；到点以 `RaccoonTimeout`(504) 收尾，默认 360 > `body_timeout_seconds` 默认 300 使正文超时重开可达，长思考流可调大 |
 | `RACCOON_KEEPALIVE_INTERVAL` | 1800s | 保活续期间隔（必须 ≤ `refresh_skew_seconds`） |
 | `RACCOON_CREDITS_INTERVAL` | 3600s | 积分刷新间隔 |
@@ -141,7 +143,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 全量（408 个用例）
+python3 tests/run_all.py        # 全量（432 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```

@@ -22,6 +22,8 @@ import json
 import re
 import time
 
+import raccoon_sse
+
 #: 缓冲上限：超过就原样放行，绝不无限占内存。
 MAX_BUFFER_BYTES = 512 * 1024
 
@@ -195,63 +197,32 @@ def sanitize_history(messages):
 # 帧工具
 # ---------------------------------------------------------------------------
 
-def _decode_lines(raw):
-    """把一帧原始 SSE 拆成 [(原始行, 解析出的 dict 或 None)]。"""
-    out = []
-    for line in (raw or b"").split(b"\n"):
-        stripped = line.strip()
-        if not stripped.startswith(b"data:"):
-            out.append((line, None))
-            continue
-        data = stripped[5:].strip()
-        if not data or data == b"[DONE]":
-            out.append((line, None))
-            continue
-        try:
-            frame = json.loads(data.decode("utf-8", "replace"))
-        except Exception:  # noqa: BLE001 - 帧解析必须宽松，绝不抛
-            out.append((line, None))
-            continue
-        out.append((line, frame if isinstance(frame, dict) else None))
-    return out
+_decode_lines = raccoon_sse.decode_lines
 
 
 def frame_text(raw):
     """从一帧里取 (content, reasoning)；解析失败一律返回空串。"""
-    content = reasoning = ""
-    for _line, frame in _decode_lines(raw):
-        if frame is None:
-            continue
-        choices = frame.get("choices")
-        if not isinstance(choices, list) or not choices:
-            continue
-        choice = choices[0] if isinstance(choices[0], dict) else {}
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            continue
-        if isinstance(delta.get("content"), str):
-            content += delta["content"]
-        for key in ("reasoning_content", "reasoning"):
-            if isinstance(delta.get(key), str):
-                reasoning += delta[key]
-    return content, reasoning
+    return raccoon_sse.frame_text(raw)
 
 
 def drop_frame_content(raw):
     """去掉帧里的 delta.content，保留推理 / 工具 / finish / usage 等其余内容。"""
+    if isinstance(raw, raccoon_sse.Frame) and isinstance(raw.obj, dict):
+        new_obj, changed = raccoon_sse.strip_delta_keys(raw.obj, ("content",))
+        if not changed:
+            return raw
+        out_raw = ("data: " + json.dumps(new_obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+        return raccoon_sse.Frame(out_raw, new_obj, raccoon_sse.KIND_DATA)
     out = []
     changed = False
     for line, frame in _decode_lines(raw):
         if frame is None:
             out.append(line)
             continue
-        choices = frame.get("choices")
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            delta = choices[0].get("delta")
-            if isinstance(delta, dict) and "content" in delta:
-                delta.pop("content", None)
-                changed = True
-        out.append(("data: " + json.dumps(frame, ensure_ascii=False)).encode("utf-8"))
+        new_obj, stripped = raccoon_sse.strip_delta_keys(frame, ("content",))
+        if stripped:
+            changed = True
+        out.append(("data: " + json.dumps(new_obj, ensure_ascii=False)).encode("utf-8"))
     if not changed:
         return raw
     return b"\n".join(out)
@@ -261,9 +232,7 @@ def _frame_is_terminal(raw):
     """这一帧是否带收尾信息（finish_reason / usage / [DONE]）。"""
     if b"[DONE]" in (raw or b""):
         return True
-    for _line, frame in _decode_lines(raw):
-        if frame is None:
-            continue
+    for frame in raccoon_sse.frame_objects(raw):
         if isinstance(frame.get("usage"), dict):
             return True
         choices = frame.get("choices")
@@ -278,9 +247,7 @@ def make_delta_frame(template_raw, content=None, reasoning=None):
     frame = {"id": "chatcmpl-raccoon", "object": "chat.completion.chunk",
              "created": int(time.time()), "model": "",
              "choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
-    for _line, parsed in _decode_lines(template_raw or b""):
-        if parsed is None:
-            continue
+    for parsed in raccoon_sse.frame_objects(template_raw or b""):
         for key in ("id", "object", "created", "model"):
             if parsed.get(key) is not None:
                 frame[key] = parsed[key]

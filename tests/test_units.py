@@ -685,6 +685,121 @@ class FrameToolsTest(unittest.TestCase):
                          usage["prompt_tokens"] + usage["completion_tokens"])
 
 
+class SseFrameTest(unittest.TestCase):
+    def test_frame_is_bytes_and_reuses_parsed_obj(self):
+        import raccoon_sse
+        raw = b'data: {"choices":[{"delta":{"content":"\u4f60"}}]}\n\n'
+        obj = {"choices": [{"delta": {"content": "你"}, "finish_reason": "stop"}],
+               "usage": {"total_tokens": 3}}
+        frame = raccoon_sse.Frame(raw, obj, raccoon_sse.KIND_DATA)
+        self.assertIsInstance(frame, bytes)
+        self.assertEqual(frame, raw)
+        self.assertEqual(frame.raw, raw)
+        self.assertIs(frame.obj, obj)
+        self.assertEqual(frame.kind, "data")
+        # 下游直接复用 obj（不再解析 raw）：raw 内容故意与 obj 不同也能取到 obj 的值
+        self.assertEqual(gw.scan_frame(frame), ("你", "", "stop", {"total_tokens": 3}))
+        self.assertEqual(rcg.frame_text(frame), ("你", ""))
+        events = b"".join(ra.translate_stream([frame], model="m"))
+        self.assertIn("你".encode("utf-8"), events)
+        # 普通 bytes 仍按原语义解析
+        self.assertEqual(gw.scan_frame(raw), ("你", "", "", None))
+
+    def test_frame_kinds_and_garbage_tolerance(self):
+        import raccoon_sse
+        comment = raccoon_sse.Frame(b": keep-alive\n\n", None, raccoon_sse.KIND_COMMENT)
+        done = raccoon_sse.Frame(b"data: [DONE]\n\n", None, raccoon_sse.KIND_DONE)
+        self.assertEqual(comment.kind, "comment")
+        self.assertEqual(done.kind, "done")
+        self.assertTrue(gw._is_done_frame(done))
+        self.assertFalse(gw._is_done_frame(comment))
+        self.assertEqual(gw.scan_frame(comment), ("", "", "", None))
+        # 未显式给 kind 时按内容分类
+        self.assertEqual(raccoon_sse.Frame(b": ping\n").kind, "comment")
+        self.assertEqual(raccoon_sse.Frame(b"data: [DONE]\n\n").kind, "done")
+        self.assertEqual(raccoon_sse.Frame(b"data: {}\n\n").kind, "data")
+        self.assertEqual(raccoon_sse.Frame(b"garbage").kind, "other")
+        # 多行/畸形帧宽松解析
+        multi = (b'data: {"choices":[{"delta":{"content":"a"}}]}\n'
+                 b'data: not-json\n'
+                 b'data: {"choices":[{"delta":{"reasoning":"r"}}]}\n')
+        self.assertEqual(rcg.frame_text(multi), ("a", "r"))
+
+    def test_raccoon_stream_yields_frames_with_obj(self):
+        import raccoon_sse
+        class _Raw(object):
+            def __init__(self):
+                self.lines = [
+                    b": keep-alive\n\n",
+                    b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+            def readline(self):
+                return self.lines.pop(0) if self.lines else b""
+            def close(self):
+                pass
+        class _Pool(object):
+            def release(self, acct):
+                pass
+            def note_success(self, acct, **kw):
+                pass
+        frames = list(rc.RaccoonStream(_Raw(), "m", object(), _Pool()))
+        self.assertTrue(all(isinstance(f, raccoon_sse.Frame) for f in frames))
+        self.assertEqual(frames[0].kind, "comment")
+        data_frames = [f for f in frames if f.kind == "data"]
+        self.assertTrue(data_frames)
+        chunk = [f for f in data_frames if f.obj["choices"][0]["delta"].get("content") == "hi"][0]
+        self.assertIs(raccoon_sse.frame_objects(chunk)[0], chunk.obj)
+        self.assertEqual(frames[-1].kind, "done")
+
+    def test_suppress_and_drop_do_not_mutate_frame_and_keep_sse_terminator(self):
+        import raccoon_sse
+        obj = {"choices": [{"index": 0, "delta": {"reasoning_content": "想", "content": "你"},
+                            "finish_reason": None}]}
+        raw = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+        frame = raccoon_sse.Frame(raw, obj, raccoon_sse.KIND_DATA)
+        out = gw.suppress_reasoning_frame(frame)
+        self.assertIsInstance(out, bytes)
+        self.assertNotIn(b"reasoning_content", out)
+        self.assertTrue(out.endswith(b"\n\n"))
+        self.assertIn("reasoning_content", frame.obj["choices"][0]["delta"])
+        self.assertEqual(frame.obj["choices"][0]["delta"]["content"], "你")
+        dropped = rcg.drop_frame_content(frame)
+        self.assertNotIn(b'"content"', dropped)
+        self.assertTrue(dropped.endswith(b"\n\n"))
+        self.assertIn("content", frame.obj["choices"][0]["delta"])
+        # 无需剥离的帧原样返回（保持 Frame 复用）
+        plain = {"choices": [{"delta": {"content": "x"}}]}
+        f2 = raccoon_sse.Frame(b"data: {}\n\n", plain, raccoon_sse.KIND_DATA)
+        self.assertIs(gw.suppress_reasoning_frame(f2), f2)
+        plain_reasoning = {"choices": [{"delta": {"reasoning_content": "x"}}]}
+        f3 = raccoon_sse.Frame(b"data: {}\n\n", plain_reasoning, raccoon_sse.KIND_DATA)
+        self.assertIs(rcg.drop_frame_content(f3), f3)
+
+    def test_aggregate_stream_same_for_frames_and_plain_bytes(self):
+        import raccoon_sse
+        chunks = [
+            {"id": "c1", "created": 5, "choices": [{"index": 0,
+             "delta": {"content": "你", "reasoning_content": "想"},
+             "finish_reason": None}]},
+            {"id": "c1", "created": 5, "choices": [{"index": 0,
+             "delta": {"content": "好", "tool_calls": [{"index": 0, "id": "t1",
+             "function": {"name": "f", "arguments": "{\"a\""}}]},
+             "finish_reason": "tool_calls"}], "usage": {"total_tokens": 9}},
+        ]
+        plain = [("data: " + json.dumps(c, ensure_ascii=False) + "\n\n").encode("utf-8")
+                 for c in chunks]
+        frames = [raccoon_sse.Frame(raw, c, raccoon_sse.KIND_DATA)
+                  for raw, c in zip(plain, chunks)]
+        a = gw.aggregate_stream(iter(plain), "m")
+        b = gw.aggregate_stream(iter(frames), "m")
+        a.pop("created", None); b.pop("created", None)
+        self.assertEqual(a, b)
+        self.assertEqual(a["choices"][0]["message"]["content"], "你好")
+        self.assertEqual(a["choices"][0]["message"]["reasoning_content"], "想")
+        self.assertEqual(a["choices"][0]["message"]["tool_calls"][0]["id"], "t1")
+
+
 class RestrictionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = H.new_data_dir("raccoon-restrict-")
@@ -772,6 +887,68 @@ class RestrictionTest(unittest.TestCase):
         self.assertEqual(out["results"][0]["status"], "restricted")
 
 
+class StateSaveCoalesceTest(unittest.TestCase):
+    """save_state 合并写：错误风暴窗口内只落盘一次，显式 save_state() 立即 flush。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-state-")
+        H.seed_account(self.tmp.name)
+        H.enable(self.tmp.name, credits_auto_claim=False)
+        self.pool = rc.pool_for(self.tmp.name, trigger_auto=False)
+        self.acct = self.pool.accounts[0]
+        self.pool.save_delay = 0.15
+
+    def tearDown(self):
+        self.pool.save_state()
+
+    def test_error_storm_coalesces_to_single_write(self):
+        from unittest import mock
+        calls = []
+        orig = rc._atomic_write
+
+        def counting(path, obj):
+            calls.append(1)
+            return orig(path, obj)
+
+        with mock.patch.object(rc, "_atomic_write", side_effect=counting):
+            self.pool.save_state()          # 基线立即写
+            self.assertEqual(len(calls), 1)
+            for i in range(10):
+                self.pool.note_error(self.acct, "boom %d" % i, soft=True, cooldown=0.01)
+            self.pool.note_rate_limit(self.acct, "rl", model="m")
+            self.pool.note_auth_failure(self.acct, "auth")
+            self.pool.note_success(self.acct)  # 清空错误状态也走合并写
+            self.assertEqual(len(calls), 1, "合并窗口内不能逐次 fsync")
+            time.sleep(0.35)
+            self.assertEqual(len(calls), 2, "窗口到期后只补写一次")
+        with open(self.pool.state_file, encoding="utf-8") as fh:
+            state = json.load(fh)
+        row = [x for x in state if x.get("name") == self.acct.uid][0]
+        self.assertEqual(row["last_error"], "")
+        self.assertEqual(row["auth_err_count"], 0)
+        self.assertEqual(row["err_count"], 0)
+
+    def test_immediate_save_flushes_pending_and_cancels_timer(self):
+        from unittest import mock
+        calls = []
+        orig = rc._atomic_write
+
+        def counting(path, obj):
+            calls.append(1)
+            return orig(path, obj)
+
+        with mock.patch.object(rc, "_atomic_write", side_effect=counting):
+            self.pool.note_error(self.acct, "boom", soft=True, cooldown=0.01)
+            self.assertEqual(len(calls), 0)
+            self.pool.save_state()          # 显式调用立即 flush
+            self.assertEqual(len(calls), 1)
+            time.sleep(0.3)
+            self.assertEqual(len(calls), 1, "已立即写盘后定时器不得重复写")
+            self.pool.note_rate_limit(self.acct, "rl", model="m")
+            time.sleep(0.3)
+            self.assertEqual(len(calls), 2, "下一轮合并窗口正常补写")
+
+
 class DefaultsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = H.new_data_dir("raccoon-defaults-")
@@ -820,9 +997,9 @@ class HeartbeatRawTest(unittest.TestCase):
 
     def test_heartbeat_only_after_first_byte(self):
         # 首行按外部约定可能带固有延时（含在 0.6s 里），之后才进入静默期
-        src = self._Source([(0.6, b'data: {"a":1}\n'), (0.5, b'data: {"b":2}\n'),
+        src = self._Source([(0.25, b'data: {"a":1}\n'), (0.25, b'data: {"b":2}\n'),
                             (0.0, b"")])
-        raw = rc._HeartbeatRaw(src, interval=0.2)
+        raw = rc._HeartbeatRaw(src, interval=0.08)
         try:
             first = raw.readline()
             self.assertEqual(first, b'data: {"a":1}\n')
@@ -833,17 +1010,17 @@ class HeartbeatRawTest(unittest.TestCase):
             raw.close()
 
     def test_no_heartbeat_before_first_byte(self):
-        src = self._Source([(0.15, b""), (0.15, b"")])
-        raw = rc._HeartbeatRaw(src, interval=0.1)
+        src = self._Source([(0.08, b""), (0.08, b"")])
+        raw = rc._HeartbeatRaw(src, interval=0.05)
         try:
             self.assertEqual(raw.readline(), b"")
         finally:
             raw.close()
 
     def test_heartbeat_does_not_break_frame_boundary(self):
-        src = self._Source([(0.0, b'data: {"a":1}\n'), (0.5, b'data: {"b":2}\n'),
+        src = self._Source([(0.0, b'data: {"a":1}\n'), (0.22, b'data: {"b":2}\n'),
                             (0.0, b"")])
-        raw = rc._HeartbeatRaw(src, interval=0.2)
+        raw = rc._HeartbeatRaw(src, interval=0.08)
         seen = []
         try:
             for _ in range(6):
@@ -2336,6 +2513,210 @@ class SessionIdKeyTest(unittest.TestCase):
         self.assertNotEqual(sid, other)
 
 
+class ToolSchemaCacheTest(unittest.TestCase):
+    def setUp(self):
+        import raccoon_msg_norm as mn
+        self.mn = mn
+        mn._clear_schema_cache()
+        self._saved_max = mn._SCHEMA_CACHE_MAX
+
+    def tearDown(self):
+        self.mn._SCHEMA_CACHE_MAX = self._saved_max
+        self.mn._clear_schema_cache()
+
+    def _tools(self):
+        return [{"type": "function", "function": {
+            "name": "search", "description": "web search",
+            "parameters": {
+                "type": "str",
+                "properties": {
+                    "query": {"type": "str", "description": "q", "minLength": "1"},
+                    "limit": {"type": "int", "minimum": "1", "maximum": 50},
+                    "tags": {"type": "array", "items": {"type": "str"}},
+                },
+                "required": ["query", None],
+                "additionalProperties": "false",
+            }}}]
+
+    def test_normalizes_and_hits_cache_without_mutating_input(self):
+        mn = self.mn
+        tools = self._tools()
+        original = json.loads(json.dumps(tools))
+        obj = {"tools": tools}
+        mn.normalize_tools(obj)
+        params = obj["tools"][0]["function"]["parameters"]
+        self.assertEqual(params["type"], "object")
+        self.assertEqual(params["properties"]["query"]["type"], "string")
+        self.assertEqual(params["properties"]["limit"]["minimum"], 1)
+        self.assertEqual(params["properties"]["limit"]["maximum"], 50)
+        self.assertIs(params["additionalProperties"], False)
+        self.assertEqual(params["required"], ["query"])
+        # 输入 schema 不被原地改写
+        self.assertEqual(original, self._tools())
+        self.assertEqual(mn._SCHEMA_CACHE_STATS, {"hits": 0, "misses": 1})
+        obj2 = {"tools": self._tools()}
+        mn.normalize_tools(obj2)
+        self.assertEqual(mn._SCHEMA_CACHE_STATS, {"hits": 1, "misses": 1})
+        params2 = obj2["tools"][0]["function"]["parameters"]
+        self.assertEqual(params2, params)
+        self.assertIs(params2, params)  # 命中直接复用归一化结果，不再 deepcopy
+
+    def _single(self, name, typ="str"):
+        return {"tools": [{"type": "function", "function": {
+            "name": name,
+            "parameters": {"type": "object", "properties": {
+                "x": {"type": typ, "description": name}}},
+        }}]}
+
+    def test_lru_evicts_oldest_and_separates_distinct_schemas(self):
+        mn = self.mn
+        mn._SCHEMA_CACHE_MAX = 2
+        for name in ("a", "b", "c"):
+            mn.normalize_tools(self._single(name))
+        self.assertEqual(len(mn._SCHEMA_CACHE), 2)
+        # a 已被淘汰；b/c 仍命中
+        hits = mn._SCHEMA_CACHE_STATS["hits"]
+        for name in ("b", "c"):
+            mn.normalize_tools(self._single(name))
+        self.assertEqual(mn._SCHEMA_CACHE_STATS["hits"], hits + 2)
+        # 不同 schema 不串结果
+        obj = self._single("d", "int")
+        mn.normalize_tools(obj)
+        self.assertEqual(obj["tools"][0]["function"]["parameters"]["properties"]["x"]["type"],
+                         "integer")
+
+    def test_non_json_serializable_schema_bypasses_cache(self):
+        mn = self.mn
+        obj = {"tools": [{"type": "function", "function": {
+            "name": "odd",
+            "parameters": {"type": "object", "properties": {
+                "x": {"type": "str", "description": object()}}},
+        }}]}
+        mn.normalize_tools(obj)
+        self.assertEqual(obj["tools"][0]["function"]["parameters"]["properties"]["x"]["type"],
+                         "string")
+        self.assertEqual(mn._SCHEMA_CACHE_STATS["misses"], 0)
+
+    def test_heavy_tool_set_hot_path_is_fast(self):
+        mn = self.mn
+        def deep(i, depth):
+            if depth <= 0:
+                return {"type": "str", "description": "leaf", "minLength": "1"}
+            return {"type": "object", "properties": {
+                "p%d" % j: deep(j, depth - 1) for j in range(3)},
+                "required": ["p0", None]}
+        tools = [{"type": "function", "function": {
+            "name": "tool_%d" % i, "description": "d%d" % i,
+            "parameters": {"type": "object", "properties": {
+                "a": deep(i, 3), "b": {"type": "array", "items": {"type": "str"}}}}}}
+            for i in range(30)]
+        raw = json.dumps({"tools": tools})
+        mn.normalize_tools(json.loads(raw))  # 预热（真实请求里同一批工具反复出现）
+        t0 = time.perf_counter()
+        for _ in range(5):
+            mn.normalize_tools(json.loads(raw))
+        elapsed = (time.perf_counter() - t0) / 5.0
+        self.assertLess(elapsed, 0.05)
+
+
+class MultipartEditLimitsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-media-")
+        self._saved = os.environ.get("RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES")
+        os.environ.pop("RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES", None)
+
+    def tearDown(self):
+        if self._saved is None:
+            os.environ.pop("RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES", None)
+        else:
+            os.environ["RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES"] = self._saved
+
+    @staticmethod
+    def _png(size=16):
+        return b"\x89PNG\r\n\x1a\n" + b"P" * max(0, size - 8)
+
+    def _multipart(self, parts, boundary="b123"):
+        chunks = []
+        for headers, data in parts:
+            chunks.append(("--" + boundary + "\r\n").encode())
+            chunks.append(headers.encode() + b"\r\n\r\n" + data + b"\r\n")
+        chunks.append(("--" + boundary + "--\r\n").encode())
+        return b"".join(chunks), "multipart/form-data; boundary=" + boundary
+
+    def test_parse_keeps_raw_image_bytes_without_base64_roundtrip(self):
+        import raccoon_media
+        png = self._png(64)
+        body, ctype = self._multipart([
+            ('Content-Disposition: form-data; name="prompt"', b"make it night"),
+            ('Content-Disposition: form-data; name="image"; filename="a.png"\r\n'
+             "Content-Type: image/png", png),
+            ('Content-Disposition: form-data; name="mask"; filename="m.png"\r\n'
+             "Content-Type: image/png", b"MASK"),
+        ])
+        payload = raccoon_media.parse_edit_multipart(body, ctype)
+        self.assertEqual(payload["prompt"], "make it night")
+        self.assertEqual(len(payload["image"]), 1)
+        self.assertEqual(bytes(payload["image"][0]), png)
+        self.assertNotIn("mask", payload)
+        # 下游解码直接拿到原始字节，且 build_edit_multipart 产出的二进制块逐字节正确
+        raw, mime, ext = rc._decode_image_input(payload["image"][0])
+        self.assertEqual(bytes(raw), png)
+        self.assertEqual((mime, ext), ("image/png", "png"))
+        out, out_ct = rc._build_edit_multipart("hi", [(raw, mime, ext)])
+        self.assertIn(png, out)
+        self.assertIn(b'filename="image_0.png"', out)
+
+    def test_parse_peak_memory_no_longer_multiplies_body(self):
+        import tracemalloc
+        import raccoon_media
+        payload = self._png(4 * 1024 * 1024)
+        body, ctype = self._multipart([
+            ('Content-Disposition: form-data; name="prompt"', b"x"),
+            ('Content-Disposition: form-data; name="image"; filename="a.png"\r\n'
+             "Content-Type: image/png", payload),
+        ])
+        tracemalloc.start()
+        try:
+            parsed = raccoon_media.parse_edit_multipart(body, ctype)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(parsed["image"][0]), len(payload))
+        # 索引扫描 + memoryview：解析阶段不再复制 4MB 载荷（旧实现峰值 ~5.7×）
+        self.assertLess(peak, 512 * 1024)
+
+    def test_total_input_image_bytes_limit_env_and_json_path(self):
+        import raccoon_media
+        os.environ["RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES"] = "10"
+        png = self._png(8)
+        body, ctype = self._multipart([
+            ('Content-Disposition: form-data; name="image"; filename="a.png"\r\n'
+             "Content-Type: image/png", png),
+            ('Content-Disposition: form-data; name="image"; filename="b.png"\r\n'
+             "Content-Type: image/png", png),
+        ])
+        with self.assertRaises(rc.RaccoonBadRequest) as ctx:
+            raccoon_media.parse_edit_multipart(body, ctype)
+        self.assertIn("总大小", str(ctx.exception))
+        # JSON/data-URL 路径同样受总字节上限约束
+        cfg = rc.load_config(self.tmp.name)
+        import base64 as _b64
+        url = "data:image/png;base64," + _b64.b64encode(png).decode()
+        with self.assertRaises(rc.RaccoonBadRequest) as ctx2:
+            rc.edit_image(cfg, {"prompt": "x", "image": [url, url]})
+        self.assertIn("总大小", str(ctx2.exception))
+        # 上限放宽后两图可通过拿到上游调用点（打桩避免真请求）
+        os.environ["RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES"] = "100"
+        calls = []
+        orig = rc._post_image
+        rc._post_image = lambda *a, **k: (calls.append(a), ({"ok": 1}, None))[1]
+        try:
+            rc.edit_image(cfg, {"prompt": "x", "image": [url, url]})
+        finally:
+            rc._post_image = orig
+        self.assertEqual(len(calls), 1)
+
+
 class MediaSsrfTest(unittest.TestCase):
     """P0-7：SSRF 判定表 + 钉住已校验 IP 下载（不再二次解析）。"""
 
@@ -2378,7 +2759,8 @@ class MediaSsrfTest(unittest.TestCase):
                 pass  # 客户端提前断开（体积上限用例）是预期行为，别刷栈
 
         srv = _Server(("127.0.0.1", 0), _Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, daemon=True,
+                         kwargs={"poll_interval": 0.01}).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return srv.server_address[1]
