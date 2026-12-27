@@ -109,6 +109,15 @@ _CLAIM_TICKETS_LOCK = threading.Lock()
 _CLAIM_TICKETS_MAX = 256
 _CHAT_SEM = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_CHAT))
 _USAGE_LOCK = threading.Lock()
+# /admin/login 失败限流：单 IP 10 次 / 10 分钟，全局 100 次 / 10 分钟；
+# 超限 429 + Retry-After；成功登录清该 IP 失败记录；表上限 4096 条防膨胀。
+LOGIN_FAIL_LIMIT = 10
+LOGIN_FAIL_GLOBAL_LIMIT = 100
+LOGIN_FAIL_WINDOW = 600.0
+LOGIN_FAIL_MAX_IPS = 4096
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_FAILS = {}                 # ip -> [window_start, count]
+_LOGIN_FAILS_GLOBAL = [0.0, 0]    # [window_start, count]
 _LOG_LOCK = threading.Lock()
 
 # 反代转发头：带任一即视为「经过反代」，不能再享受环回免鉴权
@@ -170,6 +179,49 @@ def _leave_chat():
         _CHAT_SEM.release()
     except ValueError:
         pass
+
+
+def _login_fail_retry_after(ip, now=None):
+    """返回该 IP / 全局还需等待的秒数；0 表示未达上限。"""
+    now = time.time() if now is None else now
+    with _LOGIN_LOCK:
+        win = _LOGIN_FAILS.get(ip)
+        if win and now - win[0] >= LOGIN_FAIL_WINDOW:
+            _LOGIN_FAILS.pop(ip, None)
+            win = None
+        g = _LOGIN_FAILS_GLOBAL
+        if now - g[0] >= LOGIN_FAIL_WINDOW:
+            g[0], g[1] = now, 0
+        wait = 0.0
+        if win and win[1] >= LOGIN_FAIL_LIMIT:
+            wait = max(wait, LOGIN_FAIL_WINDOW - (now - win[0]))
+        if g[1] >= LOGIN_FAIL_GLOBAL_LIMIT:
+            wait = max(wait, LOGIN_FAIL_WINDOW - (now - g[0]))
+        return max(1, int(wait + 0.999)) if wait > 0 else 0
+
+
+def _record_login_failure(ip, now=None):
+    now = time.time() if now is None else now
+    with _LOGIN_LOCK:
+        win = _LOGIN_FAILS.get(ip)
+        if win is None or now - win[0] >= LOGIN_FAIL_WINDOW:
+            if win is None and len(_LOGIN_FAILS) >= LOGIN_FAIL_MAX_IPS:
+                for key in [k for k, v in _LOGIN_FAILS.items()
+                            if now - v[0] >= LOGIN_FAIL_WINDOW]:
+                    _LOGIN_FAILS.pop(key, None)
+                while len(_LOGIN_FAILS) >= LOGIN_FAIL_MAX_IPS:
+                    _LOGIN_FAILS.pop(next(iter(_LOGIN_FAILS)), None)
+            win = _LOGIN_FAILS[ip] = [now, 0]
+        win[1] += 1
+        g = _LOGIN_FAILS_GLOBAL
+        if now - g[0] >= LOGIN_FAIL_WINDOW:
+            g[0], g[1] = now, 0
+        g[1] += 1
+
+
+def _clear_login_failures(ip):
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.pop(ip, None)
 
 
 def log(message):
@@ -1129,6 +1181,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "Referrer-Policy": "no-referrer",
                     "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'"})
 
+    def _login_client_ip(self):
+        """登录限流桶的客户端 IP：反代（Caddy）会把对端 IP 追加在 XFF 末段。"""
+        xff = str(self.headers.get("X-Forwarded-For") or "")
+        if xff:
+            parts = [part.strip() for part in xff.split(",") if part.strip()]
+            if parts:
+                return parts[-1][:64]
+        return str(self.client_address[0] if self.client_address else "-")[:64]
+
     def _admin_login(self):
         try:
             payload = self._read_json(64 * 1024)
@@ -1139,8 +1200,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self._is_trusted_loopback():
                 return self._json(200, {"ok": True, "message": "未设置管理口令，环回免登录"})
             return self._error(403, "未设置管理口令，仅允许本机访问；请设置 RACCOON_ADMIN_PASSWORD")
+        ip = self._login_client_ip()
+        retry_after = _login_fail_retry_after(ip)
+        if retry_after:
+            return self._error(429, "登录失败次数过多，请 %d 秒后再试" % retry_after,
+                               "rate_limit_error",
+                               extra_headers={"Retry-After": str(retry_after)})
         if not rc._const_eq(password, ADMIN_PASSWORD):
+            _record_login_failure(ip)
             return self._error(401, "口令错误", "authentication_error")
+        _clear_login_failures(ip)
         cookie = "rc_session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d%s" % (
             _session_token(), _SESSION_TTL,
             "; Secure" if self._request_is_https() else "")

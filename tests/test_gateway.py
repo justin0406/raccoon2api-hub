@@ -571,6 +571,73 @@ class AuthTest(GatewayBase):
         self.assertEqual(status, 401)
 
 
+class AdminLoginRateLimitTest(GatewayBase):
+    """R-12：/admin/login 失败限流（IP 桶 + 全局上限 + Retry-After）。"""
+
+    def setUp(self):
+        super().setUp()
+        gw.ADMIN_PASSWORD = "pw"
+        self._reset_limiter()
+        self.addCleanup(self._reset_limiter)
+
+    def _reset_limiter(self):
+        with gw._LOGIN_LOCK:
+            gw._LOGIN_FAILS.clear()
+            gw._LOGIN_FAILS_GLOBAL[0] = 0.0
+            gw._LOGIN_FAILS_GLOBAL[1] = 0
+
+    def test_failures_per_ip_return_429_with_retry_after(self):
+        hdr = {"X-Forwarded-For": "198.51.100.10, 203.0.113.9"}
+        for _ in range(gw.LOGIN_FAIL_LIMIT):
+            status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                         body={"password": "bad"}, headers=hdr)
+            self.assertEqual(status, 401)
+        status, hdrs, data = H.call_json(self.base, "POST", "/admin/login",
+                                         body={"password": "pw"}, headers=hdr)
+        self.assertEqual(status, 429)
+        self.assertGreaterEqual(int(hdrs.get("Retry-After", "0")), 1)
+        self.assertIn("过多", data["error"]["message"])
+        # 其他来源 IP 不受影响（桶键取 XFF 末段）
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                     body={"password": "pw"},
+                                     headers={"X-Forwarded-For": "203.0.113.10"})
+        self.assertEqual(status, 200)
+
+    def test_success_clears_ip_failures(self):
+        hdr = {"X-Forwarded-For": "203.0.113.11"}
+        for _ in range(gw.LOGIN_FAIL_LIMIT - 1):
+            status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                         body={"password": "bad"}, headers=hdr)
+            self.assertEqual(status, 401)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                     body={"password": "pw"}, headers=hdr)
+        self.assertEqual(status, 200)
+        for _ in range(gw.LOGIN_FAIL_LIMIT - 1):
+            status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                         body={"password": "bad"}, headers=hdr)
+            self.assertEqual(status, 401)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                     body={"password": "pw"}, headers=hdr)
+        self.assertEqual(status, 200, "成功后应清零该 IP 失败计数")
+
+    def test_global_failure_cap(self):
+        saved = gw.LOGIN_FAIL_GLOBAL_LIMIT
+        gw.LOGIN_FAIL_GLOBAL_LIMIT = 3
+        try:
+            for i in range(3):
+                status, _h, _d = H.call_json(
+                    self.base, "POST", "/admin/login", body={"password": "bad"},
+                    headers={"X-Forwarded-For": "192.0.2.%d" % (i + 1)})
+                self.assertEqual(status, 401)
+            status, hdrs, _data = H.call_json(
+                self.base, "POST", "/admin/login", body={"password": "pw"},
+                headers={"X-Forwarded-For": "192.0.2.99"})
+            self.assertEqual(status, 429)
+            self.assertIn("Retry-After", hdrs)
+        finally:
+            gw.LOGIN_FAIL_GLOBAL_LIMIT = saved
+
+
 class HeartbeatGatewayTest(GatewayBase):
     """上游静默时网关必须下发 SSE 注释保活帧，且不破坏 data 帧。"""
 
