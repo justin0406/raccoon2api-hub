@@ -937,7 +937,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         if not token:
             token = str(self.headers.get("X-API-Key") or "").strip()
-        return hmac.compare_digest(token, API_KEY)
+        return rc._const_eq(token, API_KEY)
 
     def _is_loopback(self):
         host = str(self.client_address[0] or "")
@@ -979,7 +979,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         auth = str(self.headers.get("Authorization") or "").strip()
         if ADMIN_PASSWORD and auth.lower().startswith("bearer "):
-            if hmac.compare_digest(auth[7:].strip(), ADMIN_PASSWORD):
+            if rc._const_eq(auth[7:].strip(), ADMIN_PASSWORD):
                 return True
         if not ADMIN_PASSWORD and self._is_trusted_loopback():
             return True
@@ -1139,7 +1139,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self._is_trusted_loopback():
                 return self._json(200, {"ok": True, "message": "未设置管理口令，环回免登录"})
             return self._error(403, "未设置管理口令，仅允许本机访问；请设置 RACCOON_ADMIN_PASSWORD")
-        if not hmac.compare_digest(password, ADMIN_PASSWORD):
+        if not rc._const_eq(password, ADMIN_PASSWORD):
             return self._error(401, "口令错误", "authentication_error")
         cookie = "rc_session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d%s" % (
             _session_token(), _SESSION_TTL,

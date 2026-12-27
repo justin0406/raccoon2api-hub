@@ -272,6 +272,16 @@ class KeepaliveReportTest(unittest.TestCase):
         self.assertIn("首个错误", res["message"])
 
 
+class ConstEqTest(unittest.TestCase):
+    """R-15：常量时间比较 encode 后执行，非 ASCII 不抛 TypeError。"""
+
+    def test_non_ascii_compares_without_type_error(self):
+        self.assertTrue(rc._const_eq("p\u00e4ss", "p\u00e4ss"))
+        self.assertFalse(rc._const_eq("p\u00e4ss", "pass"))
+        self.assertTrue(rc._const_eq(b"abc", "abc"))
+        self.assertFalse(rc._const_eq("abc", "abd"))
+
+
 class ResolveModelTest(unittest.TestCase):
     def setUp(self):
         self.tmp = H.new_data_dir("raccoon-resolve-")

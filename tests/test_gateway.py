@@ -556,6 +556,20 @@ class AuthTest(GatewayBase):
                                         body={"password": "bad"})
         self.assertEqual(status, 401)
 
+    def test_non_ascii_credentials_return_401_not_500(self):
+        # R-15：compare_digest 直接比非 ASCII str 会 TypeError → 500；encode 后比较只应 401
+        gw.API_KEY = "sk-test"
+        status, _h, _d = H.call_json(self.base, "GET", "/v1/models",
+                                     headers={"Authorization": "Bearer \u00e9"})
+        self.assertEqual(status, 401)
+        gw.ADMIN_PASSWORD = "pw"
+        status, _h, _d = H.call_json(self.base, "GET", "/admin/state",
+                                     headers={"Authorization": "Bearer \u00e9"})
+        self.assertEqual(status, 401)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                     body={"password": "p\u00e4ssw\u00f6rd"})
+        self.assertEqual(status, 401)
+
 
 class HeartbeatGatewayTest(GatewayBase):
     """上游静默时网关必须下发 SSE 注释保活帧，且不破坏 data 帧。"""

@@ -8,6 +8,7 @@
 
 import base64
 import datetime
+import hmac
 import json
 import os
 import platform
@@ -396,6 +397,20 @@ def _strip_bearer(raw):
             break
         val = rest.lstrip()
     return val
+
+
+def _const_eq(a, b):
+    """常量时间字符串比较：encode 成 bytes 后再 compare_digest。
+
+    直接对 str 调 hmac.compare_digest 遇非 ASCII 字符会抛 TypeError（→ 500），
+    统一 encode 后比较，非 ASCII 凭据只是普通的不匹配（→ 401）。
+    """
+    try:
+        left = a if isinstance(a, bytes) else str(a).encode("utf-8")
+        right = b if isinstance(b, bytes) else str(b).encode("utf-8")
+        return hmac.compare_digest(left, right)
+    except (TypeError, ValueError):
+        return False
 
 
 def _b64url_decode(segment):
