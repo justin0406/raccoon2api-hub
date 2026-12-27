@@ -4,7 +4,9 @@
 import http.client
 import json
 import os
+import socket
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -1472,3 +1474,49 @@ class KeepAliveRejectTest(GatewayBase):
         self.assertEqual(status, 404)
         self.assertEqual(hdrs.get("connection", "").lower(), "close")
         self._assert_next_get_ok(conn)
+
+
+class HandlerBoundTest(GatewayBase):
+    """R-03：backlog 放大 + 连接信号量封顶（超限 503）+ 未鉴权路径 Connection: close。"""
+
+    def test_request_queue_size(self):
+        self.assertEqual(self.httpd.request_queue_size, 128)
+
+    def test_unauth_paths_close_connection(self):
+        for path in ("/health", "/", "/claim/stay.user.js", "/claim/bm/nope"):
+            status, hdrs, _body = H.call(self.base, "GET", path)
+            self.assertIn(status, (200, 404), path)
+            self.assertEqual(hdrs.get("Connection", "").lower(), "close", path)
+
+    def test_over_limit_returns_503(self):
+        saved = gw.MAX_HANDLERS
+        gw.MAX_HANDLERS = 1
+        srv = None
+        slow = None
+        try:
+            srv = gw.ThreadingHTTPServer(("127.0.0.1", 0), gw.Handler)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True,
+                                      kwargs={"poll_interval": 0.02})
+            thread.start()
+            port = srv.server_address[1]
+            slow = socket.create_connection(("127.0.0.1", port), timeout=5)
+            # 只发头不发 body：handler 读请求体时占住唯一名额
+            slow.sendall(b"POST /v1/chat/completions HTTP/1.1\r\n"
+                         b"Host: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                         b"Content-Length: 100\r\n\r\n")
+            time.sleep(0.1)
+            probe = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                probe.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                data = probe.recv(4096)
+            finally:
+                probe.close()
+            self.assertTrue(data.startswith(b"HTTP/1.1 503"), data[:80])
+            self.assertIn(b"Connection: close", data)
+        finally:
+            if slow is not None:
+                slow.close()
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+            gw.MAX_HANDLERS = saved

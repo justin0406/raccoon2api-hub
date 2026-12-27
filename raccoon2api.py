@@ -82,6 +82,9 @@ MAX_PAYLOAD_BYTES = int(os.environ.get("RACCOON_MAX_PAYLOAD_BYTES", 16 * 1024 * 
 IMAGE_PAYLOAD_BYTES = int(os.environ.get("RACCOON_MAX_IMAGE_PAYLOAD_BYTES",
                                          24 * 1024 * 1024))
 MAX_CONCURRENT_CHAT = int(os.environ.get("RACCOON_MAX_CONCURRENT_CHAT", "32"))
+# 同时在处理的连接上限（每连接一个 handler 线程）：慢连接/连接洪泛时封顶，
+# 超出的新连接直接 503 + Connection: close，不无限堆线程（可用 env 调整）。
+MAX_HANDLERS = max(1, int(os.environ.get("RACCOON_MAX_HANDLERS", "96") or "96"))
 # 客户端 socket 超时：慢客户端既不读也不关时，写调用最多阻塞这么久就按「客户端断开」收尾，
 # 不会永久占住 handler 线程 + 账号 active_concurrent + chat 名额。
 CLIENT_SOCKET_TIMEOUT = int(os.environ.get("RACCOON_CLIENT_TIMEOUT", "120"))
@@ -986,6 +989,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self._headers_sent = False
+        self.close_connection = True
         self._send(204, b"", extra_headers=self._cors_headers())
 
     def do_GET(self):
@@ -997,11 +1001,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in ("/", "/panel", "/panel.html"):
                 return self._serve_panel()
             if path == "/health":
+                # 未鉴权路径：短连接（不强求 keep-alive），用完即关避免空闲线程被长期占住
+                self.close_connection = True
                 return self._json(200, {"ok": True, "version": VERSION,
                                         "data_dir": DATA_DIR})
             if path == "/auth/callback":
                 return self._oauth_callback_get(params)
             if path == "/claim/stay.user.js":
+                self.close_connection = True
                 body = raccoon_stay.render(self._public_origin()).encode("utf-8")
                 return self._send(200, body, "application/javascript; charset=utf-8",
                                   {"Cache-Control": "no-store",
@@ -1109,13 +1116,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---- 面板 -------------------------------------------------------------
 
     def _serve_panel(self):
+        self.close_connection = True
         try:
             with open(PANEL_PATH, "rb") as fh:
                 body = fh.read()
         except OSError:
             return self._send(404, "panel.html 未找到", "text/plain; charset=utf-8")
         self._send(200, body, "text/html; charset=utf-8",
-                   {"Cache-Control": "no-store"})
+                   {"Cache-Control": "no-store",
+                    "X-Frame-Options": "DENY",
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                    "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'"})
 
     def _admin_login(self):
         try:
@@ -1625,9 +1637,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---- OAuth 环回 -------------------------------------------------------
 
     def _oauth_callback_get(self, params):
+        self.close_connection = True
         cfg = rc.load_config(DATA_DIR)
         status, html = rc.oauth_callback_get(cfg, params)
-        self._send(status, html, "text/html; charset=utf-8")
+        self._send(status, html, "text/html; charset=utf-8",
+                   {"Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                    "Content-Security-Policy":
+                        "default-src 'none'; script-src 'unsafe-inline'; "
+                        "frame-ancestors 'none'"})
 
     # ---- 管理面 GET -------------------------------------------------------
 
@@ -1734,6 +1753,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         fetch 本接口拿 token 写 document.cookie。票据单次消费、短 TTL、绑定 uid；
         响应 CORS 精确限定 https://xiaohuanxiong.com。
         """
+        # 未鉴权换票入口：用完即关（短连接），响应仍带精确 CORS
+        self.close_connection = True
         cors = {"Access-Control-Allow-Origin": CLAIM_BOOKMARK_ORIGIN,
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer"}
@@ -1875,6 +1896,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # listen backlog：默认 5 在突发连接（面板并发/多客户端同时进入）下会被拒或超时
+    request_queue_size = 128
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._slots = threading.BoundedSemaphore(MAX_HANDLERS)
+        super(ThreadingHTTPServer, self).__init__(
+            server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        # 每连接一线程且原本无上限：慢连接/连接洪泛可堆出数千线程拖垮小机；
+        # 抢不到名额的新连接直接 503 + Connection: close 并立即关闭 socket。
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super(ThreadingHTTPServer, self).process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super(ThreadingHTTPServer, self).process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 # ---------------------------------------------------------------------------
