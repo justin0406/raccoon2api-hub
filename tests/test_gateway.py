@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """网关端到端测试：假上游 + 进程内网关，覆盖 OpenAI / Anthropic / 生图 / 管理面。"""
 
+import http.client
 import json
 import os
+import socket
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -39,6 +42,14 @@ class GatewayBase(unittest.TestCase):
             fn = getattr(rc, name, None)
             if fn is not None:
                 fn()
+        # R-02：resolve_model 只读已缓存的目录 id 集合（不 ensure_models/不续期）。
+        # 这里按真实部署里一次 /v1/models 之后的状态，把目录预置进账号内存缓存。
+        pool = rc.pool_for(self.data_dir, trigger_auto=False)
+        if pool.accounts:
+            pool.accounts[0].models = rc._parse_catalog(
+                {"categories": self.state.catalog_categories})
+            pool.accounts[0].models_fetched_at = time.time()
+            pool.version += 1
 
     def tearDown(self):
         gw.API_KEY, gw.ADMIN_PASSWORD = self._saved
@@ -405,6 +416,35 @@ class AnthropicTest(GatewayBase):
         self.assertEqual(status, 400)
         self.assertIn("messages", data["error"]["message"])
 
+    def test_nonstream_escalates_when_thinking_eats_budget(self):
+        self.state.empty_length_once = True
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body={
+            "model": "raccoon-8c4485", "max_tokens": 128, "stream": False,
+            "messages": [{"role": "user", "content": "你好"}]})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["content"][0]["text"], self.state.chat_text)
+        self.assertEqual(int(self.state.last_body["max_tokens"]),
+                         rc.ESCALATED_MAX_TOKENS)
+        self.assertEqual(len(self.chat_requests()), 2,
+                         "空正文 + length 应抬额度重试一次")
+
+    def test_nonstream_loop_guard_aborts(self):
+        self.state.chat_text = "这是一行足够长的重复内容用于触发复读守卫\n" * 12
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body={
+            "model": "raccoon-8c4485", "max_tokens": 128, "stream": False,
+            "messages": [{"role": "user", "content": "你好"}]})
+        self.assertEqual(status, 502)
+        self.assertIn("复读", data["error"]["message"])
+
+    def test_nonstream_escalation_still_empty_returns_502(self):
+        self.state.chat_text = ""
+        self.state.chat_finish_reason = "length"
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body={
+            "model": "raccoon-8c4485", "max_tokens": 128, "stream": False,
+            "messages": [{"role": "user", "content": "你好"}]})
+        self.assertEqual(status, 502)
+        self.assertIn("额度", data["error"]["message"])
+
 
 class ImageTest(GatewayBase):
     def test_generation(self):
@@ -544,6 +584,87 @@ class AuthTest(GatewayBase):
         status, _h, _data = H.call_json(self.base, "POST", "/admin/login",
                                         body={"password": "bad"})
         self.assertEqual(status, 401)
+
+    def test_non_ascii_credentials_return_401_not_500(self):
+        # R-15：compare_digest 直接比非 ASCII str 会 TypeError → 500；encode 后比较只应 401
+        gw.API_KEY = "sk-test"
+        status, _h, _d = H.call_json(self.base, "GET", "/v1/models",
+                                     headers={"Authorization": "Bearer \u00e9"})
+        self.assertEqual(status, 401)
+        gw.ADMIN_PASSWORD = "pw"
+        status, _h, _d = H.call_json(self.base, "GET", "/admin/state",
+                                     headers={"Authorization": "Bearer \u00e9"})
+        self.assertEqual(status, 401)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                     body={"password": "p\u00e4ssw\u00f6rd"})
+        self.assertEqual(status, 401)
+
+
+class AdminLoginRateLimitTest(GatewayBase):
+    """R-12：/admin/login 失败限流（IP 桶 + 全局上限 + Retry-After）。"""
+
+    def setUp(self):
+        super().setUp()
+        gw.ADMIN_PASSWORD = "pw"
+        self._reset_limiter()
+        self.addCleanup(self._reset_limiter)
+
+    def _reset_limiter(self):
+        with gw._LOGIN_LOCK:
+            gw._LOGIN_FAILS.clear()
+            gw._LOGIN_FAILS_GLOBAL[0] = 0.0
+            gw._LOGIN_FAILS_GLOBAL[1] = 0
+
+    def test_failures_per_ip_return_429_with_retry_after(self):
+        hdr = {"X-Forwarded-For": "198.51.100.10, 203.0.113.9"}
+        for _ in range(gw.LOGIN_FAIL_LIMIT):
+            status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                         body={"password": "bad"}, headers=hdr)
+            self.assertEqual(status, 401)
+        status, hdrs, data = H.call_json(self.base, "POST", "/admin/login",
+                                         body={"password": "pw"}, headers=hdr)
+        self.assertEqual(status, 429)
+        self.assertGreaterEqual(int(hdrs.get("Retry-After", "0")), 1)
+        self.assertIn("过多", data["error"]["message"])
+        # 其他来源 IP 不受影响（桶键取 XFF 末段）
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                     body={"password": "pw"},
+                                     headers={"X-Forwarded-For": "203.0.113.10"})
+        self.assertEqual(status, 200)
+
+    def test_success_clears_ip_failures(self):
+        hdr = {"X-Forwarded-For": "203.0.113.11"}
+        for _ in range(gw.LOGIN_FAIL_LIMIT - 1):
+            status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                         body={"password": "bad"}, headers=hdr)
+            self.assertEqual(status, 401)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                     body={"password": "pw"}, headers=hdr)
+        self.assertEqual(status, 200)
+        for _ in range(gw.LOGIN_FAIL_LIMIT - 1):
+            status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                         body={"password": "bad"}, headers=hdr)
+            self.assertEqual(status, 401)
+        status, _h, _d = H.call_json(self.base, "POST", "/admin/login",
+                                     body={"password": "pw"}, headers=hdr)
+        self.assertEqual(status, 200, "成功后应清零该 IP 失败计数")
+
+    def test_global_failure_cap(self):
+        saved = gw.LOGIN_FAIL_GLOBAL_LIMIT
+        gw.LOGIN_FAIL_GLOBAL_LIMIT = 3
+        try:
+            for i in range(3):
+                status, _h, _d = H.call_json(
+                    self.base, "POST", "/admin/login", body={"password": "bad"},
+                    headers={"X-Forwarded-For": "192.0.2.%d" % (i + 1)})
+                self.assertEqual(status, 401)
+            status, hdrs, _data = H.call_json(
+                self.base, "POST", "/admin/login", body={"password": "pw"},
+                headers={"X-Forwarded-For": "192.0.2.99"})
+            self.assertEqual(status, 429)
+            self.assertIn("Retry-After", hdrs)
+        finally:
+            gw.LOGIN_FAIL_GLOBAL_LIMIT = saved
 
 
 class HeartbeatGatewayTest(GatewayBase):
@@ -1226,6 +1347,26 @@ class AnthropicStreamHardeningTest(GatewayBase):
         self.assertIn("复读", errors[0]["error"]["message"])
         self.assertEqual(frames[-1]["type"], "message_stop")
 
+    def test_escalation_still_empty_emits_single_message_stop(self):
+        # 两次（首轮 + 抬额度重试）都空正文 + length：错误必须可见且终止事件只有一个
+        self.state.chat_text = ""
+        self.state.chat_finish_reason = "length"
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body())
+        self.assertEqual(status, 200)
+        frames = self._frames(raw)
+        types = [f["type"] for f in frames]
+        self.assertEqual(types.count("message_stop"), 1,
+                         "错误路径不能再先发 retry 的 message_stop 再发 error")
+        self.assertEqual(types[-1], "message_stop")
+        self.assertIn("error", types)
+        self.assertLess(types.index("error"), types.index("message_stop"),
+                        "error 事件必须在 message_stop 之前")
+        self.assertNotIn("message_delta", types, "作废的 retry tail 不得下发")
+        errors = [f for f in frames if f["type"] == "error"]
+        self.assertIn("额度", errors[0]["error"]["message"])
+        self.assertEqual(int(self.state.last_body["max_tokens"]),
+                         rc.ESCALATED_MAX_TOKENS)
+
     def test_body_timeout_reopens_before_first_event(self):
         H.enable(self.data_dir, body_timeout_seconds=0.4, stream_heartbeat_seconds=0)
         rc.invalidate_pool()
@@ -1382,3 +1523,154 @@ class StreamBodyDeadlineTest(GatewayBase):
         self.assertTrue(errors, "Anthropic 面 deadline 超时也要写 error 事件")
         self.assertIn("总预算", errors[0]["error"]["message"])
         self.assertEqual(frames[-1].get("type"), "message_stop")
+
+    def test_pre_first_byte_stall_respects_deadline(self):
+        # R-06：总预算必须约束建连+首帧预读；上游首字节前静默超过 deadline 时按 504 收尾
+        gw.CHAT_DEADLINE_SECONDS = 0.5
+        H.enable(self.data_dir, body_timeout_seconds=30, stream_timeout_seconds=30,
+                 stream_heartbeat_seconds=0)
+        rc.invalidate_pool()
+        self.state.stall_before_first = 3.0
+        started = time.time()
+        status, _h, data = H.call_json(self.base, "POST", "/v1/chat/completions",
+                                       body=dict(CHAT, stream=True), timeout=20)
+        elapsed = time.time() - started
+        self.assertEqual(status, 504)
+        self.assertLess(elapsed, 2.0, "deadline 0.5s 却等了 %.2fs 才返回" % elapsed)
+        self.assertIn("总预算", data["error"]["message"])
+        self.assertEqual(len(self.chat_requests()), 1, "超过总预算后不得再换号重试")
+
+
+class KeepAliveRejectTest(GatewayBase):
+    """R-01：未读 body 就提前返回必须关连接；keep-alive 下不能把残留 body 当下一请求行。"""
+
+    def _conn(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1],
+                                          timeout=10)
+        self.addCleanup(conn.close)
+        return conn
+
+    def _request(self, conn, method, path, body=None, headers=None):
+        data = None
+        if body is not None:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        hdrs = dict(headers or {})
+        if data is not None:
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        payload = resp.read()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, payload
+
+    def _assert_next_get_ok(self, conn):
+        status, _hdrs, raw = self._request(conn, "GET", "/health")
+        self.assertEqual(status, 200, raw[:200])
+
+    def test_unauth_chat_reject_closes_connection(self):
+        gw.API_KEY = "sk-test"
+        conn = self._conn()
+        status, hdrs, _raw = self._request(conn, "POST", "/v1/chat/completions",
+                                           body=dict(CHAT, stream=False))
+        self.assertEqual(status, 401)
+        self.assertEqual(hdrs.get("connection", "").lower(), "close")
+        self._assert_next_get_ok(conn)
+
+    def test_admin_logout_consumes_body(self):
+        conn = self._conn()
+        status, hdrs, _raw = self._request(conn, "POST", "/admin/logout", body={},
+                                           headers={"X-Raccoon-Admin": "1"})
+        self.assertEqual(status, 200)
+        self.assertNotEqual(hdrs.get("connection", "").lower(), "close")
+        self._assert_next_get_ok(conn)
+
+    def test_admin_unauth_post_closes_connection(self):
+        gw.ADMIN_PASSWORD = "pw"
+        conn = self._conn()
+        status, hdrs, _raw = self._request(conn, "POST", "/admin/accounts/note",
+                                           body={"uid": "10086", "note": "x"},
+                                           headers={"X-Raccoon-Admin": "1"})
+        self.assertEqual(status, 401)
+        self.assertEqual(hdrs.get("connection", "").lower(), "close")
+        self._assert_next_get_ok(conn)
+
+    def test_unknown_post_closes_connection(self):
+        conn = self._conn()
+        status, hdrs, _raw = self._request(conn, "POST", "/no-such-endpoint",
+                                           body={"a": 1})
+        self.assertEqual(status, 404)
+        self.assertEqual(hdrs.get("connection", "").lower(), "close")
+        self._assert_next_get_ok(conn)
+
+
+class SecurityHeadersTest(GatewayBase):
+    """R-24/R-16：管理 JSON no-store+nosniff；面板安全头且不设会误伤内联脚本的 CSP。"""
+
+    def test_admin_json_no_store_and_nosniff(self):
+        status, hdrs, _data = H.call_json(self.base, "GET", "/admin/state")
+        self.assertEqual(status, 200)
+        self.assertIn("no-store", hdrs.get("Cache-Control", ""))
+        self.assertEqual(hdrs.get("X-Content-Type-Options", "").lower(), "nosniff")
+
+    def test_panel_security_headers_do_not_block_inline_script(self):
+        status, hdrs, raw = H.call(self.base, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("no-store", hdrs.get("Cache-Control", ""))
+        self.assertEqual(hdrs.get("X-Frame-Options", "").upper(), "DENY")
+        self.assertEqual(hdrs.get("X-Content-Type-Options", "").lower(), "nosniff")
+        self.assertIn("frame-ancestors 'none'", hdrs.get("Content-Security-Policy", ""))
+        csp = hdrs.get("Content-Security-Policy", "")
+        self.assertNotIn("default-src", csp)
+        self.assertNotIn("script-src", csp)
+        self.assertIn(b"<script", raw)
+
+    def test_callback_page_has_nosniff_and_csp(self):
+        status, hdrs, _raw = H.call(self.base, "GET", "/auth/callback")
+        self.assertEqual(status, 400)
+        self.assertEqual(hdrs.get("X-Content-Type-Options", "").lower(), "nosniff")
+        self.assertIn("default-src 'none'", hdrs.get("Content-Security-Policy", ""))
+
+
+class HandlerBoundTest(GatewayBase):
+    """R-03：backlog 放大 + 连接信号量封顶（超限 503）+ 未鉴权路径 Connection: close。"""
+
+    def test_request_queue_size(self):
+        self.assertEqual(self.httpd.request_queue_size, 128)
+
+    def test_unauth_paths_close_connection(self):
+        for path in ("/health", "/", "/claim/stay.user.js", "/claim/bm/nope"):
+            status, hdrs, _body = H.call(self.base, "GET", path)
+            self.assertIn(status, (200, 404), path)
+            self.assertEqual(hdrs.get("Connection", "").lower(), "close", path)
+
+    def test_over_limit_returns_503(self):
+        saved = gw.MAX_HANDLERS
+        gw.MAX_HANDLERS = 1
+        srv = None
+        slow = None
+        try:
+            srv = gw.ThreadingHTTPServer(("127.0.0.1", 0), gw.Handler)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True,
+                                      kwargs={"poll_interval": 0.02})
+            thread.start()
+            port = srv.server_address[1]
+            slow = socket.create_connection(("127.0.0.1", port), timeout=5)
+            # 只发头不发 body：handler 读请求体时占住唯一名额
+            slow.sendall(b"POST /v1/chat/completions HTTP/1.1\r\n"
+                         b"Host: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                         b"Content-Length: 100\r\n\r\n")
+            time.sleep(0.1)
+            probe = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                probe.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                data = probe.recv(4096)
+            finally:
+                probe.close()
+            self.assertTrue(data.startswith(b"HTTP/1.1 503"), data[:80])
+            self.assertIn(b"Connection: close", data)
+        finally:
+            if slow is not None:
+                slow.close()
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+            gw.MAX_HANDLERS = saved

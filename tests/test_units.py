@@ -6,6 +6,8 @@
 
 import json
 import os
+import random
+import string
 import sys
 import time
 import unittest
@@ -270,17 +272,68 @@ class KeepaliveReportTest(unittest.TestCase):
         self.assertIn("首个错误", res["message"])
 
 
+class ConstEqTest(unittest.TestCase):
+    """R-15：常量时间比较 encode 后执行，非 ASCII 不抛 TypeError。"""
+
+    def test_non_ascii_compares_without_type_error(self):
+        self.assertTrue(rc._const_eq("p\u00e4ss", "p\u00e4ss"))
+        self.assertFalse(rc._const_eq("p\u00e4ss", "pass"))
+        self.assertTrue(rc._const_eq(b"abc", "abc"))
+        self.assertFalse(rc._const_eq("abc", "abd"))
+
+
+class OAuthCallbackEscapeTest(unittest.TestCase):
+    """R-16：/auth/callback 页把上游昵称/uid/异常文本转义后再拼进 HTML。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-oauth-")
+        self.cfg = rc.load_config(self.tmp.name)
+        state = "s" * 32
+        self.session = rc.OAuthSession(state, state, "http://example/auth", "http://127.0.0.1/cb")
+        with rc._OAUTH_LOCK:
+            rc._OAUTH_SESSIONS[state] = self.session
+        self._saved = rc._complete_oauth_session
+
+    def tearDown(self):
+        rc._complete_oauth_session = self._saved
+        with rc._OAUTH_LOCK:
+            rc._OAUTH_SESSIONS.pop(self.session.id, None)
+
+    def test_success_escapes_nickname_and_uid(self):
+        class FakeAcct(object):
+            nickname = "<script>alert(1)</script>"
+            uid = "u<&>\""
+
+        rc._complete_oauth_session = lambda cfg, session, code: FakeAcct()
+        status, page = rc.oauth_callback_get(
+            self.cfg, {"state": self.session.state, "code": "ac_test"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
+        self.assertIn("u&lt;&amp;&gt;&quot;", page)
+
+    def test_failure_escapes_exception_text(self):
+        def _boom(cfg, session, code):
+            raise RuntimeError("<img src=x onerror=alert(1)>")
+
+        rc._complete_oauth_session = _boom
+        status, page = rc.oauth_callback_get(
+            self.cfg, {"state": self.session.state, "code": "ac_test"})
+        self.assertEqual(status, 400)
+        self.assertNotIn("<img src=x", page)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
+
+
 class ResolveModelTest(unittest.TestCase):
     def setUp(self):
         self.tmp = H.new_data_dir("raccoon-resolve-")
         self.cfg = rc.load_config(self.tmp.name)
         self.cfg["strict_models"] = True
-        self._saved = rc.model_entries
-        rc.model_entries = lambda cfg: [
-            {"id": "raccoon-8c4485"}, {"id": "sn-glm-5-3"}]
+        self._saved = rc.catalog_id_set
+        rc.catalog_id_set = lambda cfg: frozenset({"raccoon-8c4485", "sn-glm-5-3"})
 
     def tearDown(self):
-        rc.model_entries = self._saved
+        rc.catalog_id_set = self._saved
 
     def test_exact_alias(self):
         self.cfg["model_aliases"] = {"gpt-4o": "sn-glm-5-3"}
@@ -315,6 +368,71 @@ class ResolveModelTest(unittest.TestCase):
         model, err = gw.resolve_model(rc.IMAGE_MODEL_ID, self.cfg)
         self.assertEqual(model, rc.IMAGE_MODEL_ID)
         self.assertEqual(err, "")
+
+
+class CatalogIdSetTest(unittest.TestCase):
+    """R-02：目录 id 集合只读内存缓存，不触发续期/目录拉取，刷新后失效。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-catalog-")
+        self.cfg = rc.load_config(self.tmp.name)
+        self.cfg["strict_models"] = True
+        H.seed_account(self.tmp.name)
+        self.pool = rc.pool_for(self.tmp.name, trigger_auto=False)
+        self.acct = self.pool.accounts[0]
+        self._saved_ensure = rc.ensure_models
+        self._saved_token = rc._ensure_token
+        self.calls = []
+
+        def _boom_ensure(acct, cfg=None, **kw):
+            self.calls.append("ensure_models")
+            raise AssertionError("resolve_model 不得同步拉目录")
+
+        def _boom_token(acct, cfg=None):
+            self.calls.append("_ensure_token")
+            raise AssertionError("resolve_model 不得触发续期")
+
+        rc.ensure_models = _boom_ensure
+        rc._ensure_token = _boom_token
+
+    def tearDown(self):
+        rc.ensure_models = self._saved_ensure
+        rc._ensure_token = self._saved_token
+
+    def _seed_models(self, ids):
+        self.acct.models = [{"id": mid} for mid in ids]
+        self.acct.models_fetched_at = time.time()
+        self.pool.version += 1
+
+    def test_cached_ids_do_not_call_ensure_or_token(self):
+        self._seed_models(["sn-glm-5-3"])
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset({"sn-glm-5-3"}))
+        # 缓存命中：不重扫账号 models（这里故意绕过 version/时间戳改内存值）
+        self.acct.models = [{"id": "changed"}]
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset({"sn-glm-5-3"}))
+        self.acct.models = [{"id": "sn-glm-5-3"}]
+        model, err = gw.resolve_model("sn-glm-5-3", self.cfg)
+        self.assertEqual((model, err), ("sn-glm-5-3", ""))
+        model, err = gw.resolve_model("nope", self.cfg)
+        self.assertIn("未知模型", err)
+        self.assertEqual(self.calls, [], "resolve_model 不得触发 ensure_models/_ensure_token")
+
+    def test_cache_invalidates_after_refresh(self):
+        self._seed_models(["sn-glm-5-3"])
+        model, err = gw.resolve_model("sn-glm-5-3", self.cfg)
+        self.assertEqual((model, err), ("sn-glm-5-3", ""))
+        self._seed_models(["sn-new-model"])
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset({"sn-new-model"}))
+        self.assertIn("未知模型", gw.resolve_model("sn-glm-5-3", self.cfg)[1])
+        self.assertEqual(gw.resolve_model("sn-new-model", self.cfg), ("sn-new-model", ""))
+        rc.invalidate_models()
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset())
+
+    def test_empty_catalog_does_not_block(self):
+        self.assertEqual(rc.catalog_id_set(self.cfg), frozenset())
+        model, err = gw.resolve_model("any-unknown-model", self.cfg)
+        self.assertEqual((model, err), ("any-unknown-model", ""))
+        self.assertEqual(self.calls, [])
 
 
 class LoopGuardTest(unittest.TestCase):
@@ -354,6 +472,46 @@ class LoopGuardTest(unittest.TestCase):
         for _ in range(40):
             hit = guard.feed("ok") or hit
         self.assertFalse(hit)
+
+    def test_variable_digits_still_trip_after_normalize(self):
+        guard = raccoon_loopguard.LoopGuard()
+        hit = False
+        for i in range(12):
+            hit = guard.feed("第 %d 步：检查配置并重启服务\n" % i) or hit
+        self.assertTrue(hit)
+        self.assertEqual(guard.tripped, "line")
+
+    def test_numeric_table_not_tripped(self):
+        guard = raccoon_loopguard.LoopGuard()
+        hit = False
+        for i in range(40):
+            hit = guard.feed("2024-01-%02d 100\n" % (i % 28 + 1)) or hit
+        self.assertFalse(hit)
+
+
+class LoopGuardPerfTest(unittest.TestCase):
+    """R-08：优化后参数与 100KB 混合流耗时上限（防性能回退）。"""
+
+    def test_defaults_tuned(self):
+        guard = raccoon_loopguard.LoopGuard()
+        self.assertEqual(guard.window, 1024)
+        self.assertEqual(guard.check_every, 256)
+
+    def test_hundred_kb_mixed_stream_fast_and_no_trip(self):
+        rng = random.Random(7)
+        alphabet = string.ascii_letters + "中文测试内容混排" + "  \n" + "0123456789"
+        text = "".join(rng.choice(alphabet) for _ in range(100 * 1024))
+        guard = raccoon_loopguard.LoopGuard()
+        started = time.perf_counter()
+        hit = False
+        for i in range(0, len(text), 40):
+            if guard.feed(text[i:i + 40]):
+                hit = True
+                break
+        elapsed = time.perf_counter() - started
+        self.assertFalse(hit)
+        # 调参前本机 ~290ms / 报告 209ms；调参后 ~40ms。上限放宽防 CI 抖动
+        self.assertLess(elapsed, 0.15, "100KB 混合流耗时 %.1fms 超上限" % (elapsed * 1000))
 
 
 class AnthropicTranslateTest(unittest.TestCase):
@@ -707,6 +865,31 @@ class HeartbeatRawTest(unittest.TestCase):
         raw.readline()
         raw.close()
         raw.close()
+
+    def test_queue_is_bounded_when_consumer_stalls(self):
+        # R-07：消费者不读、生产者很快时，pump 线程必须被 maxsize 背压
+        class _FastSource(object):
+            def __init__(self):
+                self.read = 0
+
+            def readline(self):
+                self.read += 1
+                return b'data: {"n":%d}\n' % self.read
+
+            def close(self):
+                pass
+
+        src = _FastSource()
+        raw = rc._HeartbeatRaw(src, interval=1.0)
+        try:
+            raw.readline()  # 启动 pump
+            time.sleep(0.05)
+            self.assertEqual(raw._queue.maxsize, rc._HeartbeatRaw.QUEUE_MAXSIZE)
+            self.assertLessEqual(raw._queue.qsize(), rc._HeartbeatRaw.QUEUE_MAXSIZE)
+            self.assertLessEqual(src.read, rc._HeartbeatRaw.QUEUE_MAXSIZE + 2,
+                                 "队列满后 pump 不得继续读上游")
+        finally:
+            raw.close()
 
 
 class CheckinLockTest(unittest.TestCase):
@@ -1258,6 +1441,25 @@ class CompactGuardTest(unittest.TestCase):
         self.assertEqual(rcg.prefix_state("<analysis>x"), "analysis")
         self.assertEqual(rcg.prefix_state("<thinking>x"), "thinking")
         self.assertEqual(rcg.prefix_state("你好"), "none")
+
+    def test_large_buffered_stream_is_linear(self):
+        # R-14：前缀判定缓存后，长缓冲流不再每帧对整段文本 lower()/正则扫描
+        for head in ("<analysis>", "<thinking>"):
+            parts = [head] + ["a" * 100] * 3000
+            frames = [self._frame({"content": part}) for part in parts]
+            started = time.perf_counter()
+            out = self._run(frames)
+            elapsed = time.perf_counter() - started
+            self.assertEqual(len(out), len(frames))
+            self.assertLess(elapsed, 0.5,
+                            "%s 长缓冲流耗时 %.0fms" % (head, elapsed * 1000))
+
+    def test_closed_thinking_split_across_frames_is_hoisted(self):
+        frames = [self._frame({"content": part}) for part in
+                  ("<thinking>", "草稿", "</think", "ing>", "正文")]
+        content, reasoning = self._text(self._run(frames))
+        self.assertIn("草稿", reasoning)
+        self.assertIn("正文", content)
 
     # ---- 帧级守卫 ----
     def test_normal_stream_untouched(self):
@@ -2075,6 +2277,41 @@ class AnthropicStreamPlumbingTest(unittest.TestCase):
         self.assertEqual(types.count("message_stop"), 1)
         starts = [e["index"] for e in events if e["type"] == "content_block_start"]
         self.assertEqual(starts, [0, 1])
+
+
+class SessionKeyLightFingerprintTest(unittest.TestCase):
+    """R-10：会话键/会话 ID 不对大图 base64 做整段 json.dumps。"""
+
+    BLOB = "A" * (4 * 1024 * 1024)
+
+    def _body(self):
+        return {"model": "raccoon-8c4485", "messages": [{
+            "role": "user", "content": [
+                {"type": "text", "text": "看看这张图"},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64," + self.BLOB}}]}]}
+
+    def test_session_key_is_stable_and_light(self):
+        body = self._body()
+        started = time.perf_counter()
+        first = gw.session_key_for(body, {})
+        elapsed = time.perf_counter() - started
+        self.assertTrue(first.startswith("m:"))
+        self.assertEqual(first, gw.session_key_for(body, {}))
+        self.assertLess(elapsed, 0.05, "session_key_for 耗时 %.1fms" % (elapsed * 1000))
+        other = {"messages": [{"role": "user", "content": "纯文本"}]}
+        self.assertNotEqual(first, gw.session_key_for(other, {}))
+
+    def test_conversation_session_id_is_stable_and_light(self):
+        rc._SESSION_IDS.clear()
+        body = self._body()
+        started = time.perf_counter()
+        sid = rc._conversation_session_id("10086", body)
+        elapsed = time.perf_counter() - started
+        self.assertRegex(sid, r"^sess-0-[0-9a-f]{8}$")
+        self.assertEqual(sid, rc._conversation_session_id("10086", body))
+        self.assertLess(elapsed, 0.05,
+                        "_conversation_session_id 耗时 %.1fms" % (elapsed * 1000))
 
 
 class SessionIdKeyTest(unittest.TestCase):

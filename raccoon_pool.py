@@ -418,6 +418,8 @@ class RaccoonPool(object):
         self.state_file = os.path.join(self.folder, "state.json")
         self.config = dict(config)
         self.accounts = []
+        # 账号/目录变更计数：供 catalog_id_set 等进程内缓存做失效判断
+        self.version = 0
         self._lock = threading.RLock()
         self._release_cond = threading.Condition()
         self._affinity = {}
@@ -464,6 +466,7 @@ class RaccoonPool(object):
             accounts.append(acct)
         with self._lock:
             self.accounts = accounts
+            self.version += 1
         self.apply_proxy_slots()
 
     def _load_state(self):
@@ -588,6 +591,7 @@ class RaccoonPool(object):
                     existing.err_count = 0
                     existing.cool_until = 0.0
                 existing.models_fetched_at = 0.0
+                self.version += 1
                 self.save_state()
                 self.apply_proxy_slots()
                 return existing
@@ -596,6 +600,7 @@ class RaccoonPool(object):
             saved = _api.save_auth(self.accounts_dir, doc)
             acct = _api.RaccoonAccount(saved, self)
             self.accounts.append(acct)
+            self.version += 1
         self.save_state()
         self.apply_proxy_slots()
         return acct
@@ -607,6 +612,7 @@ class RaccoonPool(object):
         path = acct.auth.get("_path")
         with self._lock:
             self.accounts = [a for a in self.accounts if a.uid != uid]
+            self.version += 1
         _api.delete_auth(self.accounts_dir, uid, path=path)
         self.save_state()
         return True

@@ -8,6 +8,7 @@
 
 import base64
 import datetime
+import hmac
 import json
 import os
 import platform
@@ -185,11 +186,6 @@ _RACCOON_NO_DISABLE_MODELS = frozenset({
     "sn-kimi-k3-1-pro",
     "sn-glm-5-3-flash",
 })
-#: 客户端常带、但上游是否接受未实测的字段；默认不发，可在配置 chat_extra_fields 里放行。
-CHAT_OPTIONAL_FIELDS = (
-    "top_k", "presence_penalty", "frequency_penalty", "n", "seed",
-    "response_format", "logprobs", "top_logprobs", "user",
-)
 #: 上游只认 max_tokens；max_completion_tokens / max_output_tokens 会被静默丢弃。
 MAX_TOKENS_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 #: 思考吃光额度时把 max_tokens 抬到这个值重试一次。
@@ -396,6 +392,64 @@ def _strip_bearer(raw):
             break
         val = rest.lstrip()
     return val
+
+
+def _const_eq(a, b):
+    """常量时间字符串比较：encode 成 bytes 后再 compare_digest。
+
+    直接对 str 调 hmac.compare_digest 遇非 ASCII 字符会抛 TypeError（→ 500），
+    统一 encode 后比较，非 ASCII 凭据只是普通的不匹配（→ 401）。
+    """
+    try:
+        left = a if isinstance(a, bytes) else str(a).encode("utf-8")
+        right = b if isinstance(b, bytes) else str(b).encode("utf-8")
+        return hmac.compare_digest(left, right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _update_message_digest(hasher, role, content):
+    """把一条消息的角色/内容轻量喂给 hashlib（供 session key / session id 用）。
+
+    不序列化整条消息：文本块全文参与；图片等大块只记长度 + 首尾各 64 字符，
+    避免对含 MB 级 base64 图片的 content 做 json.dumps / 整段 encode。
+    """
+    hasher.update(("r:%s|" % (role or "")).encode("utf-8", "replace"))
+    if isinstance(content, str):
+        hasher.update(b"s:")
+        hasher.update(content.encode("utf-8", "replace"))
+        hasher.update(b"|")
+        return
+    if isinstance(content, (list, tuple)):
+        hasher.update(b"l:")
+        for block in content:
+            if isinstance(block, str):
+                hasher.update(b"t:")
+                hasher.update(block.encode("utf-8", "replace"))
+                hasher.update(b"|")
+                continue
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "")
+            hasher.update(btype.encode("utf-8", "replace") + b":")
+            text = block.get("text")
+            if isinstance(text, str):
+                hasher.update(text.encode("utf-8", "replace"))
+            else:
+                url = block.get("image_url")
+                if isinstance(url, dict):
+                    url = url.get("url")
+                if isinstance(url, str):
+                    hasher.update(str(len(url)).encode("ascii") + b":")
+                    hasher.update(url[:64].encode("utf-8", "replace"))
+                    if len(url) > 64:
+                        hasher.update(url[-64:].encode("utf-8", "replace"))
+            hasher.update(b"|")
+        hasher.update(b";")
+        return
+    if content is not None:
+        hasher.update(repr(content).encode("utf-8", "replace"))
+    hasher.update(b"|")
 
 
 def _b64url_decode(segment):

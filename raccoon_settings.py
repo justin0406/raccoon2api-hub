@@ -64,10 +64,6 @@ def _stat_key(path):
     return (st.st_mtime_ns, st.st_size)
 
 
-def settings_load_error(accounts_dir_):
-    return _LOAD_ERRORS.get(settings_path(accounts_dir_))
-
-
 def _probe_corruption(path):
     """无条件重解析一次当前文件；返回错误描述或 None。
 

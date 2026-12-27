@@ -628,6 +628,8 @@ class _HeartbeatRaw(object):
       发心跳会让客户端误以为请求已开始（首帧错误也就无法再回非流式错误体）。
     """
 
+    QUEUE_MAXSIZE = 256
+
     def __init__(self, inner, interval, timeout=None, keepalive=b": keep-alive\n\n",
                  deadline=None):
         self._inner = inner
@@ -642,12 +644,23 @@ class _HeartbeatRaw(object):
         # RaccoonTimeout，不能把等待拖成 socket.timeout 后又被上层重试。
         self._deadline = float(deadline) if deadline is not None else None
         self._keepalive = keepalive
-        self._queue = queue.Queue()
+        # 有界队列：慢客户端不读时 pump 线程在这里被背压，不会把上游整条流堆进内存
+        self._queue = queue.Queue(maxsize=self.QUEUE_MAXSIZE)
         self._stop = threading.Event()
         self._thread = None
         self._started = False
         self._saw_data = False
         self._closed = False
+
+    def _put(self, item):
+        """带超时的入队：队列满时轮询等待，_stop 置位后立刻放弃（避免 close 被堵住）。"""
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _pump(self):
         try:
@@ -655,11 +668,12 @@ class _HeartbeatRaw(object):
                 line = self._inner.readline()
                 if not line:
                     break
-                self._queue.put(("line", line))
+                if not self._put(("line", line)):
+                    return
         except Exception as exc:  # noqa: BLE001 - 上游读失败交给主线程处理
-            self._queue.put(("error", exc))
+            self._put(("error", exc))
         finally:
-            self._queue.put(("eof", None))
+            self._put(("eof", None))
 
     def readline(self):
         if not self._started:
@@ -889,11 +903,34 @@ class RaccoonStream(object):
         yield b"data: [DONE]\n\n"
 
 
-def _peek_first_sse_frame(resp):
-    """预读上游 SSE 直到首个完整 data: 帧，返回 (peeked_bytes, first_frame_dict_or_none, is_done)。"""
+def _peek_first_sse_frame(resp, deadline=None):
+    """预读上游 SSE 直到首个完整 data: 帧，返回 (peeked_bytes, first_frame_dict_or_none, is_done)。
+
+    传入 `deadline`（time.time() 绝对时间）时，每次 readline 前把底层 socket 超时
+    收紧到剩余预算：建连后的首帧等待同样受总预算约束，不会拖过 deadline。
+    """
     chunks = []
     data_lines = []
+    sock = None
+    orig_timeout = None
+    if deadline is not None:
+        try:
+            sock = resp.fp.raw._sock
+            orig_timeout = sock.gettimeout()
+        except Exception:  # noqa: BLE001 - 拿不到底层 socket 时只做时间检查
+            sock = None
     while True:
+        if deadline is not None:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise socket.timeout("首帧预读超过请求总预算")
+            if sock is not None:
+                try:
+                    # 不能放宽原有的单次读超时（body_timeout）：取两者较小值
+                    sock.settimeout(remaining if orig_timeout is None
+                                    else min(orig_timeout, remaining))
+                except OSError:
+                    sock = None
         line = resp.readline()
         if not line:
             break
@@ -950,19 +987,23 @@ def _conversation_session_id(uid, body):
     官方桌面端（niyou #171 / 601d870）的 chat 指纹要求这一形状；账号轮询/
     会话亲和仍由 session_key 与 pool.bind_session 单独决定，不绑死同一账号。
 
-    key 只留 uid + 首条 user 消息的 SHA-256 前 32 位：首条消息带 base64 图片
-    （上限 16MB）或大 system prompt 时，完整 JSON 当 key 会让 256 条映射常驻
-    数百 MB，把 407MB 的机器直接撑爆。value 形状不变（仍是 sess-0-<8hex>）。
+    key 只留 uid + 首条 user 消息的轻量指纹（SHA-256 前 32 位）：摘要逐块 update，
+    文本全文参与、图片块只取长度与首尾各 64 字符，不再对整条消息 json.dumps
+    （含 MB 级 base64 图片时省下几十 ms 与几十 MB 临时串）；value 形状不变。
     """
-    first_user = None
+    digest = hashlib.sha256()
+    found = False
     try:
         for message in (body or {}).get("messages") or []:
             if isinstance(message, dict) and message.get("role") == "user":
-                first_user = json.dumps(message, ensure_ascii=False, sort_keys=True)
+                _api._update_message_digest(digest, "user", message.get("content"))
+                found = True
                 break
     except Exception:
-        first_user = None
-    key = "%s|%s" % (uid, hashlib.sha256((first_user or "default").encode()).hexdigest()[:32])
+        found = False
+    if not found:
+        digest = hashlib.sha256(b"default")
+    key = "%s|%s" % (uid, digest.hexdigest()[:32])
     now = time.time()
     with _api._SESSION_IDS_LOCK:
         entry = _api._SESSION_IDS.get(key)
@@ -1015,6 +1056,13 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
     body_timeout = float(cfg.get("body_timeout_seconds", _api.BODY_TIMEOUT) or 0.0)
     timeout = body_timeout if body_timeout > 0.0 else float(
         cfg.get("stream_timeout_seconds", 600.0))
+    op_timeout = timeout
+    if deadline is not None:
+        # 总预算也约束建连等待：单次 socket 超时不得超过剩余预算
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise _api.RaccoonTimeout("小浣熊调用超过总预算，已放弃连接上游", status=504)
+        timeout = min(timeout, max(0.05, remaining))
     req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
     try:
         resp = _api._opener(getattr(acct, "proxy", "")).open(req, timeout=timeout)
@@ -1066,7 +1114,7 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
                                   deadline=deadline)
 
     try:
-        peeked, first_obj, is_done = _api._peek_first_sse_frame(resp)
+        peeked, first_obj, is_done = _api._peek_first_sse_frame(resp, deadline=deadline)
     except (socket.timeout, TimeoutError) as exc:
         try:
             resp.close()
@@ -1095,6 +1143,12 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
             _api._raise_classified(kind, status, _api._error_text(raw_str.encode("utf-8")),
                               code=(_api._error_code(first_obj)
                                     or _api._risk_control_code(raw_str) or None))
+    # 首帧已读到：把 socket 超时恢复成原始单次读超时（body_timeout/stream_timeout），
+    # 之后的总预算由 _HeartbeatRaw 的 deadline 约束（否则空闲超时会提前变成 deadline 截断）。
+    try:
+        resp.fp.raw._sock.settimeout(op_timeout)
+    except Exception:  # noqa: BLE001
+        pass
     raw = _api._HeartbeatRaw(
         _api._ReplayRaw(peeked, resp),
         float(cfg.get("stream_heartbeat_seconds", 15.0)), deadline=deadline)

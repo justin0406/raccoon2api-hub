@@ -82,12 +82,16 @@ MAX_PAYLOAD_BYTES = int(os.environ.get("RACCOON_MAX_PAYLOAD_BYTES", 16 * 1024 * 
 IMAGE_PAYLOAD_BYTES = int(os.environ.get("RACCOON_MAX_IMAGE_PAYLOAD_BYTES",
                                          24 * 1024 * 1024))
 MAX_CONCURRENT_CHAT = int(os.environ.get("RACCOON_MAX_CONCURRENT_CHAT", "32"))
+# 同时在处理的连接上限（每连接一个 handler 线程）：慢连接/连接洪泛时封顶，
+# 超出的新连接直接 503 + Connection: close，不无限堆线程（可用 env 调整）。
+MAX_HANDLERS = max(1, int(os.environ.get("RACCOON_MAX_HANDLERS", "96") or "96"))
 # 客户端 socket 超时：慢客户端既不读也不关时，写调用最多阻塞这么久就按「客户端断开」收尾，
 # 不会永久占住 handler 线程 + 账号 active_concurrent + chat 名额。
 CLIENT_SOCKET_TIMEOUT = int(os.environ.get("RACCOON_CLIENT_TIMEOUT", "120"))
 # 单个请求从进入 handler 到读完上游响应（流式正文）的总墙钟预算
-# （含换号 / 限流退避 / 等待名额）；到点由 RaccoonStream 抛 RaccoonTimeout(504) 收尾。
-CHAT_DEADLINE_SECONDS = float(os.environ.get("RACCOON_CHAT_DEADLINE_SECONDS", "180"))
+# （含建连/首帧等待、换号 / 限流退避 / 等待名额）；到点由 RaccoonStream 抛 RaccoonTimeout(504) 收尾。
+# 默认 360 > body_timeout_seconds 默认 300：正文超时两段重开在默认配置下才真正可达。
+CHAT_DEADLINE_SECONDS = float(os.environ.get("RACCOON_CHAT_DEADLINE_SECONDS", "360"))
 # usage.jsonl 超过这个体积就轮转成 usage.jsonl.1，避免只追加不轮转把磁盘写满。
 USAGE_ROTATE_BYTES = int(os.environ.get("RACCOON_USAGE_ROTATE_BYTES", 8 * 1024 * 1024))
 PANEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.html")
@@ -100,13 +104,21 @@ SCHEDULER = None
 #: /claim/bm/<ticket> 只在官方页（https://xiaohuanxiong.com）跨域读取，
 #: 绝不能改成 Access-Control-Allow-Origin: *。
 CLAIM_TICKET_TTL = float(os.environ.get("RACCOON_CLAIM_TICKET_TTL", "300"))
-CLAIM_BOOKMARK_ORIGIN = "https://xiaohuanxiong.com"
+CLAIM_ORIGIN = "https://xiaohuanxiong.com"
 _CLAIM_TICKETS = {}
 _CLAIM_TICKETS_LOCK = threading.Lock()
 _CLAIM_TICKETS_MAX = 256
 _CHAT_SEM = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_CHAT))
 _USAGE_LOCK = threading.Lock()
-_LOG_LOCK = threading.Lock()
+# /admin/login 失败限流：单 IP 10 次 / 10 分钟，全局 100 次 / 10 分钟；
+# 超限 429 + Retry-After；成功登录清该 IP 失败记录；表上限 4096 条防膨胀。
+LOGIN_FAIL_LIMIT = 10
+LOGIN_FAIL_GLOBAL_LIMIT = 100
+LOGIN_FAIL_WINDOW = 600.0
+LOGIN_FAIL_MAX_IPS = 4096
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_FAILS = {}                 # ip -> [window_start, count]
+_LOGIN_FAILS_GLOBAL = [0.0, 0]    # [window_start, count]
 
 # 反代转发头：带任一即视为「经过反代」，不能再享受环回免鉴权
 _PROXY_FORWARD_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP")
@@ -167,6 +179,49 @@ def _leave_chat():
         _CHAT_SEM.release()
     except ValueError:
         pass
+
+
+def _login_fail_retry_after(ip, now=None):
+    """返回该 IP / 全局还需等待的秒数；0 表示未达上限。"""
+    now = time.time() if now is None else now
+    with _LOGIN_LOCK:
+        win = _LOGIN_FAILS.get(ip)
+        if win and now - win[0] >= LOGIN_FAIL_WINDOW:
+            _LOGIN_FAILS.pop(ip, None)
+            win = None
+        g = _LOGIN_FAILS_GLOBAL
+        if now - g[0] >= LOGIN_FAIL_WINDOW:
+            g[0], g[1] = now, 0
+        wait = 0.0
+        if win and win[1] >= LOGIN_FAIL_LIMIT:
+            wait = max(wait, LOGIN_FAIL_WINDOW - (now - win[0]))
+        if g[1] >= LOGIN_FAIL_GLOBAL_LIMIT:
+            wait = max(wait, LOGIN_FAIL_WINDOW - (now - g[0]))
+        return max(1, int(wait + 0.999)) if wait > 0 else 0
+
+
+def _record_login_failure(ip, now=None):
+    now = time.time() if now is None else now
+    with _LOGIN_LOCK:
+        win = _LOGIN_FAILS.get(ip)
+        if win is None or now - win[0] >= LOGIN_FAIL_WINDOW:
+            if win is None and len(_LOGIN_FAILS) >= LOGIN_FAIL_MAX_IPS:
+                for key in [k for k, v in _LOGIN_FAILS.items()
+                            if now - v[0] >= LOGIN_FAIL_WINDOW]:
+                    _LOGIN_FAILS.pop(key, None)
+                while len(_LOGIN_FAILS) >= LOGIN_FAIL_MAX_IPS:
+                    _LOGIN_FAILS.pop(next(iter(_LOGIN_FAILS)), None)
+            win = _LOGIN_FAILS[ip] = [now, 0]
+        win[1] += 1
+        g = _LOGIN_FAILS_GLOBAL
+        if now - g[0] >= LOGIN_FAIL_WINDOW:
+            g[0], g[1] = now, 0
+        g[1] += 1
+
+
+def _clear_login_failures(ip):
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.pop(ip, None)
 
 
 def log(message):
@@ -328,15 +383,16 @@ def session_key_for(payload, headers):
             return "p:%s:%s" % (key, hashlib.sha1(val.encode("utf-8")).hexdigest()[:24])
     messages = (payload or {}).get("messages")
     if isinstance(messages, list) and messages:
-        head = []
+        digest = hashlib.sha1()
+        count = 0
         for msg in messages[:2]:
             if isinstance(msg, dict):
-                head.append(json.dumps({"r": msg.get("role"),
-                                        "c": msg.get("content")},
-                                       ensure_ascii=False, sort_keys=True))
-        if head:
-            seed = "|".join(head) + "|" + str((payload or {}).get("model") or "")
-            return "m:" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:24]
+                rc._update_message_digest(digest, msg.get("role"), msg.get("content"))
+                count += 1
+        if count:
+            digest.update(("|%s" % ((payload or {}).get("model") or "")).encode(
+                "utf-8", "replace"))
+            return "m:" + digest.hexdigest()[:24]
     return None
 
 
@@ -463,15 +519,13 @@ def resolve_model(name, cfg):
     if target == rc.DEFAULT_MODEL or target in MODEL_EXTRA_ALLOWED:
         return target, ""
     try:
-        entries = rc.model_entries(cfg)
+        ids = rc.catalog_id_set(cfg)
     except Exception:  # noqa: BLE001 - 目录取不到就不拦
         return target, ""
-    ids = sorted({str(item.get("id")) for item in entries
-                  if isinstance(item, dict) and item.get("id")})
-    if not ids or target in ids:
+    if not ids or target.lower() in ids:
         return target, ""
     return target, ("未知模型 %s：上游会静默回落到默认模型并返回 200，因此直接拒绝。"
-                    "可用模型：%s" % (raw, ", ".join(ids[:60])))
+                    "可用模型：%s" % (raw, ", ".join(sorted(ids)[:60])))
 
 
 # ---------------------------------------------------------------------------
@@ -826,10 +880,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if isinstance(body, str):
             body = body.encode("utf-8")
+        headers = dict(extra_headers or {})
+        lowered = {str(k).lower() for k in headers}
+        path = str(getattr(self, "path", "") or "").split("?", 1)[0]
+        if path.startswith("/admin/") and "cache-control" not in lowered:
+            # 管理面 JSON 含账号/配置/用量：禁止浏览器与中间层缓存
+            headers["Cache-Control"] = "no-store"
+            lowered.add("cache-control")
+        if (content_type.startswith("application/json")
+                and "x-content-type-options" not in lowered):
+            headers["X-Content-Type-Options"] = "nosniff"
+            lowered.add("x-content-type-options")
+        if "connection" not in lowered and getattr(self, "close_connection", False):
+            # 连接会被关闭（未读 body / 未鉴权路径）：明确告知客户端不要复用
+            headers["Connection"] = "close"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        for key, val in (extra_headers or {}).items():
+        for key, val in headers.items():
             self.send_header(key, val)
         self.end_headers()
         if body:
@@ -858,6 +926,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if code:
             payload["error"]["code"] = code
         self._json(status, payload, extra_headers=extra_headers)
+
+    def _reject_unread(self, status, message, err_type="invalid_request_error",
+                       code=None):
+        """请求体没读就提前返回：必须关连接，避免 keep-alive 残留字节污染下一请求。
+
+        HTTP/1.1 下没消费 Content-Length 指定字节就回 401/404，同一连接的下一个请求
+        会把残留 body 当成请求行解析（400/501 串包），所以统一走这里。
+        """
+        self.close_connection = True
+        return self._error(status, message, err_type, code=code,
+                           extra_headers={"Connection": "close"})
 
     def _cors_headers(self):
         return {
@@ -920,7 +999,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         if not token:
             token = str(self.headers.get("X-API-Key") or "").strip()
-        return hmac.compare_digest(token, API_KEY)
+        return rc._const_eq(token, API_KEY)
 
     def _is_loopback(self):
         host = str(self.client_address[0] or "")
@@ -962,7 +1041,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         auth = str(self.headers.get("Authorization") or "").strip()
         if ADMIN_PASSWORD and auth.lower().startswith("bearer "):
-            if hmac.compare_digest(auth[7:].strip(), ADMIN_PASSWORD):
+            if rc._const_eq(auth[7:].strip(), ADMIN_PASSWORD):
                 return True
         if not ADMIN_PASSWORD and self._is_trusted_loopback():
             return True
@@ -972,6 +1051,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self._headers_sent = False
+        self.close_connection = True
         self._send(204, b"", extra_headers=self._cors_headers())
 
     def do_GET(self):
@@ -983,11 +1063,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in ("/", "/panel", "/panel.html"):
                 return self._serve_panel()
             if path == "/health":
+                # 未鉴权路径：短连接（不强求 keep-alive），用完即关避免空闲线程被长期占住
+                self.close_connection = True
                 return self._json(200, {"ok": True, "version": VERSION,
                                         "data_dir": DATA_DIR})
             if path == "/auth/callback":
                 return self._oauth_callback_get(params)
             if path == "/claim/stay.user.js":
+                self.close_connection = True
                 body = raccoon_stay.render(self._public_origin()).encode("utf-8")
                 return self._send(200, body, "application/javascript; charset=utf-8",
                                   {"Cache-Control": "no-store",
@@ -996,19 +1079,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._claim_ticket_exchange(path[len("/claim/bm/"):])
             if path in ("/v1/models", "/models"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 return self._get_models()
             if path.startswith("/admin/"):
                 if not self._admin_ok():
-                    return self._error(401, "需要面板会话或管理口令",
-                                       "authentication_error")
+                    return self._reject_unread(401, "需要面板会话或管理口令",
+                                               "authentication_error")
                 return self._admin_get(path, params)
-            return self._error(404, "not found: %s" % path)
+            return self._reject_unread(404, "not found: %s" % path)
         except rc.RaccoonError as exc:
             return self._raccoon_error(exc)
         except Exception as exc:  # noqa: BLE001 - 网关不能因单请求异常崩掉
             log("GET %s 异常：%r" % (path, exc))
-            return self._error(500, "internal error: %s" % exc, "server_error")
+            return self._reject_unread(500, "internal error: %s" % exc, "server_error")
 
     def do_POST(self):
         self._headers_sent = False
@@ -1019,28 +1102,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 guard = self._admin_write_guard()
                 if guard is not None:
                     # body 没读，直接关连接，避免 keep-alive 把残留 body 当成下一个请求行
-                    self.close_connection = True
-                    return self._error(guard[0], guard[1])
+                    return self._reject_unread(guard[0], guard[1])
             if path == "/admin/login":
                 return self._admin_login()
             if path == "/admin/logout":
                 return self._admin_logout()
             if path.startswith("/admin/"):
                 if not self._admin_ok():
-                    return self._error(401, "需要面板会话或管理口令",
-                                       "authentication_error")
+                    return self._reject_unread(401, "需要面板会话或管理口令",
+                                               "authentication_error")
                 return self._admin_post(path)
             if path in ("/v1/chat/completions", "/chat/completions"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 return self._post_chat()
             if path in ("/v1/messages", "/messages"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 return self._post_messages()
             if path in ("/v1/messages/count_tokens", "/messages/count_tokens"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 try:
                     payload = self._read_json()
                 except ValueError as exc:
@@ -1049,9 +1131,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in ("/v1/images/generations", "/images/generations",
                         "/v1/images/edits", "/images/edits"):
                 if not self._api_key_ok():
-                    return self._error(401, "invalid api key", "authentication_error")
+                    return self._reject_unread(401, "invalid api key", "authentication_error")
                 return self._post_image(path)
-            return self._error(404, "not found: %s" % path)
+            return self._reject_unread(404, "not found: %s" % path)
         except BodyTooLarge as exc:
             self.close_connection = True
             limit = getattr(exc, "limit", None) or MAX_PAYLOAD_BYTES
@@ -1096,13 +1178,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---- 面板 -------------------------------------------------------------
 
     def _serve_panel(self):
+        self.close_connection = True
         try:
             with open(PANEL_PATH, "rb") as fh:
                 body = fh.read()
         except OSError:
             return self._send(404, "panel.html 未找到", "text/plain; charset=utf-8")
         self._send(200, body, "text/html; charset=utf-8",
-                   {"Cache-Control": "no-store"})
+                   {"Cache-Control": "no-store",
+                    "X-Frame-Options": "DENY",
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                    "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'"})
+
+    def _login_client_ip(self):
+        """登录限流桶的客户端 IP：反代（Caddy）会把对端 IP 追加在 XFF 末段。"""
+        xff = str(self.headers.get("X-Forwarded-For") or "")
+        if xff:
+            parts = [part.strip() for part in xff.split(",") if part.strip()]
+            if parts:
+                return parts[-1][:64]
+        return str(self.client_address[0] if self.client_address else "-")[:64]
 
     def _admin_login(self):
         try:
@@ -1114,8 +1210,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self._is_trusted_loopback():
                 return self._json(200, {"ok": True, "message": "未设置管理口令，环回免登录"})
             return self._error(403, "未设置管理口令，仅允许本机访问；请设置 RACCOON_ADMIN_PASSWORD")
-        if not hmac.compare_digest(password, ADMIN_PASSWORD):
+        ip = self._login_client_ip()
+        retry_after = _login_fail_retry_after(ip)
+        if retry_after:
+            return self._error(429, "登录失败次数过多，请 %d 秒后再试" % retry_after,
+                               "rate_limit_error",
+                               extra_headers={"Retry-After": str(retry_after)})
+        if not rc._const_eq(password, ADMIN_PASSWORD):
+            _record_login_failure(ip)
             return self._error(401, "口令错误", "authentication_error")
+        _clear_login_failures(ip)
         cookie = "rc_session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d%s" % (
             _session_token(), _SESSION_TTL,
             "; Secure" if self._request_is_https() else "")
@@ -1135,6 +1239,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return hasattr(self.connection, "getpeercert")
 
     def _admin_logout(self):
+        # 面板实际会发 `{}`：小 body 读掉再回，读不了（超限/超时）已置 close_connection
+        try:
+            self._read_body(4096)
+        except (ValueError, BodyTooLarge):
+            pass
         cookie = "rc_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
         return self._json(200, {"ok": True}, {"Set-Cookie": cookie})
 
@@ -1323,57 +1432,69 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
-    def _chat_nonstream(self, stream, account, model, ctx):
+    def _run_nonstream(self, stream, account, model, ctx):
+        """非流式公共主体（OpenAI chat / Anthropic messages 共用）。
+
+        loop guard → 正文超时重开（最多 2 次）→ 思考吃光额度抬额度重试一次 → usage 兜底。
+        返回 (result, account, model, escalated, auto_retry)；调用方负责名额与落账。
+        """
         cfg = ctx["cfg"]
         guard = new_guard(cfg)
         escalated = False
         auto_retry = bool(getattr(stream, "auto_retry", False))
         attempts = 0
         budget = float(cfg.get("body_timeout_seconds") or 0.0)
-        try:
-            while True:
-                try:
-                    deadline = (time.time() + budget) if budget > 0.0 else None
-                    with stream:
-                        result = aggregate_stream(stream, model, deadline=deadline)
-                    break
-                except (socket.timeout, TimeoutError) as exc:
-                    if attempts >= 2:
-                        raise rc.RaccoonTimeout(
-                            "上游正文超时（已重试 %d 次）：%s" % (attempts, exc),
-                            account_uid=getattr(account, "uid", None))
-                    attempts += 1
-                    auto_retry = True
-                    stream, account, model = self._reopen_chat(ctx, account, attempts)
-                    guard = new_guard(cfg)
+        while True:
+            try:
+                deadline = (time.time() + budget) if budget > 0.0 else None
+                with stream:
+                    result = aggregate_stream(stream, model, deadline=deadline)
+                break
+            except (socket.timeout, TimeoutError) as exc:
+                if attempts >= 2:
+                    raise rc.RaccoonTimeout(
+                        "上游正文超时（已重试 %d 次）：%s" % (attempts, exc),
+                        account_uid=getattr(account, "uid", None))
+                attempts += 1
+                auto_retry = True
+                stream, account, model = self._reopen_chat(ctx, account, attempts)
+                guard = new_guard(cfg)
+        choice = result["choices"][0]
+        message = choice.get("message") or {}
+        text = message.get("content") or ""
+        reasoning = message.get("reasoning_content") or ""
+        finish = choice.get("finish_reason")
+        if guard is not None and (guard.feed(text) or guard.feed(reasoning)):
+            raise rc.RaccoonServerError("上游输出出现复读，已中止（loop guard）", status=502)
+        exhausted = (not text and not message.get("tool_calls") and finish == "length")
+        if exhausted and cfg.get("reasoning_escalation", True):
+            escalated = True
+            stream2, account, _model2 = rc.open_chat(
+                cfg, escalated_body(ctx["body"]), ctx["session_key"],
+                turn_title=ctx["turn_title"], deadline=ctx.get("deadline"))
+            stream2 = guard_stream(stream2, ctx["body"], cfg)
+            with stream2:
+                result = aggregate_stream(stream2, model)
             choice = result["choices"][0]
             message = choice.get("message") or {}
             text = message.get("content") or ""
             reasoning = message.get("reasoning_content") or ""
-            finish = choice.get("finish_reason")
-            if guard is not None and (guard.feed(text) or guard.feed(reasoning)):
-                raise rc.RaccoonServerError("上游输出出现复读，已中止（loop guard）", status=502)
-            exhausted = (not text and not message.get("tool_calls") and finish == "length")
-            if exhausted and cfg.get("reasoning_escalation", True):
-                escalated = True
-                stream2, account, _model2 = rc.open_chat(
-                    cfg, escalated_body(ctx["body"]), ctx["session_key"],
-                    turn_title=ctx["turn_title"], deadline=ctx.get("deadline"))
-                stream2 = guard_stream(stream2, ctx["body"], cfg)
-                with stream2:
-                    result = aggregate_stream(stream2, model)
-                choice = result["choices"][0]
-                message = choice.get("message") or {}
-                text = message.get("content") or ""
-                reasoning = message.get("reasoning_content") or ""
-                if not text and not message.get("tool_calls") \
-                        and choice.get("finish_reason") == "length":
-                    raise rc.RaccoonServerError(
-                        "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），"
-                        "请换非思考模型或调大 max_tokens" % int(rc.ESCALATED_MAX_TOKENS),
-                        status=502)
-            if not result.get("usage"):
-                result["usage"] = estimate_usage(ctx["payload"], text, reasoning)
+            if not text and not message.get("tool_calls") \
+                    and choice.get("finish_reason") == "length":
+                raise rc.RaccoonServerError(
+                    "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），"
+                    "请换非思考模型或调大 max_tokens" % int(rc.ESCALATED_MAX_TOKENS),
+                    status=502)
+        if not result.get("usage"):
+            result["usage"] = estimate_usage(ctx["payload"], text, reasoning)
+        return result, account, model, escalated, auto_retry
+
+    def _chat_nonstream(self, stream, account, model, ctx):
+        escalated = False
+        auto_retry = bool(getattr(stream, "auto_retry", False))
+        try:
+            result, account, model, escalated, auto_retry = self._run_nonstream(
+                stream, account, model, ctx)
         except rc.RaccoonError as exc:
             record_usage({"ts": int(ctx["started"]), "kind": "chat", "model": model,
                           "account": getattr(account, "uid", ""), "stream": False,
@@ -1508,11 +1629,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._write_messages_error(exc)
             return
         box = {"saw_content": False, "finish": "", "usage": {}}
+        hold2 = {}
         try:
             with stream2:
                 for event in ra.translate_stream(
                         _observe_frames(_suppressed_frames(stream2), box, guard),
-                        model=model,
+                        model=model, hold=hold2,
                         continue_index=int(hold.get("next_index") or 0)):
                     self._write_frame(event)
         except (socket.timeout, TimeoutError) as exc:
@@ -1522,19 +1644,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._write_messages_error(exc)
             return
         if not box["saw_content"] and box["finish"] == "length":
+            # 重试仍为空：终止帧还扣在 hold2 里，直接作废，只发 error + 单个 message_stop
             self._write_messages_error(rc.RaccoonServerError(
                 "思考吃光了输出额度（max_tokens 已抬到 %d 仍无正文），请换非思考模型或调大 max_tokens"
                 % int(rc.ESCALATED_MAX_TOKENS), status=502))
+            return
+        for event in hold2.get("tail") or ():
+            self._write_frame(event)
 
     def _messages_nonstream(self, stream, account, model, ctx):
         try:
-            with stream:
-                result = aggregate_stream(stream, model)
-            if not result.get("usage"):
-                message = result["choices"][0].get("message") or {}
-                result["usage"] = estimate_usage(
-                    ctx["payload"], message.get("content") or "",
-                    message.get("reasoning_content") or "")
+            result, account, model, _escalated, _auto_retry = self._run_nonstream(
+                stream, account, model, ctx)
             message_obj = ra.from_chat_response(result, model=model)
         except rc.RaccoonError as exc:
             record_usage({"ts": int(ctx["started"]), "kind": "messages",
@@ -1602,9 +1723,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ---- OAuth 环回 -------------------------------------------------------
 
     def _oauth_callback_get(self, params):
+        self.close_connection = True
         cfg = rc.load_config(DATA_DIR)
         status, html = rc.oauth_callback_get(cfg, params)
-        self._send(status, html, "text/html; charset=utf-8")
+        self._send(status, html, "text/html; charset=utf-8",
+                   {"Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                    "Content-Security-Policy":
+                        "default-src 'none'; script-src 'unsafe-inline'; "
+                        "frame-ancestors 'none'"})
 
     # ---- 管理面 GET -------------------------------------------------------
 
@@ -1711,7 +1839,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         fetch 本接口拿 token 写 document.cookie。票据单次消费、短 TTL、绑定 uid；
         响应 CORS 精确限定 https://xiaohuanxiong.com。
         """
-        cors = {"Access-Control-Allow-Origin": CLAIM_BOOKMARK_ORIGIN,
+        # 未鉴权换票入口：用完即关（短连接），响应仍带精确 CORS
+        self.close_connection = True
+        cors = {"Access-Control-Allow-Origin": CLAIM_ORIGIN,
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer"}
         uid = _consume_claim_ticket(ticket)
@@ -1852,6 +1982,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # listen backlog：默认 5 在突发连接（面板并发/多客户端同时进入）下会被拒或超时
+    request_queue_size = 128
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._slots = threading.BoundedSemaphore(MAX_HANDLERS)
+        super(ThreadingHTTPServer, self).__init__(
+            server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        # 每连接一线程且原本无上限：慢连接/连接洪泛可堆出数千线程拖垮小机；
+        # 抢不到名额的新连接直接 503 + Connection: close 并立即关闭 socket。
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super(ThreadingHTTPServer, self).process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super(ThreadingHTTPServer, self).process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 # ---------------------------------------------------------------------------

@@ -81,14 +81,6 @@ def parse_socks5_url(proxy_url):
     }
 
 
-def is_socks5_proxy(proxy_url):
-    """Return True when proxy_url uses socks5:// or socks5h://."""
-    raw = str(proxy_url or "").strip()
-    if "://" not in raw:
-        return False
-    return raw.partition("://")[0].strip().lower() in _SCHEMES
-
-
 def _recv_exact(sock, n):
     chunks = []
     remaining = n

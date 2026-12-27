@@ -6,7 +6,7 @@
 保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
 """
 
-import hmac
+import html
 import json
 import os
 import re
@@ -209,7 +209,7 @@ def oauth_callback(cfg, session_id, callback_url):
     code, state, valid = _api.parse_callback_code(callback_url)
     if not valid or not code:
         raise _api.RaccoonBadRequest("无法识别的回调地址，应包含 code= 授权码")
-    if state and not hmac.compare_digest(state.encode("utf-8"), session.state.encode("utf-8")):
+    if state and not _api._const_eq(state, session.state):
         raise _api.RaccoonBadRequest("state 不匹配：这条回调不属于当前登录会话")
     _api._complete_oauth_session(cfg, session, code)
     return session.public()
@@ -231,7 +231,7 @@ def oauth_callback_get(cfg, query):
     with _api._OAUTH_LOCK:
         session = None
         for s in _api._OAUTH_SESSIONS.values():
-            if hmac.compare_digest(state.encode("utf-8"), s.state.encode("utf-8")):
+            if _api._const_eq(state, s.state):
                 session = s
                 break
     if session is None:
@@ -242,10 +242,10 @@ def oauth_callback_get(cfg, query):
             "<h3>小浣熊授权成功：%s (%s)</h3>"
             "<p>账号已保存并绑定可信设备，可以关闭此页面返回面板。</p>"
             "<script>setTimeout(function(){try{window.close();}catch(e){}}, 800);</script>"
-            % (acct.nickname, acct.uid)
+            % (html.escape(str(acct.nickname or "")), html.escape(str(acct.uid or "")))
         )
     except Exception as exc:
-        return 400, "<h3>登录失败：%s</h3>" % exc
+        return 400, "<h3>登录失败：%s</h3>" % html.escape(str(exc))
 
 
 def _import_one_credential(cfg, item):
