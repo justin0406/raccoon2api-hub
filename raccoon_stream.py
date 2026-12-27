@@ -628,6 +628,8 @@ class _HeartbeatRaw(object):
       发心跳会让客户端误以为请求已开始（首帧错误也就无法再回非流式错误体）。
     """
 
+    QUEUE_MAXSIZE = 256
+
     def __init__(self, inner, interval, timeout=None, keepalive=b": keep-alive\n\n",
                  deadline=None):
         self._inner = inner
@@ -642,12 +644,23 @@ class _HeartbeatRaw(object):
         # RaccoonTimeout，不能把等待拖成 socket.timeout 后又被上层重试。
         self._deadline = float(deadline) if deadline is not None else None
         self._keepalive = keepalive
-        self._queue = queue.Queue()
+        # 有界队列：慢客户端不读时 pump 线程在这里被背压，不会把上游整条流堆进内存
+        self._queue = queue.Queue(maxsize=self.QUEUE_MAXSIZE)
         self._stop = threading.Event()
         self._thread = None
         self._started = False
         self._saw_data = False
         self._closed = False
+
+    def _put(self, item):
+        """带超时的入队：队列满时轮询等待，_stop 置位后立刻放弃（避免 close 被堵住）。"""
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _pump(self):
         try:
@@ -655,11 +668,12 @@ class _HeartbeatRaw(object):
                 line = self._inner.readline()
                 if not line:
                     break
-                self._queue.put(("line", line))
+                if not self._put(("line", line)):
+                    return
         except Exception as exc:  # noqa: BLE001 - 上游读失败交给主线程处理
-            self._queue.put(("error", exc))
+            self._put(("error", exc))
         finally:
-            self._queue.put(("eof", None))
+            self._put(("eof", None))
 
     def readline(self):
         if not self._started:

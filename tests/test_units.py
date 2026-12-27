@@ -866,6 +866,31 @@ class HeartbeatRawTest(unittest.TestCase):
         raw.close()
         raw.close()
 
+    def test_queue_is_bounded_when_consumer_stalls(self):
+        # R-07：消费者不读、生产者很快时，pump 线程必须被 maxsize 背压
+        class _FastSource(object):
+            def __init__(self):
+                self.read = 0
+
+            def readline(self):
+                self.read += 1
+                return b'data: {"n":%d}\n' % self.read
+
+            def close(self):
+                pass
+
+        src = _FastSource()
+        raw = rc._HeartbeatRaw(src, interval=1.0)
+        try:
+            raw.readline()  # 启动 pump
+            time.sleep(0.05)
+            self.assertEqual(raw._queue.maxsize, rc._HeartbeatRaw.QUEUE_MAXSIZE)
+            self.assertLessEqual(raw._queue.qsize(), rc._HeartbeatRaw.QUEUE_MAXSIZE)
+            self.assertLessEqual(src.read, rc._HeartbeatRaw.QUEUE_MAXSIZE + 2,
+                                 "队列满后 pump 不得继续读上游")
+        finally:
+            raw.close()
+
 
 class CheckinLockTest(unittest.TestCase):
     """签到锁按 (账号目录, uid) 隔离，不同池不互相阻塞。"""
