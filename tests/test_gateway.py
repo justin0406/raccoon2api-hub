@@ -392,6 +392,31 @@ class AnthropicTest(GatewayBase):
         delta = [f for f in frames if f.get("type") == "message_delta"][0]
         self.assertEqual(delta["delta"]["stop_reason"], "tool_use")
 
+    def test_nonstream_tool_use_with_stop_finish_reason(self):
+        # 上游仍给 finish_reason=stop 但已带 tool_calls（niyou b6318da）：Claude 面应报 tool_use
+        self.state.chat_tool_calls = [{"index": 0, "id": "c1", "type": "function",
+                                       "function": {"name": "f", "arguments": "{}"}}]
+        self.state.chat_tool_finish_reason = "stop"
+        status, _h, data = H.call_json(self.base, "POST", "/v1/messages", body=self.body())
+        self.assertEqual(status, 200)
+        blocks = [b for b in data["content"] if b["type"] == "tool_use"]
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["name"], "f")
+        self.assertEqual(data["stop_reason"], "tool_use")
+
+    def test_stream_tool_use_with_stop_finish_reason(self):
+        self.state.chat_tool_calls = [{"index": 0, "id": "c1", "type": "function",
+                                       "function": {"name": "f", "arguments": "{}"}}]
+        self.state.chat_tool_finish_reason = "stop"
+        status, _h, raw = H.call(self.base, "POST", "/v1/messages", body=self.body(stream=True))
+        self.assertEqual(status, 200)
+        frames = [f for f in H.sse_frames(raw) if isinstance(f, dict)]
+        tool_starts = [f for f in frames if f.get("type") == "content_block_start"
+                       and f["content_block"].get("type") == "tool_use"]
+        self.assertEqual(len(tool_starts), 1)
+        delta = [f for f in frames if f.get("type") == "message_delta"][0]
+        self.assertEqual(delta["delta"]["stop_reason"], "tool_use")
+
     def test_count_tokens(self):
         status, _h, data = H.call_json(self.base, "POST", "/v1/messages/count_tokens",
                                        body=self.body())

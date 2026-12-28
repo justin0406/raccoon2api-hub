@@ -590,6 +590,24 @@ class AnthropicTranslateTest(unittest.TestCase):
                                     "message": {"content": "部分"}}]})
         self.assertEqual(msg2["stop_reason"], "max_tokens")
 
+    def test_from_chat_response_stop_with_tool_calls_is_tool_use(self):
+        # 上游偶发 finish_reason=stop 但已带 tool_calls（niyou b6318da）：不能报 end_turn
+        msg = ra.from_chat_response({
+            "id": "chatcmpl-3",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "先查一下",
+                "tool_calls": [{"id": "c1", "function": {
+                    "name": "f", "arguments": '{"a":1}'}}]}}],
+        })
+        self.assertEqual([b["type"] for b in msg["content"]], ["text", "tool_use"])
+        self.assertEqual(msg["stop_reason"], "tool_use")
+        plain = ra.from_chat_response({
+            "id": "chatcmpl-4",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "纯文本"}}],
+        })
+        self.assertEqual(plain["stop_reason"], "end_turn")
+
     def test_from_chat_response_empty_content_gets_text_block(self):
         msg = ra.from_chat_response({"id": "x", "choices": [
             {"index": 0, "finish_reason": "stop", "message": {"content": ""}}]})
@@ -633,6 +651,21 @@ class AnthropicTranslateTest(unittest.TestCase):
         starts = [e for e in events if e.get("type") == "content_block_start"]
         self.assertEqual(starts[0]["content_block"]["type"], "tool_use")
         self.assertEqual(starts[0]["content_block"]["name"], "f")
+        delta = [e for e in events if e.get("type") == "message_delta"][0]
+        self.assertEqual(delta["delta"]["stop_reason"], "tool_use")
+
+    def test_translate_stream_stop_after_tool_call_is_tool_use(self):
+        # 已打开 tool_use 块、收尾帧却给 finish_reason=stop：message_delta 必须是 tool_use
+        frames = [
+            b'data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1",'
+            b'"function":{"name":"f","arguments":"{\\"a\\":"}}]},"finish_reason":null}]}\n\n',
+            b'data: {"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
+            b'"function":{"arguments":"1}"}}]},"finish_reason":"stop"}]}\n\n',
+        ]
+        out = b"".join(ra.translate_stream(frames, model="m", message_id="msg_tool_stop"))
+        events = [e for e in H.sse_frames(out) if isinstance(e, dict)]
+        starts = [e for e in events if e.get("type") == "content_block_start"]
+        self.assertEqual(starts[0]["content_block"]["type"], "tool_use")
         delta = [e for e in events if e.get("type") == "message_delta"][0]
         self.assertEqual(delta["delta"]["stop_reason"], "tool_use")
 

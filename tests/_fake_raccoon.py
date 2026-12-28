@@ -84,6 +84,7 @@ class FakeRaccoonState(object):
         self.chat_text = "你好，我是小浣熊。"
         self.chat_reasoning = "先思考一下。"
         self.chat_tool_calls = None
+        self.chat_tool_finish_reason = "tool_calls"  # 带工具调用时的 finish_reason
         self.sse_first_frame_error = None  # 若设 dict，第一次 SSE 返回 HTTP 200 + 该错后自恢复
         self.max_tokens_range_once = False  # 第一次返回 max_tokens [1, 4096] 范围错后恢复
         self.chat_http_error = None         # (status, dict)
@@ -489,7 +490,7 @@ def _make_handler(state):
                             "id": "chatcmpl-rac-1",
                             "object": "chat.completion.chunk",
                             "model": model,
-                            "choices": [{"index": 0, "delta": {"tool_calls": state.chat_tool_calls}, "finish_reason": "tool_calls"}],
+                            "choices": [{"index": 0, "delta": {"tool_calls": state.chat_tool_calls}, "finish_reason": state.chat_tool_finish_reason}],
                         })
                     else:
                         events.append({
@@ -511,11 +512,16 @@ def _make_handler(state):
                     self._send_sse(events, silence_after_first=state.silence_after_first,
                                    stall_before_first=stall)
                 else:
+                    message = {"role": "assistant",
+                               "content": None if state.chat_tool_calls else text}
+                    if state.chat_tool_calls:
+                        message["tool_calls"] = state.chat_tool_calls
+                        finish = state.chat_tool_finish_reason
                     self._send_json(200, {
                         "id": "chatcmpl-rac-sync",
                         "object": "chat.completion",
                         "model": model,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
+                        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
                         "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
                     })
                 return

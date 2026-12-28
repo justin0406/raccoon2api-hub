@@ -146,7 +146,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 全量（492 个用例）
+python3 tests/run_all.py        # 全量（496 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```
@@ -251,6 +251,7 @@ tests/                测试套件与假上游
 | 续期请求带被替换的 access token | Johorion 0.2.26 / soapwong 0.1.5（转述官方 1.3.3 `accountRequests.request('refresh', {refresh_token}, token(accessToken))`） | `_refresh_once` 在 body `refresh_token` 之外附 `Authorization: Bearer <当前 access_token>`；续期信封只有 `200001` / `200003` / `200009` 判登录过期，`200901–200905` 按服务错误、`200113` 按限流、未知业务码不再一律踢号 |
 | `client_version` 必须是可打印 ASCII | niyou（`f7e9a7b`，v2.8.8+） | `save_config` 在 `enabled=true` 时校验 `client_version` 全为 32..126；非 ASCII（如全角点）拒绝落盘，避免发请求时 `UnicodeEncodeError`。存量写坏版本号仍允许 `{"enabled": false}` 自救关闭 |
 | 代理槽 `max_accounts` 账号上限 | niyou（`9a2544a`，PR #261 / v2.9.0） | 槽位新增 `max_accounts`（0=不限，上限 10000）；只统计绑定该槽且未停用的账号。`set_proxy_slot`（启用态改绑）、`enable` 超限抛 `RaccoonSlotFullError`（400）；`set_all(enabled=true)` 跳过满额槽并返回 `skipped_full`/提示。面板代理槽可编辑上限 |
+| Anthropic 面 `stop_reason` 纠正 | niyou（`b6318da`，v2.9.3，2026-12-28） | 上游 `finish_reason=stop` 却已产出工具调用时，`from_chat_response`（非流式）与 `translate_stream`（流式收尾）把 `stop_reason` 从 `end_turn` 改为 `tool_use`，避免 Claude Code 等按 `stop_reason` 判断是否执行工具的客户端漏执行；纯文本 `stop` 仍为 `end_turn` |
 
 明确**没有**照搬的：
 

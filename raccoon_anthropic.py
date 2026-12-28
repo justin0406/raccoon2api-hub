@@ -270,13 +270,19 @@ def from_chat_response(result, model=""):
         blocks.append({"type": "text", "text": ""})
     usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
     finish = str(choice.get("finish_reason") or "stop")
+    stop_reason = _STOP_REASONS.get(finish, "end_turn")
+    # 上游偶发已产出 tool_calls 却仍给 finish_reason=stop（niyou b6318da）：
+    # Claude 客户端按 stop_reason 决定是否执行工具，已有 tool_use 块时必须报 tool_use。
+    if stop_reason == "end_turn" and any(
+            isinstance(block, dict) and block.get("type") == "tool_use" for block in blocks):
+        stop_reason = "tool_use"
     return {
         "id": "msg_%s" % str(result.get("id") or "raccoon"),
         "type": "message",
         "role": "assistant",
         "model": model or str(result.get("model") or ""),
         "content": blocks,
-        "stop_reason": _STOP_REASONS.get(finish, "end_turn"),
+        "stop_reason": stop_reason,
         "stop_sequence": None,
         "usage": {
             "input_tokens": int(usage.get("prompt_tokens") or 0),
@@ -505,6 +511,9 @@ def translate_stream(frames, model="", message_id="msg_raccoon", hold=None,
                         "stop_sequence": None,
                         "usage": {"input_tokens": 0, "output_tokens": 0}}})
     stop_reason = _STOP_REASONS.get(pending_finish or "stop", "end_turn")
+    # 已打开过 tool_use 块却收到 finish_reason=stop（niyou b6318da）：改成 tool_use。
+    if stop_reason == "end_turn" and tool_slots:
+        stop_reason = "tool_use"
     tail = [_sse("message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
