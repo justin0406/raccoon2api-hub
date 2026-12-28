@@ -25,7 +25,8 @@ import raccoon_sse
 
 from raccoon_base import (
     BODY_TIMEOUT, BUSY_WAIT_SECONDS, CHAT_FIELD_ALLOWLIST, COMPACT_MIN_MAX_TOKENS,
-    CREDIT_COOLDOWN, DEFAULTS, DEFAULT_MODEL, EP_CHAT, ERROR_BODY_MAX, HOURLY_LIMIT_DEFAULT,
+    CREDIT_COOLDOWN, DEFAULTS, DEFAULT_MODEL, EDGE_DENIED_COOLDOWN, EP_CHAT, ERROR_BODY_MAX,
+    HOURLY_LIMIT_DEFAULT,
     MAX_TOKENS_KEYS, RACCOON_THINKING_LEVELS, RATE_RETRY_BACKOFF_BASE, RATE_RETRY_BACKOFF_MAX,
     _MAX_TOKENS_RANGE_RE, _RACCOON_EFFORT_TO_LEVEL, _RACCOON_NO_DISABLE_MODELS, _THINK_TAG_RE,
     _sdk_client_headers, _update_message_digest, log,
@@ -1102,6 +1103,14 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
         err_text = err_raw.decode("utf-8", "replace")
         msg = _error_text(err_raw) or ("HTTP %d" % exc.code)
         kind = _classify_error(exc.code, err_text)
+        if kind == "edge_denied":
+            # 诊断用：火山 WAF 拦截时带 X-TT-System-Error: 3 / Proxy-Status。
+            try:
+                edge_hdr = str(exc.headers.get("X-TT-System-Error") or "").strip()
+                if edge_hdr:
+                    msg = "%s [X-TT-System-Error: %s]" % (msg, edge_hdr)
+            except Exception:  # noqa: BLE001
+                pass
         _raise_classified(kind, exc.code, msg,
                           code=(_error_code(err_raw)
                                 or _risk_control_code(err_text) or None))
@@ -1255,9 +1264,20 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
         req_body = dict(body)
         try:
             _rc._ensure_token(acct, config)
+            served_model = acct.model_for(requested_model) if hasattr(acct, "model_for") else requested_model
+            if not served_model:
+                # 选中后目录刷新为不含该模型：本号不接单，换下一个（上游会给默认模型回 200）
+                pool.release(acct)
+                exclude.add(acct.uid)
+                last_error = RaccoonBadRequest(
+                    "账号目录不含模型 %s，已换下一个账号" % requested_model,
+                    status=400, code="model_not_found")
+                continue
+            req_body["model"] = served_model
             clamped_once = False
             auth_retried = False
             timeout_retried = False
+            iam_retried = False
             while True:
                 if _over_budget():
                     raise RaccoonTimeout(
@@ -1300,6 +1320,18 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
                         timeout_retried = True
                         continue
                     raise
+                except RaccoonServerError as exc:
+                    # 200901 iam_confirm_required：原地 /iam/confirm 后用同一 token
+                    # 重放一次（不刷 refresh、不换号）；确认失败或仍报错再走外层。
+                    if not iam_retried and _rc._is_iam_confirm_required(exc):
+                        iam_retried = True
+                        try:
+                            _rc.confirm_iam(acct.access_token(), config,
+                                            proxy=getattr(acct, "proxy", ""))
+                        except RaccoonError:
+                            raise exc
+                        continue
+                    raise
         except RaccoonBadRequest:
             pool.release(acct)
             raise
@@ -1313,13 +1345,20 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             exclude.add(acct.uid)
             last_error = exc
         except RaccoonBusy as exc:
-            pool.note_rate_limit(acct, str(exc), model=requested_model)
+            if getattr(exc, "code", "") == "UPSTREAM_EDGE_DENIED":
+                # 空 body 403（WAF 拦出口 IP）：短软冷却，不计 429 阶梯、不罚登录态
+                pool.note_error(acct, str(exc), soft=True,
+                                cooldown=float(config.get("edge_cooldown_seconds",
+                                                          EDGE_DENIED_COOLDOWN)))
+            else:
+                pool.note_rate_limit(acct, str(exc), model=requested_model)
             pool.release(acct)
             exclude.add(acct.uid)
             last_error = exc
-            rate_retries += 1
-            if rounds < max_rounds and len(exclude) < len(pool.accounts):
-                _rate_retry_backoff(rate_retries, deadline=deadline)
+            if getattr(exc, "code", "") != "UPSTREAM_EDGE_DENIED":
+                rate_retries += 1
+                if rounds < max_rounds and len(exclude) < len(pool.accounts):
+                    _rate_retry_backoff(rate_retries, deadline=deadline)
         except RaccoonUpstreamError as exc:
             is_rate = exc.code != "CREDIT_EXHAUSTED" and exc.status == 429
             if exc.code == "CREDIT_EXHAUSTED":
@@ -1344,7 +1383,11 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             exclude.add(acct.uid)
             last_error = exc
         except RaccoonRestricted as exc:
-            if not acct.restricted():
+            if getattr(exc, "code", "") == "200114":
+                # 200114 模型服务被拒：短软冷却（cool_until 默认 30m），
+                # 不写 4h restricted_until 连坐同号 v1 非流式/控制面。
+                pool.note_model_denied(acct, str(exc))
+            elif not acct.restricted():
                 pool.note_restriction(acct, str(exc), code=getattr(exc, "code", ""))
             pool.release(acct)
             exclude.add(acct.uid)
@@ -1368,5 +1411,11 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
             raise
     if last_error is not None:
         raise last_error
+    if requested_model:
+        enabled_accounts = [a for a in pool.accounts if not a.disabled]
+        if enabled_accounts and not any(a.has_model(requested_model) for a in enabled_accounts):
+            raise RaccoonBadRequest(
+                "当前池中没有账号提供模型 %s（不支持的模型不会静默回落到默认模型）" % requested_model,
+                status=400, code="model_not_found")
     raise RaccoonUnavailable(
         "没有可用的小浣熊账号：请在看板「账号」页添加并启用至少一个账号。")

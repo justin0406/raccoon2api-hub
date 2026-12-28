@@ -15,7 +15,7 @@ import uuid
 from raccoon_base import (
     CLIENT_CHANNEL, CLIENT_NAME, DEFAULTS, EP_DEVICE_BIND, EP_IAM_CONFIRM, EP_REFRESH,
     EP_USER_INFO, REFRESH_SKEW, SESSION_CAP_WINDOW, _beijing_iso, _client_headers,
-    _jwt_expiry_ms, _norm_version, _parse_ts_millis, _strip_bearer,
+    _jwt_expiry_ms, _mask_phone, _norm_version, _parse_ts_millis, _strip_bearer,
 )
 from raccoon_config import _pick_first_text
 from raccoon_errors import (
@@ -33,20 +33,60 @@ from raccoon_pool import RaccoonAccount
 # 单飞续期与 IAM 会话确认
 # ---------------------------------------------------------------------------
 
+#: 已确认过的 token 去重（防同一 token 并发/连续 200901 重复打 /iam/confirm）。
+_IAM_CONFIRM_LOCK = threading.Lock()
+_IAM_CONFIRM_DONE = {}
+_IAM_CONFIRM_FLIGHTS = {}
+_IAM_CONFIRM_TTL = 300.0
+
+
+def _iam_token_key(tok):
+    return hashlib.sha256(str(tok or "").encode("utf-8")).hexdigest()[:16]
+
+
 def confirm_iam(token, config=None, proxy=""):
     import raccoon_client as _rc
     tok = _strip_bearer(token)
     if not tok:
         raise RaccoonBadRequest("token 为空")
+    key = _iam_token_key(tok)
+    timeout = float((config or {}).get("timeout_seconds", 30.0))
+    leader = False
+    flight = None
+    with _IAM_CONFIRM_LOCK:
+        done_at = _IAM_CONFIRM_DONE.get(key)
+        if done_at is not None and (time.time() - done_at) < _IAM_CONFIRM_TTL:
+            return True
+        flight = _IAM_CONFIRM_FLIGHTS.get(key)
+        if flight is None:
+            flight = threading.Event()
+            _IAM_CONFIRM_FLIGHTS[key] = flight
+            leader = True
+    if not leader:
+        flight.wait(timeout=timeout + 1.0)
+        with _IAM_CONFIRM_LOCK:
+            done_at = _IAM_CONFIRM_DONE.get(key)
+            if done_at is not None and (time.time() - done_at) < _IAM_CONFIRM_TTL:
+                return True
+        # leader 失败：自己再试一次普通请求。
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
         "Authorization": "Bearer " + tok,
     }
-    timeout = float((config or {}).get("timeout_seconds", 30.0))
-    _rc._json_http("POST", _rc.AUTH_BASE + EP_IAM_CONFIRM, headers=headers,
-               body_obj={}, timeout=timeout, proxy=proxy, unwrap=True)
-    return True
+    try:
+        _rc._json_http("POST", _rc.AUTH_BASE + EP_IAM_CONFIRM, headers=headers,
+                       body_obj={}, timeout=timeout, proxy=proxy, unwrap=True)
+        with _IAM_CONFIRM_LOCK:
+            _IAM_CONFIRM_DONE[key] = time.time()
+            if len(_IAM_CONFIRM_DONE) > 256:
+                _IAM_CONFIRM_DONE.clear()
+        return True
+    finally:
+        if leader:
+            with _IAM_CONFIRM_LOCK:
+                _IAM_CONFIRM_FLIGHTS.pop(key, None)
+            flight.set()
 
 
 def _refresh_once(acct, cfg, timeout=None):
@@ -248,16 +288,21 @@ def get_user_info(token_or_acct, cfg=None):
     device_bound = td.get("bound")
     if isinstance(device_bound, bool) and not device_state:
         device_state = "bound" if device_bound else "unbound"
+    phone = _mask_phone(_pick_first_text(data, ("phone", "mobile", "phone_number")))
     profile = {
         "uid": uid,
         "nickname": nickname,
         "org": org,
+        "phone": phone,
         "created_at": _pick_first_text(data, ("created_at", "register_time", "createdAt")),
         "device_bound": bool(device_bound) if isinstance(device_bound, bool) else (device_state == "bound"),
         "device_state": device_state,
         "device_reason": str(td.get("reason") or "").strip(),
         "raw": data,
     }
+    if is_acct and phone:
+        with token_or_acct._lock:
+            token_or_acct.auth["phone"] = phone
     return uid, nickname, org, profile
 
 

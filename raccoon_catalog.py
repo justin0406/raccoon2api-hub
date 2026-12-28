@@ -12,8 +12,8 @@ import time
 
 from raccoon_errors import RaccoonError, RaccoonServerError
 from raccoon_base import (
-    CATALOG_TTL, DEFAULTS, DEFAULT_MODEL, EP_CATALOG, IMAGE_MODEL_ID,
-    _RACCOON_LEVEL_TO_EFFORT,
+    CATALOG_TTL, DEFAULTS, DEFAULT_MODEL, EP_CATALOG, IMAGE_ALIASES, IMAGE_MODEL_ID,
+    MODEL_EXTRA_ALLOWED, _RACCOON_LEVEL_TO_EFFORT,
 )
 from raccoon_config import _pick_first_text, accounts_path
 from raccoon_pool import _POOLS, _POOLS_LOCK
@@ -244,6 +244,41 @@ def ensure_models(acct, cfg=None, force=False, timeout=15.0):
         return fetch_models(acct, cfg, timeout=timeout)
 
 
+def model_for_account(requested, models):
+    """按某账号自己的目录返回应发给上游的模型 id 拼写；None = 该号不接这个模型。
+
+    - 账号目录为空（未知）：原样放行（保持历史兼容，resolve_model 也不拦）。
+    - 精确命中：返回该账号目录里的规范拼写。
+    - bare ↔ `-p` 互为别名：付费号目录模型带 `-p`、免费号不带，自动改写为对方拼写
+      （官方 magpie-raccoon 0.1.39/0.1.40 modelFor）。上游对目录外模型不报错，
+      会静默用账号默认模型回 200，所以该号两种拼写都没有时必须返回 None 拒派。
+    - 默认模型 / 生图模型 / 内置额外放行模型：目录没有也原样放行。
+    """
+    asked = str(requested or "").strip()
+    if not asked:
+        return asked
+    low = asked.lower()
+    if (low == DEFAULT_MODEL.lower() or low == IMAGE_MODEL_ID.lower()
+            or low in IMAGE_ALIASES or low in MODEL_EXTRA_ALLOWED):
+        return asked
+    ids = {}
+    for item in models or ():
+        mid = item.get("id") if isinstance(item, dict) else item
+        if mid is None:
+            continue
+        key = str(mid).strip().lower()
+        if key and key not in ids:
+            ids[key] = str(mid).strip()
+    if not ids:
+        return asked
+    if low in ids:
+        return ids[low]
+    other = low[:-2] if low.endswith("-p") else (low + "-p")
+    if other in ids:
+        return ids[other]
+    return None
+
+
 def _format_model_entry(item, now):
     vision = bool(item.get("vision"))
     reasoning = bool(item.get("reasoning"))
@@ -328,8 +363,8 @@ def _format_model_entry(item, now):
 def model_entries(config):
     import raccoon_client as _rc
     pool = _rc.pool_for(config["accounts_dir"], trigger_auto=False)
-    merged = []
-    seen = set()
+    per_account = []
+    account_kinds = set()
     for acct in list(pool.accounts):
         if acct.disabled or acct.restricted():
             continue
@@ -341,11 +376,31 @@ def model_entries(config):
             models = _rc.ensure_models(acct, config, timeout=10.0)
         except RaccoonError:
             models = acct.models or []
+        models = list(models or [])
+        if models:
+            per_account.append(models)
+            account_kinds.add(
+                "paid" if any(str(m.get("id") or "").lower().endswith("-p")
+                              for m in models if isinstance(m, dict)) else "free")
+    # 付费号目录模型带 `-p`、免费号不带：混合池并列会出现同一模型两份（x 与 x-p），
+    # 统一按去后缀 id 只列一次（官方 magpie-raccoon listedModels mixed 口径）；
+    # 单一种类账号时按上游原样列出。
+    mixed = len(account_kinds) > 1
+    merged = []
+    seen = set()
+    for models in per_account:
         for item in models:
-            mid = str(item.get("id") or "").lower()
-            if mid and mid not in seen:
-                seen.add(mid)
-                merged.append(item)
+            raw_id = str(item.get("id") or "")
+            if not raw_id:
+                continue
+            list_id = raw_id[:-2] if (mixed and raw_id.lower().endswith("-p")) else raw_id
+            key = list_id.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            entry = dict(item)
+            entry["id"] = list_id
+            merged.append(entry)
     if not merged:
         # 目录取不到时的兜底条目：180000/80000 是客户端内置档位，不是上游目录值，
         # 打上 fallback 标记，避免客户端把它当成实测能力。

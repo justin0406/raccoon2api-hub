@@ -1331,7 +1331,8 @@ class ManualDailyClaimTest(unittest.TestCase):
         return patches, calls
 
     def test_pending_points_report_manual(self):
-        payload = {"claim_token": "abc", "points": 300, "business_date": "2026-12-11"}
+        payload = {"claim_token": "abc", "points": 300,
+                   "business_date": rc._beijing_today()}
         acct = self._acct()
         patcher, calls = self._patch(payload)
         with patcher:
@@ -1343,11 +1344,12 @@ class ManualDailyClaimTest(unittest.TestCase):
         self.assertEqual(res["claim_url"], rc.CLAIM_PAGE)
         self.assertTrue(rc.CLAIM_PAGE.endswith("/work/home"),
                         "领取入口应指向官方「领取积分」按钮页")
-        self.assertEqual(len(calls), 1, "只该探一次 prepare，不再打旧 grant 接口")
+        prep = [u for u in calls if u.endswith("/api/web/points/v2/daily-claim/prepare")]
+        self.assertEqual(len(prep), 1, "只该探一次 prepare，不再打旧 grant 接口")
         # manual 不等于已处理：不打 checked_in，否则白天重试被跳过、误判无法自愈
         self.assertNotEqual(acct.auth.get("checked_in"), rc._beijing_today())
         self.assertFalse(acct.checked_in_today(), "manual 后应允许当天重试")
-        self.assertTrue(calls[0].endswith("/api/web/points/v2/daily-claim/prepare"))
+        self.assertTrue(prep[0].endswith("/api/web/points/v2/daily-claim/prepare"))
 
     def test_no_token_means_nothing_to_claim(self):
         patcher, calls = self._patch({"claim_token": "", "points": 0})
@@ -1849,8 +1851,12 @@ class RejectedClassificationTest(unittest.TestCase):
             self.assertEqual(rc._classify_error(403, body), "rejected", body)
 
     def test_403_without_rejection_stays_session_dead(self):
-        for body in ('{"message":"forbidden"}', '{"message":"token expired"}', ""):
+        for body in ('{"message":"forbidden"}', '{"message":"token expired"}'):
             self.assertEqual(rc._classify_error(403, body), "session_dead", body)
+        # 空 body 403 是火山 WAF 拦出口 IP（非登录失效），单独归类（不刷 token）
+        for body in ("", "   \n"):
+            self.assertEqual(rc._classify_error(403, body), "edge_denied", repr(body))
+        self.assertEqual(rc._classify_error(403, "<html>waf</html>"), "session_dead")
 
     def test_401_and_restricted_unchanged(self):
         self.assertEqual(rc._classify_error(401, '{"message":"unauthorized"}'), "session_dead")
@@ -3119,3 +3125,465 @@ class SettingsTmpNameTest(unittest.TestCase):
         leftovers = [n for n in os.listdir(tmp.name)
                      if n.startswith("settings.json.tmp.")]
         self.assertEqual(leftovers, [])
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-28 批次：签到 ①② / 分类 ③⑧a / ⑤ 模型映射 / ⑦ 代理模板 / ⑧b 手机号
+# ---------------------------------------------------------------------------
+
+class DailyClaimHardeningTest(unittest.TestCase):
+    """① 账单失败不再拿 daily>0 猜已到账；② setting_info 业务日守卫 + bills v2 回退。"""
+
+    def _acct(self, uid="4242"):
+        class _Pool(object):
+            accounts_dir = "/tmp/raccoon-claim-hardening"
+            config = dict(rc.DEFAULTS)
+
+            def save_state(self):
+                pass
+
+        return rc.RaccoonAccount(
+            {"uid": uid, "access_token": "tok", "expires_at": 0}, _Pool())
+
+    def _bj_ms(self, shift_days=0):
+        import datetime
+        tz = datetime.timezone(datetime.timedelta(hours=8))
+        day = datetime.datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        day += datetime.timedelta(days=shift_days)
+        return int(day.timestamp() * 1000)
+
+    def test_bills_error_with_daily_points_does_not_mark_checked_in(self):
+        from unittest import mock
+        acct = self._acct()
+        calls = []
+
+        def fake_json(method, url, **kw):
+            calls.append(url)
+            return {"claim_token": "", "points": 0}
+
+        with mock.patch.multiple(
+                rc,
+                fetch_balance=lambda *a, **k: {"remain": 4693.0, "daily": 429.0, "monthly": 0.0},
+                fetch_income_bills=lambda *a, **k: (_ for _ in ()).throw(rc.RaccoonError("bills 403")),
+                _json_http=fake_json,
+                get_user_info=lambda *a, **k: (_ for _ in ()).throw(rc.RaccoonError("skip")),
+                save_auth=lambda d, a: a,
+                DAILY_GRANT_SETTLE_SECONDS=0.0):
+            res = rc._checkin_account(acct)
+        self.assertNotEqual(res["status"], "already")
+        self.assertFalse(res["ok"])
+        self.assertNotEqual(acct.auth.get("checked_in"), rc._beijing_today())
+        self.assertFalse(acct.checked_in_today())
+
+    def test_setting_info_claimed_today_marks_already_without_prepare(self):
+        from unittest import mock
+        acct = self._acct()
+        calls = []
+
+        def fake_json(method, url, **kw):
+            calls.append(url)
+            if url.endswith("/api/web/office/v3/setting_info"):
+                return {"available_points": 5000, "daily_point_claim": {
+                    "enabled": True, "status": "claimed", "points": 300,
+                    "business_date_timestamp": self._bj_ms(0)}}
+            raise AssertionError("claimed 已确认，不应再调 prepare: " + url)
+
+        with mock.patch.multiple(
+                rc,
+                fetch_balance=lambda *a, **k: {"remain": 5000.0, "daily": 300.0, "monthly": 0.0},
+                fetch_income_bills=lambda *a, **k: [],
+                _json_http=fake_json,
+                save_auth=lambda d, a: a,
+                DAILY_GRANT_SETTLE_SECONDS=0.0):
+            res = rc._checkin_account(acct)
+        self.assertEqual(res["status"], "already")
+        self.assertTrue(res["ok"])
+        self.assertEqual(acct.auth.get("checked_in"), rc._beijing_today())
+        self.assertTrue(acct.checked_in_today())
+        self.assertEqual(len(calls), 1)
+        self.assertIn("setting_info", calls[0])
+
+    def test_setting_info_claimed_yesterday_is_pending(self):
+        from unittest import mock
+        acct = self._acct()
+        calls = []
+
+        def fake_json(method, url, **kw):
+            calls.append(url)
+            if url.endswith("/api/web/office/v3/setting_info"):
+                return {"available_points": 5000, "daily_point_claim": {
+                    "enabled": True, "status": "claimed", "points": 300,
+                    "business_date_timestamp": self._bj_ms(-1)}}
+            raise AssertionError("业务日未切换不应继续 prepare")
+
+        with mock.patch.multiple(
+                rc,
+                fetch_balance=lambda *a, **k: {"remain": 5000.0, "daily": 300.0, "monthly": 0.0},
+                fetch_income_bills=lambda *a, **k: [],
+                _json_http=fake_json,
+                save_auth=lambda d, a: a,
+                DAILY_GRANT_SETTLE_SECONDS=0.0):
+            res = rc._checkin_account(acct)
+        self.assertEqual(res["status"], "pending")
+        self.assertFalse(res["ok"])
+        self.assertIn("业务日", res["message"])
+        self.assertNotEqual(acct.auth.get("checked_in"), rc._beijing_today())
+        self.assertEqual(len(calls), 1)
+
+    def test_setting_info_claimable_today_reports_manual_without_prepare(self):
+        from unittest import mock
+        acct = self._acct()
+        calls = []
+
+        def fake_json(method, url, **kw):
+            calls.append(url)
+            if url.endswith("/api/web/office/v3/setting_info"):
+                return {"available_points": 5000, "daily_point_claim": {
+                    "enabled": True, "status": "claimable", "points": 300,
+                    "business_date_timestamp": self._bj_ms(0)}}
+            raise AssertionError("claimable 已确认，不需要 prepare: " + url)
+
+        with mock.patch.multiple(
+                rc,
+                fetch_balance=lambda *a, **k: {"remain": 5000.0, "daily": 300.0, "monthly": 0.0},
+                fetch_income_bills=lambda *a, **k: [],
+                _json_http=fake_json,
+                save_auth=lambda d, a: a,
+                DAILY_GRANT_SETTLE_SECONDS=0.0):
+            res = rc._checkin_account(acct)
+        self.assertEqual(res["status"], "manual")
+        self.assertEqual(res["pending_points"], 300.0)
+        self.assertNotEqual(acct.auth.get("checked_in"), rc._beijing_today())
+        self.assertEqual(len(calls), 1)
+
+    def test_prepare_non_today_business_date_is_pending(self):
+        from unittest import mock
+        acct = self._acct()
+
+        def fake_json(method, url, **kw):
+            if url.endswith("/api/web/office/v3/setting_info"):
+                raise rc.RaccoonError("setting_info 404")
+            return {"claim_token": "abc", "points": 300, "business_date": "2020-01-01"}
+
+        with mock.patch.multiple(
+                rc,
+                fetch_balance=lambda *a, **k: {"remain": 5000.0, "daily": 300.0, "monthly": 0.0},
+                fetch_income_bills=lambda *a, **k: [],
+                _json_http=fake_json,
+                get_user_info=lambda *a, **k: (_ for _ in ()).throw(rc.RaccoonError("skip")),
+                save_auth=lambda d, a: a,
+                DAILY_GRANT_SETTLE_SECONDS=0.0):
+            res = rc._checkin_account(acct)
+        self.assertEqual(res["status"], "pending")
+        self.assertFalse(res["ok"])
+        self.assertNotIn("pending_points", res)
+        self.assertNotEqual(acct.auth.get("checked_in"), rc._beijing_today())
+
+    def test_probe_daily_claim_flags_non_today(self):
+        from unittest import mock
+        acct = self._acct()
+        with mock.patch.object(rc, "_json_http",
+                               lambda *a, **k: {"claim_token": "abc", "points": 300,
+                                                "business_date": "2020-01-01"}):
+            out = rc.probe_daily_claim(acct)
+        self.assertFalse(out["claimable"])
+        self.assertTrue(out.get("not_yet"))
+        self.assertEqual(out["business_date"], "2020-01-01")
+
+    def test_probe_daily_claim_accepts_today_business_date(self):
+        from unittest import mock
+        acct = self._acct()
+        with mock.patch.object(rc, "_json_http",
+                               lambda *a, **k: {"claim_token": "abc", "points": 300,
+                                                "business_date": rc._beijing_today()}):
+            out = rc.probe_daily_claim(acct)
+        self.assertTrue(out["claimable"])
+        self.assertNotIn("not_yet", out)
+
+    def test_fetch_income_bills_falls_back_to_v2_with_cursor(self):
+        from unittest import mock
+        acct = self._acct()
+        calls = []
+
+        def fake_json(method, url, **kw):
+            calls.append(url)
+            if "/points/v1/bills" in url:
+                raise rc.RaccoonAuthError("403 forbidden", status=403)
+            if "cursor=c1" in url:
+                return {"items": [{"id": 2}], "paging": {"next_cursor": ""}}
+            return {"items": [{"id": 1}], "next_cursor": "c1"}
+
+        with mock.patch.object(rc, "_json_http", fake_json):
+            items = rc.fetch_income_bills(acct)
+        self.assertEqual([x["id"] for x in items], [1, 2])
+        self.assertEqual(len(calls), 3)
+        self.assertIn("/points/v1/bills", calls[0])
+        self.assertIn("/points/v2/bills", calls[1])
+        self.assertIn("type=income", calls[1])
+        self.assertIn("paging.limit=100", calls[1])
+        self.assertIn("cursor=c1", calls[2])
+
+    def test_fetch_income_bills_v1_success_does_not_touch_v2(self):
+        from unittest import mock
+        acct = self._acct()
+        calls = []
+
+        def fake_json(method, url, **kw):
+            calls.append(url)
+            return {"items": [{"id": 9}]}
+
+        with mock.patch.object(rc, "_json_http", fake_json):
+            items = rc.fetch_income_bills(acct)
+        self.assertEqual(items, [{"id": 9}])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("/points/v1/bills", calls[0])
+
+    def test_claim_business_day_parses_ms_seconds_and_fallback(self):
+        self.assertEqual(rc._claim_business_day(
+            {"business_date_timestamp": self._bj_ms(0)}), rc._beijing_today())
+        self.assertEqual(rc._claim_business_day(
+            {"business_date_timestamp": self._bj_ms(0) // 1000}), rc._beijing_today())
+        self.assertEqual(rc._claim_business_day({"business_date": "2026-12-23T00:00:00+08:00"}),
+                         "2026-12-23")
+        self.assertEqual(rc._claim_business_day({}), "")
+        self.assertEqual(rc._claim_business_day({"business_date_timestamp": "bad"}), "")
+
+
+class ClassifyOrderAndEdgeTest(unittest.TestCase):
+    def test_quota_before_5xx_and_limiter_before_5xx(self):
+        self.assertEqual(rc._classify_error(
+            502, '{"code":1000007,"message":"积分余额不足"}'), "plan_limit")
+        self.assertEqual(rc._classify_error(504, '{"code":14018}'), "plan_limit")
+        self.assertEqual(rc._classify_error(500, "积分余额不足"), "plan_limit")
+        self.assertEqual(rc._classify_error(502, '{"code":200113}'), "soft_rate")
+        self.assertEqual(rc._classify_error(503, "request exceed max time"), "soft_rate")
+        # 429 带余额不足仍是 plan_limit，401+200113 保持 session_dead
+        self.assertEqual(rc._classify_error(429, '{"code":1000007}'), "plan_limit")
+        self.assertEqual(rc._classify_error(401, '{"code":200113}'), "session_dead")
+
+    def test_edge_denied_raises_busy_not_auth(self):
+        with self.assertRaises(rc.RaccoonBusy) as ctx:
+            rc._raise_classified("edge_denied", 403, "", code=None)
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertEqual(ctx.exception.code, "UPSTREAM_EDGE_DENIED")
+        self.assertNotIsInstance(ctx.exception, rc.RaccoonAuthError)
+
+
+class ModelForAccountTest(unittest.TestCase):
+    def test_bare_and_paid_suffix_alias(self):
+        models = [{"id": "sn-x-p"}, {"id": "sn-y"}]
+        self.assertEqual(rc.model_for_account("sn-x", models), "sn-x-p")
+        self.assertEqual(rc.model_for_account("sn-x-p", models), "sn-x-p")
+        self.assertEqual(rc.model_for_account("sn-y-p", models), "sn-y")
+        self.assertEqual(rc.model_for_account("sn-y", models), "sn-y")
+        self.assertIsNone(rc.model_for_account("sn-z", models))
+        self.assertEqual(rc.model_for_account("anything", []), "anything")
+        self.assertEqual(rc.model_for_account("", models), "")
+        self.assertEqual(rc.model_for_account(rc.DEFAULT_MODEL, models), rc.DEFAULT_MODEL)
+        self.assertEqual(rc.model_for_account(rc.IMAGE_MODEL_ID, models), rc.IMAGE_MODEL_ID)
+        self.assertEqual(rc.model_for_account("gpt-image-1", models), "gpt-image-1")
+        self.assertEqual(rc.model_for_account("raccoon-chat-ml-5-5", models),
+                         "raccoon-chat-ml-5-5")
+
+    def test_pick_requires_catalog_match_and_no_blind_fallback(self):
+        tmp = H.new_data_dir("raccoon-modelpick-")
+        H.seed_account(tmp.name)
+        pool = rc.pool_for(tmp.name, trigger_auto=False)
+        acct = pool.accounts[0]
+        acct.models = [{"id": "sn-x-p"}]
+        acct.models_fetched_at = time.time()
+        self.assertTrue(acct.has_model("sn-x"))
+        self.assertTrue(acct.has_model("sn-x-p"))
+        self.assertFalse(acct.has_model("sn-y"))
+        self.assertIs(pool.pick("sn-x"), acct)
+        self.assertIs(pool.pick("sn-x-p"), acct)
+        self.assertIsNone(pool.pick("sn-y"))
+        self.assertIs(pool.pick(rc.DEFAULT_MODEL), acct)
+        self.assertIs(pool.pick(rc.IMAGE_MODEL_ID), acct)
+
+    def test_resolve_model_accepts_suffix_twin(self):
+        tmp = H.new_data_dir("raccoon-resolvetwin-")
+        cfg = rc.load_config(tmp.name)
+        cfg["strict_models"] = True
+        saved = rc.catalog_id_set
+        rc.catalog_id_set = lambda _cfg: frozenset({"sn-glm-5-3-p"})
+        try:
+            self.assertEqual(gw.resolve_model("sn-glm-5-3", cfg), ("sn-glm-5-3", ""))
+            self.assertEqual(gw.resolve_model("sn-glm-5-3-p", cfg), ("sn-glm-5-3-p", ""))
+        finally:
+            rc.catalog_id_set = saved
+
+    def test_model_entries_mixed_pool_dedupes_suffix(self):
+        from unittest import mock
+        tmp = H.new_data_dir("raccoon-mixedmodels-")
+        H.seed_account(tmp.name, uid="1")
+        H.seed_account(tmp.name, uid="2")
+        pool = rc.pool_for(tmp.name, trigger_auto=False)
+        by_uid = {a.uid: a for a in pool.accounts}
+        by_uid["1"].models = [{"id": "sn-x-p", "name": "X Paid"}, {"id": "sn-y-p", "name": "Y"}]
+        by_uid["1"].models_fetched_at = time.time()
+        by_uid["2"].models = [{"id": "sn-x", "name": "X Free"}, {"id": "sn-z", "name": "Z"}]
+        by_uid["2"].models_fetched_at = time.time()
+        with mock.patch.object(rc, "_ensure_token", lambda *a, **k: None):
+            entries = rc.model_entries(pool.config)
+        ids = [e["id"] for e in entries]
+        self.assertIn("sn-x", ids)
+        self.assertEqual(ids.count("sn-x"), 1)
+        self.assertIn("sn-y", ids)
+        self.assertIn("sn-z", ids)
+        self.assertNotIn("sn-x-p", ids)
+        self.assertNotIn("sn-y-p", ids)
+
+    def test_model_entries_single_paid_kind_keeps_suffix(self):
+        from unittest import mock
+        tmp = H.new_data_dir("raccoon-paidonly-")
+        H.seed_account(tmp.name, uid="1")
+        pool = rc.pool_for(tmp.name, trigger_auto=False)
+        acct = pool.accounts[0]
+        acct.models = [{"id": "sn-y-p", "name": "Y"}]
+        acct.models_fetched_at = time.time()
+        with mock.patch.object(rc, "_ensure_token", lambda *a, **k: None):
+            entries = rc.model_entries(pool.config)
+        self.assertIn("sn-y-p", [e["id"] for e in entries])
+
+    def test_open_chat_rewrites_model_to_account_spelling(self):
+        from unittest import mock
+        tmp = H.new_data_dir("raccoon-modelroute-")
+        H.seed_account(tmp.name)
+        pool = rc.pool_for(tmp.name, trigger_auto=False)
+        acct = pool.accounts[0]
+        acct.models = [{"id": "sn-x-p"}]
+        acct.models_fetched_at = time.time()
+        cfg = pool.config
+        captured = {}
+
+        def fake_chat_once(acct_, body, cfg_, requested_model, turn_title="", deadline=None):
+            captured["body_model"] = body.get("model")
+            captured["requested"] = requested_model
+            return object()
+
+        with mock.patch.object(rc, "_ensure_token", lambda *a, **k: None), \
+                mock.patch.object(rc, "_client_chat_once", fake_chat_once):
+            stream, got_acct, requested = rc.open_chat(
+                cfg, {"model": "sn-x", "stream": True,
+                      "messages": [{"role": "user", "content": "hi"}]})
+        self.assertIs(got_acct, acct)
+        self.assertEqual(requested, "sn-x")
+        self.assertEqual(captured["body_model"], "sn-x-p")
+        self.assertEqual(captured["requested"], "sn-x")
+
+    def test_open_chat_unknown_for_catalog_raises_bad_request(self):
+        from unittest import mock
+        tmp = H.new_data_dir("raccoon-modelroute2-")
+        H.seed_account(tmp.name)
+        pool = rc.pool_for(tmp.name, trigger_auto=False)
+        acct = pool.accounts[0]
+        acct.models = [{"id": "sn-a"}]
+        acct.models_fetched_at = time.time()
+        with mock.patch.object(rc, "_ensure_token", lambda *a, **k: None):
+            with self.assertRaises(rc.RaccoonBadRequest) as ctx:
+                rc.open_chat(pool.config, {
+                    "model": "sn-b", "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(ctx.exception.code, "model_not_found")
+
+
+class ProxyTemplateTest(unittest.TestCase):
+    def test_normalize_preserves_placeholders_and_quotes_password(self):
+        url = raccoon_settings.normalize_proxy_url(
+            "http://user-{uid}-{session}:p@ss@gate.example.com:8000")
+        self.assertIn("{uid}", url)
+        self.assertIn("{session}", url)
+        self.assertIn("p%40ss", url)
+
+    def test_resolve_only_userinfo_deterministic(self):
+        import hashlib
+        token = hashlib.sha256(("wb-sticky:" + "10086").encode("utf-8")).hexdigest()[:12]
+        url = "http://u-{uid}-s-{session}:pw@host.example.com:8080/path?x={uid}"
+        out = raccoon_settings.resolve_proxy_url(url, uid="10086")
+        self.assertEqual(out, "http://u-%s-s-%s:pw@host.example.com:8080/path?x={uid}"
+                         % (token, token))
+        legacy = "http://u-%7Buid%7D:pw@host.example.com:8080"
+        self.assertEqual(raccoon_settings.resolve_proxy_url(legacy, uid="10086"),
+                         "http://u-%s:pw@host.example.com:8080" % token)
+        static = "http://user:pw@host.example.com:8080"
+        self.assertEqual(raccoon_settings.resolve_proxy_url(static, uid="10086"), static)
+        self.assertEqual(raccoon_settings.resolve_proxy_url("host:8080", uid="1"), "host:8080")
+
+    def test_apply_proxy_slots_resolves_per_account(self):
+        tmp = H.new_data_dir("raccoon-proxytpl-")
+        H.seed_account(tmp.name, uid="111", proxySlot="slot-1")
+        H.seed_account(tmp.name, uid="222", proxySlot="slot-1")
+        raccoon_settings.set_proxy_slots(tmp.name, [{
+            "id": "slot-1", "url": "http://u-{uid}:p@proxy.example.com:8000",
+            "enabled": True}])
+        pool = rc.pool_for(tmp.name, trigger_auto=False)
+        proxies = {a.uid: a.proxy for a in pool.accounts}
+        for uid in ("111", "222"):
+            token = raccoon_settings.sticky_session_token(uid)
+            self.assertEqual(proxies[uid], "http://u-%s:p@proxy.example.com:8000" % token)
+            self.assertNotIn(uid, proxies[uid])
+
+
+class PhoneAndConfigHardeningTest(unittest.TestCase):
+    def test_new_config_defaults_roundtrip(self):
+        tmp = H.new_data_dir("raccoon-newcfg-")
+        cfg = rc.load_config(tmp.name)
+        self.assertEqual(cfg["model_denied_cooldown_seconds"], 1800.0)
+        self.assertEqual(cfg["edge_cooldown_seconds"], 60.0)
+        saved = rc.save_config(tmp.name, {
+            "model_denied_cooldown_seconds": 300,
+            "edge_cooldown_seconds": 90,
+        })
+        self.assertEqual(saved["model_denied_cooldown_seconds"], 300.0)
+        self.assertEqual(saved["edge_cooldown_seconds"], 90.0)
+
+    def test_mask_phone(self):
+        self.assertEqual(rc._mask_phone("13812348000"), "138****8000")
+        self.assertEqual(rc._mask_phone("138****8000"), "138****8000")
+        self.assertEqual(rc._mask_phone(""), "")
+        self.assertEqual(rc._mask_phone("12345"), "****")
+
+    def test_get_user_info_extracts_masked_phone_into_view(self):
+        from unittest import mock
+        tmp = H.new_data_dir("raccoon-phone-")
+        H.seed_account(tmp.name)
+        pool = rc.pool_for(tmp.name, trigger_auto=False)
+        acct = pool.accounts[0]
+        with mock.patch.object(rc, "_json_http", lambda *a, **k: {
+                "id": "10086", "name": "小浣熊", "phone": "13812348000"}):
+            uid, nick, _org, profile = rc.get_user_info(acct, pool.config)
+        self.assertEqual(uid, "10086")
+        self.assertEqual(profile["phone"], "138****8000")
+        self.assertEqual(acct.auth["phone"], "138****8000")
+        self.assertEqual(acct.view()["phone"], "138****8000")
+
+    def test_confirm_iam_deduplicates_same_token(self):
+        from unittest import mock
+        import raccoon_auth as ra_mod
+        calls = []
+
+        def fake_json(method, url, **kw):
+            calls.append(url)
+            return {"code": 0}
+
+        ra_mod._IAM_CONFIRM_DONE.clear()
+        try:
+            with mock.patch.object(rc, "_json_http", fake_json):
+                self.assertTrue(ra_mod.confirm_iam("tok-dedup-1"))
+                self.assertTrue(ra_mod.confirm_iam("tok-dedup-1"))
+            self.assertEqual(len(calls), 1)
+        finally:
+            ra_mod._IAM_CONFIRM_DONE.clear()
+
+    def test_note_model_denied_soft_cool_until_only(self):
+        tmp = H.new_data_dir("raccoon-modeldenied-")
+        H.seed_account(tmp.name)
+        pool = rc.pool_for(tmp.name, trigger_auto=False)
+        acct = pool.accounts[0]
+        delay = pool.note_model_denied(acct, "200114 当前请求无权访问模型服务")
+        self.assertEqual(delay, 1800.0)
+        self.assertAlmostEqual(acct.cool_until - time.time(), 1800.0, delta=5)
+        self.assertEqual(acct.restricted_until, 0.0)
+        self.assertFalse(acct.view()["restricted"])
+        self.assertTrue(acct.view()["cooling"])

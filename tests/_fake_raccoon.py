@@ -22,10 +22,17 @@
 """
 
 import base64
+import datetime
 import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+_BEIJING = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _beijing_today():
+    return datetime.datetime.now(_BEIJING).strftime("%Y-%m-%d")
 
 SAMPLE_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
@@ -80,6 +87,7 @@ class FakeRaccoonState(object):
         self.sse_first_frame_error = None  # 若设 dict，第一次 SSE 返回 HTTP 200 + 该错后自恢复
         self.max_tokens_range_once = False  # 第一次返回 max_tokens [1, 4096] 范围错后恢复
         self.chat_http_error = None         # (status, dict)
+        self.chat_edge_denied_once = False  # 第一次回空 body 403 + X-TT-System-Error: 3（测 WAF 空 403）
         self.chat_finish_reason = "stop"    # 正常帧的 finish_reason
         self.empty_length_once = False      # 第一次返回空正文 + finish_reason=length（测额度吃光重试）
         self.restricted_once = False        # 第一次返回 429 账号级风控（测限制停放）
@@ -95,6 +103,10 @@ class FakeRaccoonState(object):
         self.mobile_granted = True
         self.claim_token = "fake-claim-token"   # 非空 = 今日有待领取积分
         self.claim_points = 300.0
+        self.setting_info_data = None        # dict 时 GET setting_info 返回 200 + data
+        self.v1_bills_error = None           # (status, obj) 时 v1/bills 返回该错（测 v2 回退）
+        self.v2_income_items = None          # 非 None 时 v2/bills 使用该列表
+        self.chat_iam_confirm_required = False  # True 时 chat 未 confirm 前回 403/200901
 
         self.catalog_categories = [
             {
@@ -267,6 +279,7 @@ def _make_handler(state):
                         "name": state.nickname,
                         "office_org_name": "测试组织",
                         "device_state": state.device_state,
+                        "phone": "13812348000",
                     },
                 })
                 return
@@ -285,12 +298,32 @@ def _make_handler(state):
                 return
 
             if path == "/api/web/points/v1/bills":
+                if state.v1_bills_error:
+                    st, obj = state.v1_bills_error
+                    self._send_json(st, obj)
+                    return
                 items = (state.income_items if "type=income" in self.path
                          else state.recent_items)
                 self._send_json(200, {
                     "code": 0,
                     "data": {"items": items},
                 })
+                return
+
+            if path == "/api/web/points/v2/bills":
+                items = (state.v2_income_items if state.v2_income_items is not None
+                         else state.income_items)
+                self._send_json(200, {
+                    "code": 0,
+                    "data": {"items": items},
+                })
+                return
+
+            if path == "/api/web/office/v3/setting_info":
+                if state.setting_info_data is None:
+                    self._send_json(404, {"code": 404, "message": "not found"})
+                    return
+                self._send_json(200, {"code": 0, "data": state.setting_info_data})
                 return
 
             self._send_json(404, {"code": 404, "message": "not found"})
@@ -366,7 +399,7 @@ def _make_handler(state):
                     "code": 0,
                     "data": {"claim_token": state.claim_token,
                              "points": state.claim_points,
-                             "business_date": "2026-12-11"},
+                             "business_date": _beijing_today()},
                 })
                 return
 
@@ -403,6 +436,16 @@ def _make_handler(state):
                         "/api/web/llm/v1/chat/completions"):
                 state.last_chat_headers = dict(state.last_headers or {})
                 state.last_chat_path = path
+                if state.chat_iam_confirm_required and not state.iam_confirmed:
+                    self._send_json(403, {"code": 200901, "message": "iam_confirm required"})
+                    return
+                if state.chat_edge_denied_once:
+                    state.chat_edge_denied_once = False
+                    self.send_response(403)
+                    self.send_header("X-TT-System-Error", "3")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if state.restricted_once:
                     state.restricted_once = False
                     self._send_json(429, {"code": 200109, "message": "临时限制使用"})

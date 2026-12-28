@@ -1106,7 +1106,7 @@ async function loadAccounts() {
       <td class="mark"><i></i></td>
       <td class="who">
         <div class="nm">${esc(a.nickname || a.uid)}</div>
-        <div class="id">${esc(a.uid)}</div>
+        <div class="id">${esc(a.uid)}${a.phone ? ' · ' + esc(a.phone) : ''}</div>
         ${a.last_error ? `<div class="err" title="${esc(a.last_error)}">${esc(a.last_error)}</div>` : ''}
       </td>
       <td>${statusTags(a)}</td>

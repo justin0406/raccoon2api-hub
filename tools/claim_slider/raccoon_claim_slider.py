@@ -44,6 +44,36 @@ def beijing_today():
     return datetime.datetime.now(BEIJING).strftime("%Y-%m-%d")
 
 
+def build_context_cookies(token, org=""):
+    """Official-page cookies: token pair + office_identity=personal (missing it
+    leaves the page logged out and the slider fails 1000201; plugins#3043)."""
+    cookies = []
+    for name in ("xhx_token", "raccoon_token"):
+        cookies.append({
+            "name": name, "value": token, "domain": ".xiaohuanxiong.com",
+            "path": "/", "secure": True, "sameSite": "Lax",
+        })
+    org = str(org or "").strip()
+    if org and org != "personal":
+        cookies.append({
+            "name": "raccoon_org", "value": org, "domain": ".xiaohuanxiong.com",
+            "path": "/", "secure": True, "sameSite": "Lax",
+        })
+    else:
+        cookies.append({
+            "name": "office_identity", "value": "personal",
+            "domain": ".xiaohuanxiong.com", "path": "/", "secure": True,
+            "sameSite": "Lax",
+        })
+    return cookies
+
+
+def needs_terms_page(url, consent_present=False):
+    """True when the official page redirected to the RaccoonWork terms page.
+    The user must accept once by hand; the script never ticks/submits it."""
+    return "/agreement" in str(url or "") or bool(consent_present)
+
+
 def load_credentials(args):
     token = org = uid = ""
     if args.account_file:
@@ -105,6 +135,29 @@ def _grant_total(items, today):
     return total, rows
 
 
+def _claim_business_day(claim):
+    """daily_point_claim 业务日（北京时间 YYYY-MM-DD）；无法判定返回 ""。"""
+    if not isinstance(claim, dict):
+        return ""
+    ts = claim.get("business_date_timestamp")
+    if ts is not None and not isinstance(ts, bool):
+        try:
+            num = float(ts)
+        except (TypeError, ValueError):
+            num = 0.0
+        if num > 0:
+            if num > 1e12:
+                num /= 1000.0
+            try:
+                return datetime.datetime.fromtimestamp(num, BEIJING).strftime("%Y-%m-%d")
+            except (OverflowError, OSError, ValueError):
+                pass
+    raw = str(claim.get("business_date") or "").strip()
+    if len(raw) >= 10:
+        return raw[:10]
+    return ""
+
+
 def _parse_claim_response(url, status, payload):
     """Parse one daily-claim XHR into the compact record used by ClaimRun."""
     payload = payload if isinstance(payload, dict) else {}
@@ -136,30 +189,56 @@ def _terminal_claim(responses):
     return None
 
 
-def _decide_claim_outcome(claim_responses, after, bills_after, fallback_points=None):
-    """Protocol verdict for the final daily-claim state (pure; mirrors run())."""
+def _decide_claim_outcome(claim_responses, after, bills_after, fallback_points=None,
+                          today=None):
+    """Protocol verdict for the final daily-claim state (pure; mirrors run()).
+
+    credit 只取「账单实到账」或「响应里真实 granted_points」；fallback_points
+    （领取前的待领面额）仅保留入参兼容，绝不充当已入账金额。setting_info 的
+    claimed 需 enabled 未禁用且业务日为今日（字段缺失时按旧行为放行）。
+    """
+    del fallback_points  # 不拿待领面额虚报已到账
     after = after if isinstance(after, dict) else {}
     bills_after = bills_after if isinstance(bills_after, dict) else {}
-    if fallback_points is None:
-        fallback_points = after.get("points")
     claims = [row for row in (claim_responses or ())
               if isinstance(row, dict) and row.get("kind", "claim") == "claim"]
     last = claims[-1] if claims else None
-    after_bills = bills_after.get("grant_points_today", 0) or 0
+    try:
+        after_bills = int(bills_after.get("grant_points_today", 0) or 0)
+    except (TypeError, ValueError):
+        after_bills = 0
+    if after_bills < 0:
+        after_bills = 0
+    day = str(today or after.get("today") or beijing_today())
+    after_day = _claim_business_day(after)
+    after_claim_ok = (after.get("status") == "claimed"
+                      and after.get("enabled") is not False
+                      and (not after_day or after_day == day))
     code = (last or {}).get("code")
+    dd = (last or {}).get("data") if isinstance((last or {}).get("data"), dict) else {}
+    try:
+        granted = int(dd.get("granted_points") or 0)
+    except (TypeError, ValueError):
+        granted = 0
+    if granted < 0:
+        granted = 0
     if code == 0:
-        dd = (last or {}).get("data") if isinstance((last or {}).get("data"), dict) else {}
-        candidate = dd.get("granted_points") or after_bills or fallback_points or 300
-        try:
-            credit = int(candidate)
-        except (TypeError, ValueError):
-            credit = 0
-        return {"outcome": "claimed", "ok": True, "credit": credit,
-                "message": "今日积分 +%d" % credit}
+        if granted > 0:
+            return {"outcome": "claimed", "ok": True, "credit": granted,
+                    "message": "今日积分 +%d" % granted}
+        if after_bills > 0:
+            return {"outcome": "claimed", "ok": True, "credit": after_bills,
+                    "message": "今日积分 +%d" % after_bills}
+        status = str(dd.get("status") or "").strip().lower()
+        if after_claim_ok or status in ("claimed", "success", "ok", "done"):
+            return {"outcome": "claimed", "ok": True, "credit": 0,
+                    "message": "领取成功（金额未经账单确认）"}
+        return {"outcome": "processing",
+                "message": "领取响应未确认（code=0 但金额/状态缺失），请稍后回读"}
     if code == 1000204:
+        message = "今日已领取" if after_bills > 0 else "今日已领取（金额未经账单确认）"
         return {"outcome": "done", "ok": True, "already": True,
-                "credit": after_bills or fallback_points or 0,
-                "message": "今日已领取"}
+                "credit": after_bills, "message": message}
     if code == 1000205:
         if after_bills > 0:
             return {"outcome": "claimed", "ok": True, "credit": after_bills,
@@ -168,14 +247,20 @@ def _decide_claim_outcome(claim_responses, after, bills_after, fallback_points=N
     if after_bills > 0:
         return {"outcome": "claimed", "ok": True, "credit": after_bills,
                 "message": "账单已入账 +%d" % after_bills}
-    if after.get("status") == "claimed":
-        return {"outcome": "claimed", "ok": True,
-                "credit": after_bills or after.get("points") or 0,
-                "message": "setting_info 显示已领取"}
+    if after_claim_ok:
+        return {"outcome": "claimed", "ok": True, "credit": 0,
+                "message": "setting_info 显示已领取（金额未经账单确认）"}
+    last_msg = (last or {}).get("message") or ""
+    if code in (1000203, 1000207):
+        return {"outcome": "token_expired",
+                "message": "领取票据已过期（%s），请重新发起领取" % code}
+    if code in (1000202, 1000206):
+        return {"outcome": "retryable",
+                "message": "领取暂未成功（%s，可稍后重试）：%s" % (code, last_msg or "无响应")}
     if code == 1000201:
         return {"outcome": "captcha", "message": "滑块验证未通过 (1000201)"}
     return {"outcome": "failed",
-            "message": "领取未确认：%s" % ((last or {}).get("message") or "无响应")}
+            "message": "领取未确认：%s" % (last_msg or "无响应")}
 
 
 class PageApi:
@@ -220,7 +305,7 @@ class PageApi:
 
     def setting_info(self):
         res = self.call("GET", "/api/web/office/v3/setting_info")
-        j = res.get("json") or {}
+        j = res.get("json") if isinstance(res.get("json"), dict) else {}
         data = j.get("data") if isinstance(j.get("data"), dict) else {}
         claim = data.get("daily_point_claim") if isinstance(data.get("daily_point_claim"), dict) else {}
         return {
@@ -230,13 +315,27 @@ class PageApi:
             "status": str(claim.get("status") or ""),
             "points": claim.get("points"),
             "available_points": data.get("available_points"),
+            "business_date_timestamp": claim.get("business_date_timestamp"),
+            "business_date": str(claim.get("business_date") or ""),
         }
 
-    def bills_today(self, today):
-        res = self.call("GET", "/api/web/points/v1/bills?paging.limit=100&type=income")
-        j = res.get("json") or {}
+    def _bills_get(self, path):
+        res = self.call("GET", path)
+        j = res.get("json") if isinstance(res.get("json"), dict) else {}
         data = j.get("data") if isinstance(j.get("data"), dict) else {}
         items = data.get("items") if isinstance(data.get("items"), list) else []
+        code = j.get("code")
+        ok = res.get("status") == 200 and code in (0, None, "0")
+        return ok, res, j, items
+
+    def bills_today(self, today):
+        paths = ("/api/web/points/v1/bills?paging.limit=100&type=income",
+                 "/api/web/points/v2/bills?paging.limit=100&type=income")
+        ok, res, j, items = self._bills_get(paths[0])
+        if not ok:
+            ok2, res2, j2, items2 = self._bills_get(paths[1])
+            if ok2:
+                res, j, items = res2, j2, items2
         total, rows = _grant_total(items, today)
         return {"http": res.get("status"), "code": j.get("code"), "error": res.get("error"),
                 "grant_points_today": total, "grant_rows": rows}
@@ -519,18 +618,7 @@ class ClaimRun:
                 )
                 ctx.add_init_script(
                     "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
-                cookies = []
-                for name in ("xhx_token", "raccoon_token"):
-                    cookies.append({
-                        "name": name, "value": self.token, "domain": ".xiaohuanxiong.com",
-                        "path": "/", "secure": True, "sameSite": "Lax",
-                    })
-                if args.org:
-                    cookies.append({
-                        "name": "raccoon_org", "value": args.org, "domain": ".xiaohuanxiong.com",
-                        "path": "/", "secure": True, "sameSite": "Lax",
-                    })
-                ctx.add_cookies(cookies)
+                ctx.add_cookies(build_context_cookies(self.token, args.org))
                 page = ctx.new_page()
                 page.on("response", self.on_response)
                 api = PageApi(page, self.token)
@@ -538,6 +626,18 @@ class ClaimRun:
                 page.goto(self.origin + args.home_path, wait_until="domcontentloaded",
                           timeout=int(args.goto_timeout * 1000))
                 page.wait_for_timeout(2500)
+                consent_present = False
+                try:
+                    consent_present = page.locator("#agreement-consent").count() > 0
+                except Exception:
+                    consent_present = False
+                if needs_terms_page(page.url, consent_present):
+                    # 未同意《RaccoonWork 附加服务条款》会跳 /agreement：#agreement-consent
+                    # 只能由用户本人在官网同意一次，脚本不自动勾选/提交。
+                    result.update(outcome="needs_terms", ok=False,
+                                  message="账号需先在官网人工同意 RaccoonWork 附加服务条款（/agreement）")
+                    result["page_url"] = page.url
+                    return result
                 if "/login" in page.url:
                     result.update(outcome="auth_required", message="redirected to login page")
                     return result
@@ -666,7 +766,7 @@ class ClaimRun:
                 result.update(_decide_claim_outcome(
                     self.claim_responses(), after,
                     {"grant_points_today": after_bills, "grant_rows": rows},
-                    fallback_points=info.get("points")))
+                    fallback_points=info.get("points"), today=self.today))
                 result["elapsed_ms"] = int((time.time() - started) * 1000)
                 if not result.get("ok") and args.debug_dir:
                     self._save_debug(page, args.debug_dir, result.get("outcome"), result)

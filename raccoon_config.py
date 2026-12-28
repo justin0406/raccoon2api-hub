@@ -139,6 +139,12 @@ def _normalize_config(raw, accounts_dir):
         "soft_cooldown_max_seconds": _positive_float(
             raw.get("soft_cooldown_max_seconds"),
             DEFAULTS["soft_cooldown_max_seconds"], 0.0, 86400.0),
+        "model_denied_cooldown_seconds": _positive_float(
+            raw.get("model_denied_cooldown_seconds"),
+            DEFAULTS["model_denied_cooldown_seconds"], 0.0, 86400.0),
+        "edge_cooldown_seconds": _positive_float(
+            raw.get("edge_cooldown_seconds"),
+            DEFAULTS["edge_cooldown_seconds"], 0.0, 3600.0),
         "err_cooldown_seconds": _positive_float(
             raw.get("err_cooldown_seconds"),
             DEFAULTS["err_cooldown_seconds"], 0.0, 86400.0),

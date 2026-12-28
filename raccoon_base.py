@@ -62,6 +62,8 @@ EP_BALANCE = "/balance"
 EP_BILLS = "/bills"
 EP_DAILY_CLAIM_PREPARE = "/daily-claim/prepare"
 EP_DAILY_CLAIM = "/daily-claim"
+#: 只读开关/领取状态（daily_point_claim）；不在 POINTS_BASE 下，走 ORIGIN 拼绝对路径。
+EP_SETTING_INFO = "/api/web/office/v3/setting_info"
 #: 每日积分领取入口（上游要求阿里云验证码，只能人工点）。`/work/home` 是官方页面
 #: 上「领取积分」按钮所在页（niyou #182 浏览器实测）：页面在浏览器会话内自己
 #: prepare + daily-claim，网关只给入口并回读流水确认，不代领、不碰验证码。
@@ -74,8 +76,13 @@ DAILY_GRANT_SETTLE_SECONDS = 5.0
 CHECKIN_EARLIEST_HOUR = 8
 BILLS_INCOME_QUERY = "paging.limit=100&type=income"
 BILLS_RECENT_QUERY = "paging.limit=%d&type=all&paging.offset=0"
+#: /points/v2/bills 分页（type=income + cursor；官方插件 100/页最多 5 页）。
+BILLS_V2_LIMIT = 100
+BILLS_V2_MAX_PAGES = 5
 
 DEFAULT_MODEL = "raccoon-8c4485"
+#: 目录里常没有条目、但客户端内置默认档确实可调的模型（resolve_model / 选号放行）。
+MODEL_EXTRA_ALLOWED = ("raccoon-chat-ml-5-5",)
 IMAGE_MODEL_ID = "raccoon-image-gen"
 IMAGE_ALIASES = (
     "gpt-image-1",
@@ -197,6 +204,12 @@ COMPACT_MIN_MAX_TOKENS = 32768
 #: rsfree 2026-12-15 实测约 7h 才自动解、锁期内重试可能加重标记 → 停放 4h。
 RESTRICT_TTL = 14400.0
 RESTRICT_JITTER = 600.0
+#: 200114「当前请求无权访问模型服务」软冷却：只写 cool_until，不写账号级
+#: restricted_until（避免把同号仍可用的 v1 非流式/控制面一起停掉）。默认 30 分钟：
+#: #2917 实证账号级 200114 数日不退、高频重试无益，#2969 的 5 分钟只是插件作者自定。
+MODEL_DENIED_COOLDOWN = 1800.0
+#: 空 body 403（火山 WAF 拦机房出口 IP，带 X-TT-System-Error: 3）短冷却，不刷 token。
+EDGE_DENIED_COOLDOWN = 60.0
 #: 账号级风控业务码整号停手时长（niyou #171，200108 12h / 200109 4h）。
 RISK_CONTROL_COOLDOWNS = {"200108": 12 * 3600.0, "200109": 4 * 3600.0}
 #: 2026-12-19 线上实测 40 次/小时硬门会误拦正常用量（2 账号 14 分钟 80 成功即撞限），
@@ -240,6 +253,8 @@ DEFAULTS = {
     "client_dirs": [],
     "soft_cooldown_seconds": SOFT_COOLDOWN,
     "soft_cooldown_max_seconds": SOFT_COOLDOWN_MAX,
+    "model_denied_cooldown_seconds": MODEL_DENIED_COOLDOWN,
+    "edge_cooldown_seconds": EDGE_DENIED_COOLDOWN,
     "err_cooldown_seconds": ERR_COOLDOWN,
     "err_threshold": ERR_THRESHOLD,
     "credit_cooldown_seconds": CREDIT_COOLDOWN,
@@ -570,6 +585,19 @@ def _mask_token(token):
     if len(t) <= 12:
         return "***" if t else ""
     return t[:6] + "…" + t[-4:]
+
+
+def _mask_phone(phone):
+    """脱敏手机号（138****8000）：服务端已脱敏的原样保留，否则只留前 3 后 4。"""
+    text = str(phone or "").strip()
+    if not text:
+        return ""
+    if "*" in text:
+        return text[:40]
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) >= 7:
+        return digits[:3] + "****" + digits[-4:]
+    return "****"
 
 
 def _norm_version(value):

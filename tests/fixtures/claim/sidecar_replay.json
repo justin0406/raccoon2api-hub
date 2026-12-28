@@ -105,7 +105,7 @@
       }
     },
     "setting_claimed": {
-      "comment": "setting_info already claimed with empty bills -> done using setting points as credit",
+      "comment": "setting_info already claimed today (business_date_timestamp = today) with empty bills -> done, credit 0 (amount unconfirmed)",
       "setting_info": {
         "http": 200,
         "error": null,
@@ -116,7 +116,8 @@
             "daily_point_claim": {
               "enabled": true,
               "status": "claimed",
-              "points": 300
+              "points": 300,
+              "business_date_timestamp": 1797955200000
             }
           }
         }
@@ -139,7 +140,7 @@
         "available_points": 1234.5,
         "bill_points_today": 0,
         "verdict": "done",
-        "credit": 300
+        "credit": 0
       }
     },
     "setting_disabled": {
@@ -270,6 +271,45 @@
         "status": "",
         "points": null,
         "available_points": null,
+        "bill_points_today": 0,
+        "verdict": "inactive",
+        "credit": 0
+      }
+    },
+    "setting_claimed_yesterday": {
+      "comment": "yesterday's claimed status must not count as today (business_date_timestamp = yesterday)",
+      "setting_info": {
+        "http": 200,
+        "error": null,
+        "json": {
+          "code": 0,
+          "data": {
+            "available_points": 1234.5,
+            "daily_point_claim": {
+              "enabled": true,
+              "status": "claimed",
+              "points": 300,
+              "business_date_timestamp": 1797868800000
+            }
+          }
+        }
+      },
+      "bills": {
+        "http": 200,
+        "json": {
+          "code": 0,
+          "data": {
+            "items": []
+          }
+        }
+      },
+      "expect": {
+        "http": 200,
+        "error": null,
+        "enabled": true,
+        "status": "claimed",
+        "points": 300,
+        "available_points": 1234.5,
         "bill_points_today": 0,
         "verdict": "inactive",
         "credit": 0

@@ -16,12 +16,12 @@ import raccoon_settings
 from raccoon_errors import RaccoonBadRequest
 from raccoon_base import (
     AUTH_COOLDOWN, AUTH_COOLDOWN_MAX, AUTH_ERR_CAP, DEFAULTS, ERR_COOLDOWN,
-    ERR_THRESHOLD, EP_CHAT, HOURLY_WINDOW_SECONDS, RATE_ERR_CAP,
+    ERR_THRESHOLD, EP_CHAT, HOURLY_WINDOW_SECONDS, MODEL_DENIED_COOLDOWN, RATE_ERR_CAP,
     RATE_PENALTY_WINDOW, RATE_WINDOW_SECONDS, REFRESH_SKEW, RESTRICT_JITTER,
     RESTRICT_TTL, RISK_CONTROL_COOLDOWNS, SESSION_CAP_RECOVER, SOFT_COOLDOWN,
     SOFT_COOLDOWN_MAX, _alert_webhook, _beijing_iso, _beijing_today,
     _client_headers, _fmt_duration, _has_valid_refresh_token, _is_iam_token,
-    _jwt_expiry_ms, _normalize_millis, _parse_ts_millis, _strip_bearer,
+    _jwt_expiry_ms, _mask_phone, _normalize_millis, _parse_ts_millis, _strip_bearer,
 )
 from raccoon_config import _sanitize_auth_doc, accounts_path, delete_auth, load_auths, load_config
 from raccoon_http import _risk_control_code
@@ -217,12 +217,13 @@ class RaccoonAccount(object):
             return str(self.auth.get("checked_in") or "") == today
 
     def has_model(self, model):
-        mid = str(model or "").strip().lower()
-        if not mid:
-            return True
-        if not self.models:
-            return True
-        return any(str(m.get("id") or "").lower() == mid for m in self.models)
+        import raccoon_client as _rc
+        return _rc.model_for_account(model, self.models) is not None
+
+    def model_for(self, model):
+        """该账号目录里接单这个请求模型的写法（bare ↔ -p 映射）；None=不接单。"""
+        import raccoon_client as _rc
+        return _rc.model_for_account(model, self.models)
 
     def model_usable(self, model, now=None):
         mid = str(model or "").strip().lower()
@@ -383,6 +384,7 @@ class RaccoonAccount(object):
             "nickname": self.nickname,
             "user_name": self.nickname,
             "email": self.email,
+            "phone": _mask_phone(str(auth_copy.get("phone") or "")),
             "credits": credits,
             "checkin": checkin,
             "disabled": self.disabled,
@@ -593,7 +595,8 @@ class RaccoonPool(object):
         with self._lock:
             for acct in self.accounts:
                 slot = by_id.get(acct.proxy_slot)
-                acct.proxy = slot["url"] if slot else ""
+                acct.proxy = (raccoon_settings.resolve_proxy_url(slot["url"], uid=acct.uid)
+                              if slot else "")
 
     def stats(self):
         now = time.time()
@@ -825,6 +828,11 @@ class RaccoonPool(object):
             and a.hourly_available(now)
         ]
         capable = [a for a in candidates if a.has_model(model)]
+        if model and not capable:
+            # 目录已知的候选号全都不含该模型：不拿不支持的号兜底
+            # （上游对账号目录外的模型不报错，会静默用默认模型回 200）。
+            # 目录未知（models 为空）的号 has_model 为 True，仍会留在 capable。
+            return None
         pool = capable or candidates
         if not pool:
             return None
@@ -978,8 +986,8 @@ class RaccoonPool(object):
         return delay
 
     def note_restriction(self, acct, message, ttl=None, code=None):
-        """账号级限制/风控：200108=12h / 200109=4h，落盘；其它（含 200114 无权访问
-        模型服务）回落可配 TTL（restrict_ttl_seconds + jitter）。
+        """账号级限制/风控：200108=12h / 200109=4h，落盘；无业务码的其它情况回落
+        可配 TTL（restrict_ttl_seconds + jitter）。200114 走 note_model_denied 软冷却。
 
         上游 #171 实测冷却期重试会续封，restricted_until 需跨重启保留；
         手工「解冷却」走 clear_cooldown，才清掉它。
@@ -1006,6 +1014,22 @@ class RaccoonPool(object):
         _alert_webhook(self.config, "restricted",
                        message or "账号级风控限制", uid=acct.uid)
         return delay
+
+    def note_model_denied(self, acct, message, ttl=None):
+        """200114「当前请求无权访问模型服务」：短软冷却（cool_until），
+        不刷 token、不写 restricted_until（避免把同号仍可用的 v1 非流式/控制面一起停掉）。"""
+        now = time.time()
+        if ttl is None:
+            base = float(self.config.get("model_denied_cooldown_seconds",
+                                         MODEL_DENIED_COOLDOWN))
+        else:
+            base = max(0.0, float(ttl))
+        base = max(0.0, base)
+        acct.last_error = str(message or "")[:200]
+        if base > 0.0:
+            acct.cool_until = max(acct.cool_until, now + base)
+        self.save_state()
+        return base
 
 
 def pool_for(accounts_dir, trigger_auto=True):

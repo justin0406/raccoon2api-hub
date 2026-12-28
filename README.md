@@ -146,7 +146,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 全量（452 个用例）
+python3 tests/run_all.py        # 全量（492 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```
@@ -205,7 +205,15 @@ tests/                测试套件与假上游
 | 思考控制只走 `extra_body.thinking` | XcodeFish、misakano7545、xiuchuan666 | `_normalize_thinking`（`reasoning_effort` / `enable_thinking` / 顶层 `thinking` 统一翻译） |
 | `max_tokens` 范围从错误里读、只夹一次 | flying-dragon-ai、niyou、ShourGG | `_clamp_max_tokens` |
 | 账号级风控分档 + 整号停手 | flying-dragon-ai、ShourGG；niyou #171 修正 | `RaccoonRestricted` + `note_restriction`：200108 12h / 200109 4h，`restricted_until` 写 `state.json`；无业务码仍回落 `restrict_ttl_seconds` + jitter。冷却期内 keepalive/签到/积分/目录刷新不触网（旧「只放内存」做法已被 #171 取代） |
-| `200114` 账号级模型服务被拒分流 | magpie-community/plugins 0.1.44–0.1.45（#2917）、Johorion 0.2.30、wdvipa（2026-12-23~25） | `_classify_error` / `_classify_stream_text` 新增 `model_denied`：HTTP 403、HTTP 200 业务信封、流式首帧或续期响应带 `200114` /「无权访问模型服务」→ `RaccoonRestricted(code="200114")`，不按 `session_dead` 强刷 token / 重放；停放走 `restrict_ttl_seconds` + jitter（默认 4h），落盘 `restricted_until`，对话/生图换号 |
+| `200114` 账号级模型服务被拒分流 | magpie-community/plugins 0.1.44–0.1.45（#2917）、Johorion 0.2.30、wdvipa（2026-12-23~25）；#2969 / yetone/magpie#11334（12-25 修正） | `_classify_error` / `_classify_stream_text` 新增 `model_denied`：HTTP 403、HTTP 200 业务信封、流式首帧或续期响应带 `200114` /「无权访问模型服务」→ `RaccoonRestricted(code="200114")`，不按 `session_dead` 强刷 token / 重放；**`open_chat` 按 `model_denied_cooldown_seconds`（默认 1800s）写 `cool_until` 软冷却**，不再写 4h `restricted_until` 把同号仍可用的 v1 非流式/控制面一起停掉（`#11334` 实证 v2 200114 而 v1 全 200），对话/生图换号 |
+| 空 body 403 单独归 `edge_denied`（不进 session_dead） | Agent2Providers#84、codearts2api-panel#27（12-25）、magpie-community/plugins#2969（12-25） | 火山 WAF 拦机房出口 IP 回 `Content-Length: 0` + `X-TT-System-Error: 3` 的 403，同 token 直连仍 200；`_classify_error` 在 `session_dead` 前判空 body 403 → `edge_denied` → `RaccoonBusy(code="UPSTREAM_EDGE_DENIED")`；`open_chat` 走 `edge_cooldown_seconds`（默认 60s）软冷却，不刷 token、不记认证失败，错误消息附 `X-TT-System-Error` 便于排障。未知非空 403 仍按 `session_dead` |
+| 余额不足业务码先于 5xx 判断 | free-llm-router、Johorion（12-28 巡检） | `_classify_error` 把 `_quota_signal`（`1000007`/`14018`）与 `_limiter_signal` 提到 502/504/5xx 之前：502 裹挟余额不足不再按网关错误重试罚号；401/403 原有语义保持（401+200113 仍是 session_dead） |
+| chat 200901 原地 `/iam/confirm` 重放一次 | free-llm-router `src/providers/raccoon.ts:1287–1295,1380–1385`、Johorion 0.2.29 | `open_chat` 内层重试捕获 `RaccoonServerError(code="200901")` → `confirm_iam`（同 token、按 token 摘要去重缓存 300s 单飞）→ 原 token 原地重放一次；不刷 refresh、不换号；对照 `get_user_info` 原有逻辑补齐 chat 路径 |
+| 每日签到判据补强（账单失败不猜、setting_info 核业务日、v2 bills 回退） | niyou PR #180（`6805137`，12-19 合入）、magpie-community/plugins#1833/#3043（12-02 / 12-27）、liaoshaohua123/dsh-raccoon、官方插件 `index.mjs:1515–1600` | ① `_checkin_account` 删掉 `bal["daily"] > 0` 兜底：`daily_points` 是近 7 天未用完的每日池余量，账单报错时会把今天没领误判成已到账并写 `checked_in` 锁死全天；② 只读 `GET /api/web/office/v3/setting_info` 的 `daily_point_claim`：必须 `enabled` 且 `business_date_timestamp` 对应北京今日才信 `claimed` → `already`，`claimable` 当日直接报 `manual`（省掉无效 prepare + 5s 等待），业务日非今日判 `pending`；`probe_daily_claim` 同样校验 `prepare.business_date` 非今日回 `not_yet`；③ `fetch_income_bills` v1 失败时回退 `/points/v2/bills?type=income`（`cursor` 分页最多 5 页，仅 bills，不动 `POINTS_BASE`/`balance`） |
+| 侧车/滑块判定收紧与错误码细分 | magpie#3043 / #1833、官方前端模块 71697 状态机、5115qwq PR#2、codearts2api-panel#24/#26 | 侧车 `classify_probe` 与滑块 `_decide_claim_outcome` 统一：`claimed` 必须 `enabled` 且业务日为今日（`business_date_timestamp`）；`credit` 只取账单实到账或响应真实 `granted_points`，无账单佐证记 0 并注明「金额未经账单确认」，不再拿待领面额/硬编码 300 兜底；`1000203/1000207` → `token_expired`（重新 prepare）、`1000202/1000206` → `retryable`、`1000205` 仍 `processing`；滑块上下文补 `office_identity=personal` cookie（缺它网页未登录、必 1000201），遇到 `/agreement` / `#agreement-consent` 返回 `needs_terms` 提示人工同意，**不自动勾选/提交**；侧车/滑块 bills v1 非 200 时回退 v2 |
+| 按接单账号目录改写模型与 `-p` 后缀映射 | magpie-community/plugins 0.1.39/0.1.40（官方 `modelFor` / `listedModels`）、free-llm-router | 付费号目录模型带 `-p` 后缀、免费号不带，上游对目录外模型静默回默认模型回 200。`model_for_account`：精确命中 → bare↔`-p` 孪生 → 目录未知放行 / 两种拼写都无返回 None；`open_chat` 每次选中账号后把 `req_body["model"]` 改成该号目录拼写；`pool.pick` 去掉 `capable or candidates` 盲兜底（无号支持时 400 `model_not_found`）；`resolve_model` 接受 bare/`-p` 孪生；混合付费/免费池 `/v1/models` 按去后缀 id 只列一次，单一种类保持上游原样 |
+| 代理槽 `{uid}`/`{session}` 粘性会话模板 | niyou `2185fa3`（v2.8.8+） | `raccoon_settings.resolve_proxy_url` / `sticky_session_token`（`sha256("wb-sticky:"+uid)[:12]`）：只替换 `@` 前 userinfo 段的占位符（同时兼容旧存储的 `%7Buid%7D` 编码形态），不动 scheme/host/port、不泄露真实 uid；`apply_proxy_slots` 按账号 uid 解析；`normalize_proxy_url` 保留模板占位符不转义 |
+| 面板账号行展示脱敏手机号 | 官方 magpie 插件 `accountPhoneOf`、niyou open issue #255 | `get_user_info` 提取 `phone` 并本地脱敏（`138****8000`，已脱敏原样保留）存入 `auth["phone"]`；`RaccoonAccount.view()` 返回 `phone`，面板 `.who .id` 行展示 uid · 手机号 |
 | 设备绑定走 `/devices_current_bind` | flying-dragon-ai、BlackTor | `bind_device`（`100002` 已绑定算成功） |
 | 生图/改图完整实现 + 限流原地重试 | rsfree、niyou | `generate_image` / `edit_image` + `_post_image` 重试 |
 | 生图派发前预算预检（硬下限） | niyou（`9608508`，`remain - cost >= reserve`） | `_image_cost_block` + `_learn_image_cost` |
@@ -239,7 +247,7 @@ tests/                测试套件与假上游
 | 封禁/风控 webhook 告警 | jushenzhidao（`f0b2eeaf`，封号长退避 + 告警） | `alert_webhook_url` / `_kind` / `_dedup_seconds`，按 uid+事件去重，异步发送不阻塞请求 |
 | 签到判据以流水为准 | xiuchuan666（`b10fc1a8` / E-041）、DaBinBinah（`d7cbd36` / v0.1.3） | `_check_daily_grant` 改看 `created_at`（`grant_at` 是账期零点）；`granted:false` 双义，需回查 `type=income` 流水才定案；`points > 0` 才算实到账（0/缺失的 `daily_grant` 行不计） |
 | 余额不足认业务码 | rsfree（`14c8547` / v0.1.58） | `_quota_signal` 认业务码 `1000007`（HTTP 400「积分余额不足」），消息被转译/省略时也不漏判 `plan_limit` |
-| 业务码细分：未授权 / 服务错误 / 短限流 | Johorion 0.2.26–0.2.27、soapwong 0.1.5、5115qwq 0.1.5、nircikt 0.4.22（2026-12-17~22） | `_session_dead_signal` 认 `200001` / `200003` / `200009`；`_service_error_signal` 把 `200901–200905` 归 `server`（不踢号）；`_limiter_signal` 认 `200113`（「短时间内使用量较高」）走普通 429 退避而非风控/参数错；HTTP 200 业务信封按码分类并保留 `code`（`200901` 仍能触发 IAM confirm） |
+| 业务码细分：未授权 / 服务错误 / 短限流 | Johorion 0.2.26–0.2.27、soapwong 0.1.5、5115qwq 0.1.5、nircikt 0.4.22（2026-12-17~22） | `_session_dead_signal` 认 `200001` / `200003` / `200009`；`_service_error_signal` 把 `200901–200905` 归 `server`（不踢号）；`_limiter_signal` 认 `200113`（「短时间内使用量较高」）走普通 429 退避而非风控/参数错；HTTP 200 业务信封按码分类并保留 `code`（`get_user_info` 与 chat 的 `200901` 均会原地 `/iam/confirm` 重放一次） |
 | 续期请求带被替换的 access token | Johorion 0.2.26 / soapwong 0.1.5（转述官方 1.3.3 `accountRequests.request('refresh', {refresh_token}, token(accessToken))`） | `_refresh_once` 在 body `refresh_token` 之外附 `Authorization: Bearer <当前 access_token>`；续期信封只有 `200001` / `200003` / `200009` 判登录过期，`200901–200905` 按服务错误、`200113` 按限流、未知业务码不再一律踢号 |
 | `client_version` 必须是可打印 ASCII | niyou（`f7e9a7b`，v2.8.8+） | `save_config` 在 `enabled=true` 时校验 `client_version` 全为 32..126；非 ASCII（如全角点）拒绝落盘，避免发请求时 `UnicodeEncodeError`。存量写坏版本号仍允许 `{"enabled": false}` 自救关闭 |
 | 代理槽 `max_accounts` 账号上限 | niyou（`9a2544a`，PR #261 / v2.9.0） | 槽位新增 `max_accounts`（0=不限，上限 10000）；只统计绑定该槽且未停用的账号。`set_proxy_slot`（启用态改绑）、`enable` 超限抛 `RaccoonSlotFullError`（400）；`set_all(enabled=true)` 跳过满额槽并返回 `skipped_full`/提示。面板代理槽可编辑上限 |
@@ -247,7 +255,7 @@ tests/                测试套件与假上游
 明确**没有**照搬的：
 
 - 共享官方客户端的 refresh_token（refresh 是单次语义，会互相顶掉）→ 桌面端导入账号默认不续期。
-- 客户端版本 1.3.6 与中文产品名 UA（J-Heibang v0.18.49 单源，称「商汤小浣熊/1.3.6 Chrome/146.0.7680.72 Electron/41.0.1」；其他 12-22 活跃项目仍写 1.3.3，官网下载页显示 1.1.3）→ 默认仍 `v1.3.2`，需要时用 `client_version` / `WB_RACCOON_USER_AGENT` 显式覆盖。
+- 客户端版本默认上调：官方自动更新清单实测 Win `latest.yml` 1.3.7（12-23）、官网 catalog `mac-arm64` 1.3.7、`mac-x64`/`mac/latest-mac.yml` 1.3.6（官网下载页静态 HTML 的 1.1.3 是旧兜底数据）；但本仓 `USER_AGENT` 在导入期按 `DEFAULT_CLIENT_VERSION` 固定生成、Chrome/Electron 段仍是旧值，只改 `client_version` 会造成 `x-client-version` 与 UA 版本分裂，且控制面头线上 24h 零风控 → 默认仍 `v1.3.2`，需要时用 `client_version` / `WB_RACCOON_USER_AGENT` 覆盖（整版对齐需版本号+UA+sidecar UA 联动，不单拧）。
 - 首帧前 prefill 心跳（xingluo `9ccb9be`，10s 无首包后每 15s 发 `: keep-alive`）→ 与「首帧预读后再决定 HTTP 状态码」冲突，暂不做；现有心跳仍只在首帧之后发。
 - 第三方自建验证码控件 / 独立注入 captcha SDK / 官方客户端 CDP 抓 `captcha_param` 桥接（5115qwq v0.1.5、Johorion、Bring5、J-Heibang v0.18.49）→ 本仓仍由 `sidecar/claim` 打开官方页面、在页面回调内提交；`1000201` 保留同一实例等待、`1000204`/`1000205` 终态处理与 `HeadlessChrome` UA 替换已在 `tools/claim_slider` 中。
 - 把 v1 当主通道（BlackTor 与 ShourGG 结论相反，风控随时间变化）→ 只对非流式切 v1，流式仍走 v2。

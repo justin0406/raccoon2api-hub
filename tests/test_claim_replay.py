@@ -75,6 +75,7 @@ class SidecarReplayTest(unittest.TestCase):
                 mapping = {
                     "/api/web/office/v3/setting_info": case["setting_info"],
                     cs.INCOME_BILLS_PATH: case["bills"],
+                    cs.INCOME_BILLS_V2_PATH: case["bills"],
                 }
 
                 def fake_get(doc, path, timeout=15):
@@ -84,8 +85,11 @@ class SidecarReplayTest(unittest.TestCase):
                 with mock.patch.object(cs, "_api_get", side_effect=fake_get):
                     out = cs.probe_account({"access_token": "fixture-token"},
                                            self.today)
-                self.assertEqual(calls, [
-                    "/api/web/office/v3/setting_info", cs.INCOME_BILLS_PATH])
+                expected_calls = ["/api/web/office/v3/setting_info",
+                                  cs.INCOME_BILLS_PATH]
+                if case["bills"].get("http") != 200:
+                    expected_calls.append(cs.INCOME_BILLS_V2_PATH)
+                self.assertEqual(calls, expected_calls)
                 own = cs.probe_from_responses(
                     case["setting_info"], case["bills"], self.today)
                 self.assertEqual(out, own)
@@ -153,7 +157,7 @@ class SliderReplayTest(unittest.TestCase):
             with self.subTest(scenario=name):
                 decision = slider._decide_claim_outcome(
                     case["claims"], case["after"], case["bills_after"],
-                    fallback_points=case["fallback_points"])
+                    fallback_points=case["fallback_points"], today=self.fixture["today"])
                 self.assertEqual(decision, case["expect"])
         # prepare 记录不参与最终 claim 判定
         decision = slider._decide_claim_outcome(

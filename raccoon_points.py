@@ -6,15 +6,18 @@
 ``raccoon_client`` 晚绑定读取，保持拆分前「单模块全局命名空间」下 monkeypatch 的语义。
 """
 
+import datetime
 import os
 import random
 import threading
 import time
+import urllib.parse
 import raccoon_settings
 
 from raccoon_base import (
-    BILLS_INCOME_QUERY, BILLS_RECENT_QUERY, DEFAULTS, EP_BALANCE, EP_BILLS,
-    EP_DAILY_CLAIM_PREPARE, _beijing_iso, _beijing_today, _parse_iso_seconds,
+    BILLS_INCOME_QUERY, BILLS_RECENT_QUERY, BILLS_V2_LIMIT, BILLS_V2_MAX_PAGES,
+    DEFAULTS, EP_BALANCE, EP_BILLS, EP_DAILY_CLAIM_PREPARE, EP_SETTING_INFO,
+    _BEIJING_TZ, _beijing_iso, _beijing_today, _parse_iso_seconds,
 )
 from raccoon_errors import RaccoonBadRequest, RaccoonError, RaccoonNotFound, RaccoonServerError
 
@@ -54,14 +57,52 @@ def fetch_balance(acct, cfg=None, timeout=15.0):
     }
 
 
+def _fetch_income_bills_v2(acct, cfg=None, headers=None, timeout=15.0):
+    """v2 收入流水（cursor 分页，最多 5 页）；只在 v1 失败时调用。"""
+    import raccoon_client as _rc
+    cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
+    headers = headers or _rc._auth_headers(acct, cfg)
+    proxy = getattr(acct, "proxy", "")
+    items = []
+    cursor = ""
+    seen_cursors = set()
+    for _page in range(max(1, int(BILLS_V2_MAX_PAGES))):
+        query = "paging.limit=%d&type=income" % int(BILLS_V2_LIMIT)
+        if cursor:
+            query += "&cursor=" + urllib.parse.quote(str(cursor), safe="")
+        data = _rc._json_http("GET", _rc.POINTS_V2_BASE + EP_BILLS + "?" + query,
+                              headers=headers, timeout=float(timeout),
+                              proxy=proxy, unwrap=True)
+        page_items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(page_items, list):
+            break
+        items.extend(page_items)
+        paging = data.get("paging") if isinstance(data.get("paging"), dict) else {}
+        nxt = data.get("next_cursor")
+        if nxt in (None, ""):
+            nxt = paging.get("next_cursor")
+        nxt = str(nxt or "").strip()
+        if not nxt or not page_items or nxt in seen_cursors:
+            break
+        seen_cursors.add(nxt)
+        cursor = nxt
+    return items
+
+
 def fetch_income_bills(acct, cfg=None, timeout=15.0):
     import raccoon_client as _rc
     cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
     headers = _rc._auth_headers(acct, cfg)
-    data = _rc._json_http("GET", _rc.POINTS_BASE + EP_BILLS + "?" + BILLS_INCOME_QUERY,
-                      headers=headers, timeout=float(timeout),
-                      proxy=getattr(acct, "proxy", ""), unwrap=True)
-    return data.get("items") or []
+    proxy = getattr(acct, "proxy", "")
+    try:
+        data = _rc._json_http("GET", _rc.POINTS_BASE + EP_BILLS + "?" + BILLS_INCOME_QUERY,
+                              headers=headers, timeout=float(timeout),
+                              proxy=proxy, unwrap=True)
+        return data.get("items") or []
+    except RaccoonError:
+        # v1 对部分 OAuth 票恒 403（magpie#1833 42/42），12-27 又有 v1/v2 同时 403 样本；
+        # 只在 v1 失败时回落 v2 分页，不动 POINTS_BASE（fetch_balance 仍走 v1）。
+        return _fetch_income_bills_v2(acct, cfg, headers=headers, timeout=timeout)
 
 
 def fetch_recent_bills(acct, cfg=None, limit=100, timeout=15.0):
@@ -229,6 +270,64 @@ def checkin_account(acct, cfg=None, timeout=15.0):
         lock.release()
 
 
+def _setting_claim_fields(data):
+    """从 setting_info 的 data 提取 daily_point_claim 字段（纯函数）。"""
+    import raccoon_client as _rc
+    data = data if isinstance(data, dict) else {}
+    claim = data.get("daily_point_claim") if isinstance(data.get("daily_point_claim"), dict) else {}
+    return {
+        "enabled": claim.get("enabled") is True,
+        "status": str(claim.get("status") or "").strip().lower(),
+        "points": _rc._as_float(claim.get("points")) or 0.0,
+        "business_date_timestamp": claim.get("business_date_timestamp"),
+        "business_date": str(claim.get("business_date") or "").strip(),
+    }
+
+
+def _claim_business_day(claim):
+    """daily_point_claim 的业务日（北京时间 YYYY-MM-DD）；无法判定返回空串。
+
+    business_date_timestamp 是北京业务日零点的毫秒时间戳（兼容秒级输入）。
+    """
+    if not isinstance(claim, dict):
+        return ""
+    ts = claim.get("business_date_timestamp")
+    if ts is not None and not isinstance(ts, bool):
+        try:
+            num = float(ts)
+        except (TypeError, ValueError):
+            num = 0.0
+        if num > 0:
+            if num > 1e12:
+                num /= 1000.0
+            try:
+                return datetime.datetime.fromtimestamp(num, _BEIJING_TZ).strftime("%Y-%m-%d")
+            except (OverflowError, OSError, ValueError):
+                pass
+    raw = str(claim.get("business_date") or "").strip()
+    if len(raw) >= 10:
+        return raw[:10]
+    return ""
+
+
+def fetch_daily_claim_state(acct, cfg=None, timeout=15.0):
+    """只读 GET setting_info 的 daily_point_claim；失败或缺字段返回 None（不抛）。"""
+    import raccoon_client as _rc
+    cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
+    try:
+        data = _rc._json_http("GET", _rc.ORIGIN + EP_SETTING_INFO,
+                              headers=_rc._auth_headers(acct, cfg),
+                              timeout=float(timeout),
+                              proxy=getattr(acct, "proxy", ""), unwrap=True)
+    except RaccoonError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("daily_point_claim"), dict):
+        return None
+    out = _setting_claim_fields(data)
+    out["business_day"] = _claim_business_day(out)
+    return out
+
+
 def probe_daily_claim(acct, cfg=None, timeout=15.0):
     """探测今日是否有待领的每日积分。
 
@@ -252,10 +351,15 @@ def probe_daily_claim(acct, cfg=None, timeout=15.0):
     if not isinstance(data, dict):
         return {"claimable": False, "points": 0.0, "business_date": ""}
     points = _rc._as_float(data.get("points")) or 0.0
+    business_date = str(data.get("business_date") or "").strip()
+    if business_date and len(business_date) >= 10 and business_date[:10] != _beijing_today():
+        # prepare 在业务日尚未切换时会发昨日槽位：不能报「待人工领取」。
+        return {"claimable": False, "points": 0.0, "business_date": business_date,
+                "not_yet": True}
     return {
         "claimable": bool(str(data.get("claim_token") or "").strip()),
         "points": points,
-        "business_date": str(data.get("business_date") or ""),
+        "business_date": business_date,
     }
 
 
@@ -264,28 +368,70 @@ def _checkin_account(acct, cfg=None, timeout=15.0):
     cfg = cfg or getattr(acct.pool, "config", DEFAULTS)
     bal = _rc.fetch_balance(acct, cfg, timeout=timeout)
     credits = bal["remain"]
+    today = _beijing_today()
     try:
         income_items = _rc.fetch_income_bills(acct, cfg, timeout=timeout)
         today_ok, ever_ok = _check_daily_grant(income_items)
         bill_err = None
     except RaccoonError as exc:
+        # ① 不再拿 bal["daily"] > 0 兜底：daily_points 是近 7 天未用完的每日池余量，
+        # 账单接口报错时会把今天没领误判成已到账并写 checked_in 锁死全天。
         income_items = []
-        today_ok = bal["daily"] > 0
-        ever_ok = today_ok
+        today_ok = False
+        ever_ok = False
         bill_err = exc
-    if today_ok:
+
+    def _mark_already(message):
         res = {"ok": True, "status": "already", "credits": credits,
-               "message": "今日每日积分已到账", "checked_at": _beijing_iso()}
+               "message": message, "checked_at": _beijing_iso()}
         acct.checkin = res
         with acct._lock:
-            acct.auth["checked_in"] = _beijing_today()
+            acct.auth["checked_in"] = today
             acct.auth = _rc.save_auth(acct.pool.accounts_dir, acct.auth)
         acct.pool.save_state()
         return res
 
+    if today_ok:
+        return _mark_already("今日每日积分已到账")
+
+    # ② setting_info.daily_point_claim 只读辅助确认：账单比 setting_info 晚 7–12 秒
+    # 入账；必须 enabled 且业务日为北京今日才采信 claimed（防跨日残留），
+    # 业务日明确非今日时判 pending（上游业务日尚未切换）。
+    claim_info = _rc.fetch_daily_claim_state(acct, cfg, timeout=timeout)
+    claim_day = str((claim_info or {}).get("business_day") or "")
+    claim_status = str((claim_info or {}).get("status") or "")
+    if claim_info and claim_info.get("enabled"):
+        if claim_day and claim_day != today:
+            res = {"ok": False, "status": "pending", "credits": credits,
+                   "message": "上游每日积分业务日尚未切换（当前业务日 %s），稍后再试" % claim_day,
+                   "checked_at": _beijing_iso()}
+            acct.checkin = res
+            acct.pool.save_state()
+            return res
+        if claim_status == "claimed" and claim_day == today:
+            return _mark_already("今日每日积分已到账（setting_info 确认）")
+        if claim_status == "claimable" and claim_day == today:
+            points = float(claim_info.get("points") or 0.0)
+            res = {"ok": False, "status": "manual", "credits": credits,
+                   "pending_points": points, "claim_url": _rc.CLAIM_PAGE,
+                   "message": "今日 %g 积分待人工领取（上游要求验证码）" % points,
+                   "checked_at": _beijing_iso()}
+            acct.checkin = res
+            # 不打 checked_in：manual 只代表「有领取槽」，不等于已处理。
+            acct.pool.save_state()
+            return res
+
     # 旧接口（desktop/mobile login points grant）自 2026-12-09 起恒返回
     # granted:false，不再重试它们；改为探测 v2 daily-claim 是否有待领额度。
     claim = probe_daily_claim(acct, cfg, timeout=timeout)
+    if claim.get("not_yet"):
+        res = {"ok": False, "status": "pending", "credits": credits,
+               "message": "上游每日积分业务日尚未切换（%s），稍后再试"
+                          % (claim.get("business_date") or "未知"),
+               "checked_at": _beijing_iso()}
+        acct.checkin = res
+        acct.pool.save_state()
+        return res
     if claim["claimable"]:
         # prepare 只代表「今天有领取槽」，不代表没领到：实测上游在 web 客户端
         # 无验证码放行时，到账记录会比 prepare 晚几秒落库（2026-12-12 00:10:32

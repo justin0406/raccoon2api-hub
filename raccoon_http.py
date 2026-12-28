@@ -912,10 +912,21 @@ def _classify_error(status, body_text):
         # 403/429 + 短时排队限流信号（200113/200103/limiter_request_error /
         # request exceed max time）：走普通限流退避，不能按登录失效惩罚账号
         return "soft_rate"
+    if status == 403 and not lower.strip():
+        # 空 body 403：火山 WAF 拦机房出口 IP（X-TT-System-Error: 3，Content-Length: 0；
+        # Agent2Providers#84 / codearts2api-panel#27 / plugins#2969），与登录态无关。
+        # 不能走 session_dead 强刷 token / 记认证失败。
+        return "edge_denied"
     if status in (401, 403):
         return "session_dead"
     if status == 429:
         return "plan_limit" if _quota_signal(lower) else "soft_rate"
+    if _quota_signal(lower) or status == 402:
+        # 余额不足业务码（1000007/14018）即便被 5xx 信封裹挟也是额度问题：
+        # 必须先于 502/504/5xx 判定，否则会被当网关错误重试罚号（08a）。
+        return "plan_limit"
+    if _limiter_signal(lower):
+        return "soft_rate"
     if status in (502, 504):
         return "gateway"
     if status in (408, 499):
@@ -926,10 +937,6 @@ def _classify_error(status, body_text):
         return "not_found"
     if _queue_unavailable(body_text):
         return "busy"
-    if _quota_signal(lower) or status == 402:
-        return "plan_limit"
-    if _limiter_signal(lower):
-        return "soft_rate"
     if status >= 400:
         return "client"
     return "none"
@@ -1026,9 +1033,14 @@ def _raise_classified(kind, status, message, code=None):
         raise RaccoonAuthError(message, status=status or 401, code=code)
     if kind == "model_denied":
         # 200114：账号级模型服务被拒。不按登录过期强刷 token / 重放；
-        # 停放 TTL 走 note_restriction 的 restrict_ttl_seconds 兜底（默认 4h + jitter）。
+        # 由 open_chat 按 model_denied_cooldown_seconds 写 cool_until 软冷却（默认 30m），
+        # 不再落 4h restricted_until 把同号 v1 非流式/控制面一起停掉。
         raise RaccoonRestricted(message or "当前请求无权访问模型服务 [200114]",
                                      status=status or 403, code="200114")
+    if kind == "edge_denied":
+        # 空 body 403（WAF 拦出口 IP）：短软冷却，不按登录失效处理。
+        raise RaccoonBusy(message or "上游边缘节点临时拦截（空响应 403），请稍后重试",
+                          status=429, code=code or "UPSTREAM_EDGE_DENIED")
     if kind == "restricted":
         risk_code = str(code or "")
         if risk_code not in RISK_CONTROL_COOLDOWNS:

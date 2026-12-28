@@ -104,6 +104,8 @@ def _finish_login(cfg, doc):
             doc["uid"] = uid
         if nick:
             doc["nickname"] = nick
+        if profile.get("phone"):
+            doc["phone"] = profile["phone"]
         if profile.get("created_at"):
             doc["register_at"] = profile["created_at"]
         if profile.get("device_state"):

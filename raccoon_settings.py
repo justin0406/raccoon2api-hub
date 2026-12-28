@@ -12,6 +12,7 @@
 仅依赖 Python 3.9+ 标准库。
 """
 
+import hashlib
 import json
 import os
 import random
@@ -386,8 +387,8 @@ def normalize_proxy_url(url):
         if not colon or not user or not password:
             raise ValueError("代理凭据必须写成 user:pass@host:port：%s" % url)
         host, port = _split_host_port(hostpart, url)
-        return "%s://%s:%s@%s:%s" % (scheme, urllib.parse.quote(user, safe=""),
-                                     urllib.parse.quote(password, safe=""), host, port)
+        return "%s://%s:%s@%s:%s" % (scheme, _quote_proxy_part(user),
+                                     _quote_proxy_part(password), host, port)
     if raw.startswith("["):
         # IPv6 字面量：[::1]:1080
         host, port = _split_host_port(raw, url)
@@ -397,12 +398,85 @@ def normalize_proxy_url(url):
         host, port, user, password = parts
         if not user or not password:
             raise ValueError("代理凭据必须写成 host:port:user:pass：%s" % url)
-        return "%s://%s:%s@%s:%s" % (scheme, urllib.parse.quote(user, safe=""),
-                                     urllib.parse.quote(password, safe=""), host, port)
+        return "%s://%s:%s@%s:%s" % (scheme, _quote_proxy_part(user),
+                                     _quote_proxy_part(password), host, port)
     if len(parts) == 2:
         host, port = _split_host_port(raw, url)
         return "%s://%s:%s" % (scheme, host, port)
     raise ValueError("无法解析代理地址 %s：请改用 user:pass@host:port 形态" % url)
+
+
+PROXY_TEMPLATE_PLACEHOLDERS = ("{uid}", "{session}")
+
+
+def sticky_session_token(seed):
+    """Deterministic 12-char lowercase hex token for sticky proxy sessions.
+
+    Matches upstream workbuddy2api-hub (sha256("wb-sticky:" + seed)[:12]):
+    lowercase hex avoids delimiter collisions on residential proxy pools and
+    never puts the raw account uid into a third-party proxy username.
+    """
+    raw = str(seed or "").strip() or "probe"
+    return hashlib.sha256(("wb-sticky:" + raw).encode("utf-8")).hexdigest()[:12]
+
+
+def _split_proxy_userinfo(url):
+    """Split proxy URL into scheme://, userinfo, and the '@host...' suffix."""
+    text = str(url or "").strip()
+    scheme_end = text.find("://")
+    if scheme_end < 0:
+        return None
+    rest = text[scheme_end + 3:]
+    slash = rest.find("/")
+    authority = rest[:slash] if slash >= 0 else rest
+    at = authority.rfind("@")
+    if at < 0:
+        return None
+    return text[:scheme_end + 3], authority[:at], rest[at:]
+
+
+def is_proxy_template(url):
+    """Whether a proxy URL carries {uid} or {session} inside its userinfo."""
+    parts = _split_proxy_userinfo(url)
+    if not parts:
+        return False
+    userinfo = parts[1]
+    return (any(ph in userinfo for ph in PROXY_TEMPLATE_PLACEHOLDERS)
+            or bool(re.search(r"%7(b|B)(uid|session)%7(d|D)", userinfo)))
+
+
+def resolve_proxy_url(url, uid="", session_seed=""):
+    """Expand {uid}/{session} inside proxy userinfo; static URLs unchanged.
+
+    Placeholders are expanded ONLY before '@' so a template can never mutate
+    scheme, host, or port. Both literal "{uid}" and percent-encoded "%7Buid%7D"
+    forms are accepted (older slots saved before placeholder preservation).
+    """
+    raw = str(url or "").strip()
+    parts = _split_proxy_userinfo(raw)
+    if not parts:
+        return raw
+    prefix, userinfo, suffix = parts
+    if not is_proxy_template(raw):
+        return raw
+    seed = str(uid or "").strip() or str(session_seed or "").strip() or "probe"
+    token = sticky_session_token(seed)
+    resolved_user = userinfo
+    for ph in PROXY_TEMPLATE_PLACEHOLDERS:
+        resolved_user = resolved_user.replace(ph, token)
+    for name in ("uid", "session"):
+        resolved_user = re.sub(
+            r"%%7(b|B)%s%%7(d|D)" % name, token, resolved_user)
+    return prefix + resolved_user + suffix
+
+
+def _quote_proxy_part(part):
+    """url-quote a proxy user/password while keeping {uid}/{session} readable."""
+    quoted = urllib.parse.quote(part, safe="")
+    for name in ("uid", "session"):
+        enc = urllib.parse.quote("{%s}" % name, safe="")
+        quoted = quoted.replace(enc, "{%s}" % name)
+    return quoted
 
 
 PROXY_MASK = "***"

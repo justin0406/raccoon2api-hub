@@ -110,8 +110,8 @@
       "expect": {
         "outcome": "claimed",
         "ok": true,
-        "credit": 180,
-        "message": "今日积分 +180"
+        "credit": 0,
+        "message": "领取成功（金额未经账单确认）"
       }
     },
     "claim_ok_default_300": {
@@ -126,10 +126,8 @@
       "bills_after": {},
       "fallback_points": 0,
       "expect": {
-        "outcome": "claimed",
-        "ok": true,
-        "credit": 300,
-        "message": "今日积分 +300"
+        "outcome": "processing",
+        "message": "领取响应未确认（code=0 但金额/状态缺失），请稍后回读"
       }
     },
     "already_claimed": {
@@ -152,8 +150,8 @@
         "outcome": "done",
         "ok": true,
         "already": true,
-        "credit": 350,
-        "message": "今日已领取"
+        "credit": 0,
+        "message": "今日已领取（金额未经账单确认）"
       }
     },
     "processing_then_bills": {
@@ -242,8 +240,8 @@
       "expect": {
         "outcome": "claimed",
         "ok": true,
-        "credit": 300,
-        "message": "setting_info 显示已领取"
+        "credit": 0,
+        "message": "setting_info 显示已领取（金额未经账单确认）"
       }
     },
     "captcha_only": {
@@ -284,8 +282,8 @@
       },
       "fallback_points": 300,
       "expect": {
-        "outcome": "failed",
-        "message": "领取未确认：系统繁忙"
+        "outcome": "retryable",
+        "message": "领取暂未成功（1000206，可稍后重试）：系统繁忙"
       }
     },
     "failed_no_response": {
@@ -301,6 +299,95 @@
       "expect": {
         "outcome": "failed",
         "message": "领取未确认：无响应"
+      }
+    },
+    "token_expired_1000203": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000203,
+          "message": "token expired"
+        }
+      ],
+      "after": {
+        "status": "claimable",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "token_expired",
+        "message": "领取票据已过期（1000203），请重新发起领取"
+      }
+    },
+    "retryable_1000202": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000202,
+          "message": "验证码服务不可用"
+        }
+      ],
+      "after": {
+        "status": "claimable",
+        "points": 300
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "retryable",
+        "message": "领取暂未成功（1000202，可稍后重试）：验证码服务不可用"
+      }
+    },
+    "stale_setting_claimed_not_counted": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 1000201,
+          "message": "验证码验证失败"
+        }
+      ],
+      "after": {
+        "status": "claimed",
+        "enabled": true,
+        "points": 300,
+        "business_date_timestamp": 1797868800000
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "captcha",
+        "message": "滑块验证未通过 (1000201)"
+      }
+    },
+    "setting_after_claimed_stale_not_counted": {
+      "claims": [
+        {
+          "kind": "claim",
+          "code": 0,
+          "message": "ok",
+          "data": {}
+        }
+      ],
+      "after": {
+        "status": "claimed",
+        "enabled": true,
+        "points": 300,
+        "business_date_timestamp": 1797868800000
+      },
+      "bills_after": {
+        "grant_points_today": 0
+      },
+      "fallback_points": 300,
+      "expect": {
+        "outcome": "processing",
+        "message": "领取响应未确认（code=0 但金额/状态缺失），请稍后回读"
       }
     }
   }

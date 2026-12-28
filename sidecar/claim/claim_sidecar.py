@@ -44,6 +44,8 @@ DEFAULT_UA = (
 )
 ACCOUNT_SKIP_FILES = {"state.json", "provider-catalog.json"}
 INCOME_BILLS_PATH = "/api/web/points/v1/bills?paging.limit=100&type=income"
+#: v1 对部分 OAuth 票恒 403（magpie#1833）；v1 非 200 时读 v2（type=income）。
+INCOME_BILLS_V2_PATH = "/api/web/points/v2/bills?paging.limit=100&type=income"
 
 ACCOUNTS_DIR = os.environ.get("CLAIM_ACCOUNTS_DIR", "/data/raccoon")
 STATE_DIR = os.environ.get("CLAIM_STATE_DIR", "/state")
@@ -193,7 +195,32 @@ def _setting_claim_fields(res):
         "status": str(claim.get("status") or ""),
         "points": claim.get("points"),
         "available_points": data.get("available_points"),
+        "business_date_timestamp": claim.get("business_date_timestamp"),
+        "business_date": str(claim.get("business_date") or ""),
     }
+
+
+def _claim_business_day(claim):
+    """daily_point_claim 业务日（北京时间 YYYY-MM-DD）；无法判定返回 ""。"""
+    if not isinstance(claim, dict):
+        return ""
+    ts = claim.get("business_date_timestamp")
+    if ts is not None and not isinstance(ts, bool):
+        try:
+            num = float(ts)
+        except (TypeError, ValueError):
+            num = 0.0
+        if num > 0:
+            if num > 1e12:
+                num /= 1000.0
+            try:
+                return datetime.datetime.fromtimestamp(num, BEIJING).strftime("%Y-%m-%d")
+            except (OverflowError, OSError, ValueError):
+                pass
+    raw = str(claim.get("business_date") or "").strip()
+    if len(raw) >= 10:
+        return raw[:10]
+    return ""
 
 
 def _bills_grant_points_today(res, today):
@@ -213,28 +240,40 @@ def probe_from_responses(setting_res, bills_res, today):
            "bill_points_today": 0, "http": 0, "error": None}
     out.update(_setting_claim_fields(setting_res))
     out["bill_points_today"] = _bills_grant_points_today(bills_res, today)
+    out["today"] = str(today or "")
     return out
 
 
-def classify_probe(pre):
+def classify_probe(pre, today=None):
     """按探测结果判定账号当日处置：done / inactive / claimable。
 
-    判定顺序与 run_batch 一致：账单已入账或 setting_info 已 claimed 才算 done；
-    未启用或状态不是 claimable 算 inactive；其余 claimable 进入领取流程。
+    账单到账（>0）是金额主证据；setting_info 的 claimed 必须 enabled 且业务日为
+    北京今日才采信（防昨日残留把今天误判已领）；账单为 0 时 credit 记 0，
+    不再拿待领面额 points 充当已入账金额。
     """
     pre = pre if isinstance(pre, dict) else {}
-    if pre.get("bill_points_today", 0) > 0 or pre.get("status") == "claimed":
-        credit = pre.get("bill_points_today") or pre.get("points") or 0
-        return "done", credit, "今日已领取（账单或 setting_info）"
+    day = str(today or pre.get("today") or beijing_today())
+    bill = pre.get("bill_points_today", 0) or 0
+    if bill > 0:
+        return "done", bill, "今日已领取（账单）"
+    claim_day = _claim_business_day(pre)
+    if claim_day and claim_day != day:
+        return "inactive", 0, "not claimable (business_date=%s)" % claim_day
+    if pre.get("enabled") is True and pre.get("status") == "claimed" and claim_day == day:
+        return "done", 0, "今日已领取（setting_info 业务日为今日；账单未确认金额）"
     if not pre.get("enabled") or pre.get("status") != "claimable":
         return "inactive", 0, "not claimable (%s)" % (pre.get("status") or "unknown")
     return "claimable", 0, ""
 
 
 def probe_account(doc, today):
-    """Read-only probe: setting_info + today's income bills."""
+    """Read-only probe: setting_info + today's income bills（v1 非 200 时回退 v2）。"""
     setting_res = _api_get(doc, "/api/web/office/v3/setting_info")
     bills_res = _api_get(doc, INCOME_BILLS_PATH)
+    if not (isinstance(bills_res, dict) and bills_res.get("http") == 200):
+        alt = _api_get(doc, INCOME_BILLS_V2_PATH)
+        if isinstance(alt, dict) and alt.get("http") == 200:
+            bills_res = alt
     return probe_from_responses(setting_res, bills_res, today)
 
 
@@ -671,8 +710,8 @@ class Sidecar:
                 pre = self.prober(doc, day)
                 rec["before"] = {k: pre.get(k) for k in
                                  ("http", "status", "enabled", "points", "available_points",
-                                  "bill_points_today", "error")}
-                verdict, credit, verdict_msg = classify_probe(pre)
+                                  "bill_points_today", "error", "business_date_timestamp")}
+                verdict, credit, verdict_msg = classify_probe(pre, today=day)
                 if verdict == "done":
                     rec.update(outcome="done", ok=True, credit=credit,
                                message=verdict_msg)

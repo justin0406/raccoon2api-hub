@@ -468,6 +468,26 @@ class SidecarPureTest(unittest.TestCase):
         self.assertEqual(cs._grant_total(items, today), 400)
         self.assertEqual(cs._grant_total(None, today), 0)
 
+    def test_classify_probe_requires_today_for_setting_claimed(self):
+        today = "2026-12-23"
+        ms_today = int(datetime.datetime(2026, 12, 23, tzinfo=cs.BEIJING).timestamp() * 1000)
+        ms_yday = ms_today - 86400 * 1000
+        stale = {"enabled": True, "status": "claimed", "points": 300,
+                 "bill_points_today": 0, "business_date_timestamp": ms_yday}
+        self.assertEqual(cs.classify_probe(stale, today=today)[0], "inactive")
+        fresh = {"enabled": True, "status": "claimed", "points": 300,
+                 "bill_points_today": 0, "business_date_timestamp": ms_today}
+        verdict, credit, msg = cs.classify_probe(fresh, today=today)
+        self.assertEqual((verdict, credit), ("done", 0))
+        self.assertIn("账单未确认金额", msg)
+        bill = {"enabled": True, "status": "claimable", "points": 300,
+                "bill_points_today": 300}
+        self.assertEqual(cs.classify_probe(bill, today=today)[:2], ("done", 300))
+        # 缺 business_date_timestamp 的 claimed 不采信（防跨日残留）
+        no_date = {"enabled": True, "status": "claimed", "points": 300,
+                   "bill_points_today": 0}
+        self.assertEqual(cs.classify_probe(no_date, today=today)[0], "inactive")
+
     def test_prune_state_drops_old_days_and_debug_files(self):
         state = {"days": {"2026-11-01": {"u": {}}, "2026-12-23": {"u": {}}},
                  "schedule_done": {"2026-11-01 08:05": "x", "2026-12-23 08:05": "y"},

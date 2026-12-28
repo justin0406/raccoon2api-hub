@@ -89,5 +89,33 @@ class GrantTotalTests(unittest.TestCase):
         self.assertEqual(total, 300)
 
 
+class ClaimBusinessDayAndCookieTests(unittest.TestCase):
+    def test_claim_business_day_ms_and_seconds(self):
+        import datetime
+        tz = datetime.timezone(datetime.timedelta(hours=8))
+        ms = int(datetime.datetime(2026, 12, 23, tzinfo=tz).timestamp() * 1000)
+        self.assertEqual(slider._claim_business_day({"business_date_timestamp": ms}), "2026-12-23")
+        self.assertEqual(slider._claim_business_day({"business_date_timestamp": ms // 1000}), "2026-12-23")
+        self.assertEqual(slider._claim_business_day({"business_date": "2026-12-23T00:00:00+08:00"}), "2026-12-23")
+        self.assertEqual(slider._claim_business_day({}), "")
+
+    def test_build_context_cookies_personal_has_office_identity(self):
+        cookies = slider.build_context_cookies("tok")
+        by = {c["name"]: c["value"] for c in cookies}
+        self.assertEqual(by, {"xhx_token": "tok", "raccoon_token": "tok",
+                              "office_identity": "personal"})
+        self.assertTrue(all(c["domain"] == ".xiaohuanxiong.com" for c in cookies))
+
+    def test_build_context_cookies_org_keeps_raccoon_org(self):
+        by = {c["name"]: c["value"] for c in slider.build_context_cookies("tok", "acme")}
+        self.assertEqual(by.get("raccoon_org"), "acme")
+        self.assertNotIn("office_identity", by)
+
+    def test_needs_terms_page(self):
+        self.assertTrue(slider.needs_terms_page("https://xiaohuanxiong.com/agreement"))
+        self.assertTrue(slider.needs_terms_page("https://xiaohuanxiong.com/work/home", True))
+        self.assertFalse(slider.needs_terms_page("https://xiaohuanxiong.com/work/home", False))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

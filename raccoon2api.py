@@ -585,7 +585,7 @@ def aggregate_stream(stream, model, deadline=None):
 # ---------------------------------------------------------------------------
 
 #: 目录里常没有条目、但客户端内置默认档确实可调的模型。
-MODEL_EXTRA_ALLOWED = ("raccoon-chat-ml-5-5",)
+MODEL_EXTRA_ALLOWED = rc.MODEL_EXTRA_ALLOWED
 
 
 def resolve_model(name, cfg):
@@ -618,7 +618,13 @@ def resolve_model(name, cfg):
         ids = rc.catalog_id_set(cfg)
     except Exception:  # noqa: BLE001 - 目录取不到就不拦
         return target, ""
-    if not ids or target.lower() in ids:
+    low = target.lower()
+    if not ids or low in ids:
+        return target, ""
+    # 付费号目录模型带 `-p` 后缀、免费号不带：bare ↔ bare-p 互为别名，
+    # 这里按并集放行，真正发给上游前再由接单账号目录改写成它的拼写。
+    twin = low[:-2] if low.endswith("-p") else (low + "-p")
+    if twin in ids:
         return target, ""
     return target, ("未知模型 %s：上游会静默回落到默认模型并返回 200，因此直接拒绝。"
                     "可用模型：%s" % (raw, ", ".join(sorted(ids)[:60])))

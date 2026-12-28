@@ -309,18 +309,21 @@ class ChatTest(GatewayBase):
         self.assertAlmostEqual(acct.restricted_until - time.time(), 12 * 3600, delta=5)
 
     def test_200114_model_service_denied_parks_account(self):
-        """403/200114「无权访问模型服务」：账号级限制停放，不按登录过期强刷重放。"""
+        """403/200114「无权访问模型服务」：30m 软冷却（cool_until），不刷 token、不整号 restricted。"""
         self.state.chat_http_error = (403, {"code": 200114,
                                             "message": "当前请求无权访问模型服务"})
         status, _h, data = self.chat(stream=False)
         self.assertEqual(status, 429)
         self.assertEqual((data.get("error") or {}).get("code"), "200114")
         acct = self.pool().accounts[0]
-        self.assertTrue(acct.view()["restricted"])
+        view = acct.view()
+        self.assertFalse(view["restricted"])
+        self.assertTrue(view["cooling"])
         self.assertEqual(acct.auth_err_count, 0)
-        diff = acct.restricted_until - time.time()
-        self.assertGreaterEqual(diff, 4 * 3600 - 5)
-        self.assertLessEqual(diff, 4 * 3600 + 600 + 5)
+        self.assertEqual(acct.restricted_until, 0.0)
+        diff = acct.cool_until - time.time()
+        self.assertGreaterEqual(diff, 30 * 60 - 5)
+        self.assertLessEqual(diff, 30 * 60 + 5)
         self.assertEqual(len(self.chat_requests()), 1)
 
     def test_200114_stream_first_frame_parks_account(self):
@@ -329,8 +332,11 @@ class ChatTest(GatewayBase):
         status, _h, _raw = self.chat(stream=True)
         self.assertEqual(status, 429)
         acct = self.pool().accounts[0]
-        self.assertTrue(acct.view()["restricted"])
+        self.assertFalse(acct.view()["restricted"])
+        self.assertTrue(acct.view()["cooling"])
         self.assertEqual(acct.auth_err_count, 0)
+        self.assertEqual(acct.restricted_until, 0.0)
+        self.assertAlmostEqual(acct.cool_until - time.time(), 30 * 60, delta=5)
         self.assertEqual(len(self.chat_requests()), 1)
 
     def test_usage_recorded(self):
@@ -755,6 +761,68 @@ class CheckinClaimTest(GatewayBase):
         data = self._checkin()
         self.assertEqual(data["manual"], 0)
         self.assertNotEqual(data["results"][0]["status"], "manual")
+
+
+    def _bj_ms(self, day_shift=0):
+        import datetime
+        tz = datetime.timezone(datetime.timedelta(hours=8))
+        day = datetime.datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        day += datetime.timedelta(days=day_shift)
+        return int(day.timestamp() * 1000)
+
+    def test_setting_info_claimed_today_marks_already_without_prepare(self):
+        self.state.income_items = []
+        self.state.setting_info_data = {"available_points": 1234.5, "daily_point_claim": {
+            "enabled": True, "status": "claimed", "points": 300,
+            "business_date_timestamp": self._bj_ms(0)}}
+        data = self._checkin()
+        row = data["results"][0]
+        self.assertEqual(row["status"], "already")
+        self.assertTrue(row["ok"])
+        posts = [p for (m, p, *_r) in self.state.requests if m == "POST"]
+        self.assertNotIn("/api/web/points/v2/daily-claim/prepare", posts)
+        acct = self.pool().accounts[0]
+        self.assertEqual(acct.auth.get("checked_in"), rc._beijing_today())
+
+    def test_setting_info_claimable_today_manual_without_prepare(self):
+        self.state.income_items = []
+        self.state.setting_info_data = {"available_points": 1234.5, "daily_point_claim": {
+            "enabled": True, "status": "claimable", "points": 300,
+            "business_date_timestamp": self._bj_ms(0)}}
+        data = self._checkin()
+        row = data["results"][0]
+        self.assertEqual(row["status"], "manual")
+        self.assertEqual(row["pending_points"], 300.0)
+        posts = [p for (m, p, *_r) in self.state.requests if m == "POST"]
+        self.assertNotIn("/api/web/points/v2/daily-claim/prepare", posts)
+        acct = self.pool().accounts[0]
+        self.assertFalse(acct.checked_in_today())
+
+    def test_setting_info_claimed_yesterday_is_pending(self):
+        self.state.income_items = []
+        self.state.setting_info_data = {"daily_point_claim": {
+            "enabled": True, "status": "claimed", "points": 300,
+            "business_date_timestamp": self._bj_ms(-1)}}
+        data = self._checkin()
+        row = data["results"][0]
+        self.assertEqual(row["status"], "pending")
+        self.assertIn("业务日", row["message"])
+        self.assertEqual(data["manual"], 0)
+        posts = [p for (m, p, *_r) in self.state.requests if m == "POST"]
+        self.assertNotIn("/api/web/points/v2/daily-claim/prepare", posts)
+
+    def test_bills_v1_error_falls_back_to_v2_and_marks_already(self):
+        self.state.v1_bills_error = (403, {"code": 403, "message": "forbidden"})
+        self.state.v2_income_items = [{
+            "biz_type": "daily_grant", "points": 300,
+            "created_at": rc._beijing_today() + "T08:05:00+08:00"}]
+        data = self._checkin()
+        row = data["results"][0]
+        self.assertEqual(row["status"], "already")
+        paths = [p for (m, p, *_r) in self.state.requests if m == "GET"]
+        self.assertIn("/api/web/points/v1/bills?paging.limit=100&type=income", paths)
+        self.assertTrue(any("/api/web/points/v2/bills" in p and "type=income" in p
+                            for p in paths))
 
 
 class AdminTest(GatewayBase):
@@ -1855,3 +1923,48 @@ class HandlerBoundTest(GatewayBase):
                 srv.shutdown()
                 srv.server_close()
             gw.MAX_HANDLERS = saved
+
+
+class RoundHardeningGatewayTest(GatewayBase):
+    """2026-12-28 批次：chat 200901 原地 confirm 重放 / 空 403 WAF 短冷却 / -p 模型改写。"""
+
+    def test_chat_200901_confirms_iam_and_replays_same_token(self):
+        self.state.chat_iam_confirm_required = True
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["choices"][0]["message"]["content"], self.state.chat_text)
+        self.assertTrue(self.state.iam_confirmed)
+        self.assertEqual(len(self.chat_requests()), 2, "confirm 后应原地重放一次 chat")
+        paths = [p for (m, p, *_r) in self.state.requests]
+        self.assertIn("/api/web/auth/v1/iam/confirm", paths)
+        confirm_at = paths.index("/api/web/auth/v1/iam/confirm")
+        self.assertNotIn("/api/web/auth/v1/refresh", paths[confirm_at + 1:],
+                         "confirm 后的重放不得强刷 refresh")
+        acct = self.pool().accounts[0]
+        self.assertEqual(acct.auth_err_count, 0)
+        self.assertEqual(acct.cool_until, 0.0)
+        self.assertFalse(acct.view()["cooling"])
+
+    def test_empty_403_edge_denied_soft_cooldown_not_auth_penalty(self):
+        self.state.chat_edge_denied_once = True
+        status, _h, data = self.chat(stream=False)
+        self.assertEqual(status, 429)
+        msg = str((data.get("error") or {}).get("message") or "")
+        self.assertIn("X-TT-System-Error: 3", msg)
+        acct = self.pool().accounts[0]
+        view = acct.view()
+        self.assertTrue(view["cooling"])
+        self.assertFalse(view["restricted"])
+        self.assertEqual(acct.auth_err_count, 0)
+        self.assertEqual(acct.restricted_until, 0.0)
+        self.assertAlmostEqual(acct.cool_until - time.time(), 60.0, delta=5)
+        self.assertEqual(len(self.chat_requests()), 1)
+
+    def test_chat_rewrites_paid_suffix_for_account_catalog(self):
+        acct = self.pool().accounts[0]
+        acct.models = [{"id": "sn-x-p", "name": "X Paid"}]
+        acct.models_fetched_at = time.time()
+        self.pool().version += 1
+        status, _h, _data = self.chat(stream=False, model="sn-x")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.state.last_body.get("model"), "sn-x-p")
