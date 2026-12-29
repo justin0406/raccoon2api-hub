@@ -785,6 +785,35 @@ class SseFrameTest(unittest.TestCase):
         self.assertIs(raccoon_sse.frame_objects(chunk)[0], chunk.obj)
         self.assertEqual(frames[-1].kind, "done")
 
+    def test_raccoon_stream_drops_empty_tool_name_placeholder(self):
+        """niyou PR #276 / v2.9.4：参数分片里的空 function.name 不得覆盖已收到的工具名。"""
+        class _Raw(object):
+            def __init__(self):
+                self.lines = [
+                    b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1",'
+                    b'"function":{"name":"lookup","arguments":"{\\"q\\":"}}]},"finish_reason":null}]}\n\n',
+                    b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,'
+                    b'"function":{"name":"","arguments":"\\"x\\"}"}}]},"finish_reason":null}]}\n\n',
+                    b'data: {"choices":[{"delta":{"tool_calls":[]},"finish_reason":null}]}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+            def readline(self):
+                return self.lines.pop(0) if self.lines else b""
+            def close(self):
+                pass
+        class _Pool(object):
+            def release(self, acct):
+                pass
+            def note_success(self, acct, **kw):
+                pass
+        frames = list(rc.RaccoonStream(_Raw(), "m", object(), _Pool()))
+        deltas = [f.obj["choices"][0]["delta"] for f in frames
+                  if f.kind == "data" and f.obj.get("choices")]
+        self.assertEqual(deltas[0]["tool_calls"][0]["function"]["name"], "lookup")
+        self.assertEqual(deltas[1]["tool_calls"][0]["function"]["arguments"], '"x"}')
+        self.assertNotIn("name", deltas[1]["tool_calls"][0]["function"])
+        self.assertEqual(deltas[2], {})
+
     def test_suppress_and_drop_do_not_mutate_frame_and_keep_sse_terminator(self):
         import raccoon_sse
         obj = {"choices": [{"index": 0, "delta": {"reasoning_content": "想", "content": "你"},
@@ -2389,8 +2418,9 @@ class UpstreamSignalsAndHeadersTest(unittest.TestCase):
         acct = self._acct(access_token="access-old", refresh_token="rt-1")
         seen = {}
 
-        def fake_http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
+        def fake_http(method, url, headers=None, body=None, timeout=30.0, proxy="", **kw):
             seen["headers"] = dict(headers or {})
+            seen["kwargs"] = dict(kw)
             return 200, json.dumps({
                 "code": 0,
                 "data": {"access_token": "access-new", "refresh_token": "rt-2"},
@@ -2402,6 +2432,7 @@ class UpstreamSignalsAndHeadersTest(unittest.TestCase):
         self.assertEqual(new_rt, "rt-2")
         self.assertEqual(seen["headers"].get("Authorization"), "Bearer access-old")
         self.assertEqual(seen["headers"].get("x-client-version"), rc.DEFAULT_CLIENT_VERSION)
+        self.assertIs(seen["kwargs"].get("single_use"), True)
 
     def test_refresh_error_classification(self):
         from unittest import mock
@@ -2453,6 +2484,150 @@ class UpstreamSignalsAndHeadersTest(unittest.TestCase):
         h = rc._auth_headers(self._acct(client_device_id="dev-rac-001"), {})
         self.assertEqual(h.get("X-Client-Device-ID"), "dev-rac-001")
         self.assertNotIn("X-Client-Device-ID", rc._auth_headers(self._acct(), {}))
+
+
+class RefreshUncertaintyTest(unittest.TestCase):
+    """旋转 refresh_token 单次使用：结果未知落盘阻断重提（niyou PR #277 / #282 语义）。"""
+
+    def setUp(self):
+        self.tmp = H.new_data_dir("raccoon-refresh-uncertain-")
+
+    def tearDown(self):
+        rc.invalidate_pool()
+
+    def _fresh(self, exp_offset=-10, rt="rt-1"):
+        H.seed_account(self.tmp.name, exp_offset=exp_offset, refresh_token=rt)
+        rc.invalidate_pool()
+        pool = rc.pool_for(self.tmp.name, trigger_auto=False)
+        return pool, pool.accounts[0]
+
+    def _saved(self, acct):
+        for doc in rc.load_auths(self.tmp.name):
+            if doc.get("uid") == acct.uid:
+                return doc
+        return {}
+
+    def test_network_loss_marks_uncertain_and_blocks_replay(self):
+        from unittest import mock
+        import hashlib
+        pool, acct = self._fresh()
+        calls = []
+
+        def fake_http(*a, **k):
+            calls.append(k)
+            raise rc.RaccoonUnavailable("connection reset after send")
+
+        with mock.patch.object(rc, "_http", fake_http):
+            with self.assertRaises(rc.RaccoonAuthError) as ctx:
+                rc._ensure_token(acct, pool.config)
+            self.assertEqual(ctx.exception.code, "REFRESH_UNCERTAIN")
+            self.assertTrue(rc.refresh_uncertain(acct))
+            self.assertIs(calls[0].get("single_use"), True)
+            saved = self._saved(acct)
+            self.assertEqual(saved.get("refresh_uncertain_digest"),
+                             hashlib.sha256(b"rt-1").hexdigest())
+            # 同一枚旧 refresh_token 不得再次自动重提
+            with self.assertRaises(rc.RaccoonAuthError):
+                rc._ensure_token(acct, pool.config)
+            with self.assertRaises(rc.RaccoonAuthError):
+                rc._ensure_token(acct, pool.config, force=True)
+            self.assertEqual(len(calls), 1)
+            # 新凭据（不同 digest）自动解除保护
+            acct.update_tokens(H.fake.make_jwt(acct.uid), "rt-new", 0)
+            self.assertFalse(rc.refresh_uncertain(acct))
+            self.assertNotIn("refresh_uncertain_digest", self._saved(acct))
+
+    def test_not_sent_does_not_mark_uncertain(self):
+        from unittest import mock
+        pool, acct = self._fresh()
+        calls = []
+
+        def fake_http(*a, **k):
+            calls.append(1)
+            raise rc.UpstreamNotSent("connection refused")
+
+        with mock.patch.object(rc, "_http", fake_http):
+            for _ in range(2):
+                with self.assertRaises(rc.RaccoonUnavailable):
+                    rc._ensure_token(acct, pool.config)
+            self.assertFalse(rc.refresh_uncertain(acct))
+            self.assertNotIn("refresh_uncertain_digest", acct.auth)
+            self.assertEqual(len(calls), 2)
+
+    def test_uncertain_keeps_valid_access_token(self):
+        from unittest import mock
+        pool, acct = self._fresh(exp_offset=60)  # 6h skew 内、尚未过期
+        old_at = acct.access_token()
+        calls = []
+
+        def fake_http(*a, **k):
+            calls.append(1)
+            raise rc.RaccoonUnavailable("read timeout")
+
+        with mock.patch.object(rc, "_http", fake_http):
+            self.assertFalse(rc._ensure_token(acct, pool.config))
+            self.assertFalse(rc._ensure_token(acct, pool.config))
+            self.assertEqual(acct.access_token(), old_at)
+            self.assertTrue(rc.refresh_uncertain(acct))
+            self.assertEqual(len(calls), 1)
+            with self.assertRaises(rc.RaccoonAuthError) as ctx:
+                rc._ensure_token(acct, pool.config, force=True)
+            self.assertEqual(ctx.exception.code, "REFRESH_UNCERTAIN")
+            self.assertEqual(len(calls), 1)
+
+    def test_ambiguous_responses_mark_uncertain(self):
+        from unittest import mock
+        cases = [
+            (502, b'{"message":"bad gateway"}'),
+            (302, b""),
+            (200, b"not-json"),
+            (200, json.dumps({"code": 0, "data": {}}).encode("utf-8")),
+        ]
+        for status, raw in cases:
+            pool, acct = self._fresh(rt="rt-%s" % status)
+            calls = []
+
+            def fake_http(*a, **k):
+                calls.append(1)
+                return status, raw
+
+            with mock.patch.object(rc, "_http", fake_http):
+                with self.assertRaises(rc.RaccoonAuthError) as ctx:
+                    rc._ensure_token(acct, pool.config)
+                self.assertEqual(ctx.exception.code, "REFRESH_UNCERTAIN", (status, raw))
+                self.assertTrue(rc.refresh_uncertain(acct), (status, raw))
+                with self.assertRaises(rc.RaccoonAuthError):
+                    rc._ensure_token(acct, pool.config)
+                self.assertEqual(len(calls), 1, (status, raw))
+
+    def test_jwt_identity_mismatch_is_refused_and_marked(self):
+        from unittest import mock
+        pool, acct = self._fresh()
+        old_at = acct.access_token()
+        other = H.fake.make_jwt("99999")
+        raw = json.dumps({"code": 0, "data": {
+            "access_token": other, "refresh_token": "rt-2"}}).encode("utf-8")
+
+        with mock.patch.object(rc, "_http", lambda *a, **k: (200, raw)):
+            with self.assertRaises(rc.RaccoonAuthError) as ctx:
+                rc._ensure_token(acct, pool.config)
+        self.assertEqual(ctx.exception.code, "REFRESH_IDENTITY_MISMATCH")
+        self.assertEqual(acct.access_token(), old_at)
+        self.assertEqual(acct.refresh_token_value(), "rt-1")
+        self.assertTrue(rc.refresh_uncertain(acct))
+
+    def test_keepalive_classifies_uncertain_code(self):
+        import raccoon_admin as radmin
+        exc = rc.RaccoonAuthError("x", status=401, code="REFRESH_UNCERTAIN")
+        self.assertEqual(radmin._classify_keepalive_error(exc), ("uncertain", True))
+
+    def test_dead_session_phrases_are_classified(self):
+        for phrase in ("session is not active", "session inactive", "invalid session",
+                       "refresh token expired", "refresh token invalid",
+                       "session not found", "token is not active"):
+            self.assertTrue(rc._session_dead_signal(phrase), phrase)
+            body = json.dumps({"message": phrase})
+            self.assertEqual(rc._classify_error(400, body), "session_dead", phrase)
 
 
 # ---------------------------------------------------------------------------

@@ -1152,6 +1152,29 @@ class AdminTest(GatewayBase):
         self.assertEqual(status, 404)
 
 
+class RefreshUncertainGatewayTest(GatewayBase):
+    """续期 5xx：保留旧 access token 继续服务，且不再重提同一 refresh_token。"""
+
+    def _refresh_requests(self):
+        return [r for r in self.state.requests
+                if r[0] == "POST" and r[1].startswith("/api/web/auth/v1/refresh")]
+
+    def test_5xx_refresh_keeps_old_token_and_blocks_replay(self):
+        H.seed_account(self.data_dir, exp_offset=60,
+                       refresh_token="rac-refresh-seed")
+        rc.invalidate_pool()
+        self.state.refresh_error = (502, {"message": "bad gateway"})
+        for _ in range(2):
+            status, _h, data = self.chat(stream=False)
+            self.assertEqual(status, 200)
+            self.assertEqual(data["choices"][0]["message"]["content"],
+                             self.state.chat_text)
+        self.assertEqual(len(self._refresh_requests()), 1)
+        pool = self.pool()
+        self.assertTrue(rc.refresh_uncertain(pool.accounts[0]))
+        self.assertTrue(pool.accounts[0].view()["refresh_uncertain"])
+
+
 class DesktopImportGateTest(GatewayBase):
     seed = False
     desktop_only = True

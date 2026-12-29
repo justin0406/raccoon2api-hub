@@ -151,6 +151,83 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
 
+class _SingleUseHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        self.server.requests.append({
+            "path": self.path,
+            "connection": self.headers.get("Connection"),
+        })
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/second")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        raw = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class SingleUseRequestTest(unittest.TestCase):
+    """单次请求（旋转 refresh_token）：新建连接、不重试、不跟 3xx、不回池。"""
+
+    def setUp(self):
+        rh.upstream_pool_clear()
+        rh.reset_upstream_timing()
+        self.srv = _CountingHTTPServer(("127.0.0.1", 0), _SingleUseHandler)
+        self.srv.requests = []
+        threading.Thread(target=self.srv.serve_forever, daemon=True,
+                         kwargs={"poll_interval": 0.01}).start()
+        self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
+
+    def tearDown(self):
+        try:
+            self.srv.shutdown()
+            self.srv.server_close()
+        except Exception:
+            pass
+        rh.upstream_pool_clear()
+        rh.reset_upstream_timing()
+
+    def test_single_use_fresh_connection_close_and_no_reuse(self):
+        for _ in range(2):
+            status, raw = rh._http("POST", self.base + "/refresh", body=b"{}",
+                                   timeout=5, single_use=True)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw.decode()), {"ok": True})
+        self.assertEqual(self.srv.accepts, 2)
+        self.assertEqual([r["connection"] for r in self.srv.requests],
+                         ["close", "close"])
+        self.assertEqual(rh.upstream_timing_snapshot()["pool"]["idle"], 0)
+
+    def test_single_use_does_not_follow_redirect(self):
+        status, _raw = rh._http("POST", self.base + "/redirect", body=b"{}",
+                                timeout=5, single_use=True)
+        self.assertEqual(status, 302)
+        self.assertEqual(len(self.srv.requests), 1)
+        self.assertEqual(self.srv.requests[0]["path"], "/redirect")
+
+    def test_connection_refused_is_upstream_not_sent(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        with self.assertRaises(rc.UpstreamNotSent):
+            rh._http("POST", "http://127.0.0.1:%d/refresh" % port, body=b"{}",
+                     timeout=2, single_use=True)
+
+
 class UpstreamPoolTest(unittest.TestCase):
     def setUp(self):
         self._servers = []

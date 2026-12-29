@@ -24,7 +24,7 @@ import raccoon_socks5
 from raccoon_errors import (
     CONTEXT_LIMIT_MESSAGE, RaccoonAuthError, RaccoonBadRequest, RaccoonBusy,
     RaccoonContextLimit, RaccoonNotFound, RaccoonRejected, RaccoonRestricted,
-    RaccoonServerError, RaccoonUnavailable, RaccoonUpstreamError,
+    RaccoonServerError, RaccoonUnavailable, RaccoonUpstreamError, UpstreamNotSent,
 )
 from raccoon_base import (
     ERROR_BODY_MAX, RISK_CONTROL_COOLDOWNS, USER_AGENT,
@@ -549,8 +549,14 @@ class _PooledResponse(object):
         return False
 
 
-def _open_upstream_pooled(method, url, headers, body, timeout, proxy, ctx):
-    """尝试池化打开；不支持/Redirect 返回 None 回退 urllib opener。"""
+def _open_upstream_pooled(method, url, headers, body, timeout, proxy, ctx,
+                          single_use=False):
+    """尝试池化打开；不支持/Redirect 返回 None 回退 urllib opener。
+
+    ``single_use=True``（旋转 refresh_token 这类只能发送一次的请求）：
+    强制新建连接、先显式 ``connect()``（失败 = 请求未发出，抛 UpstreamNotSent），
+    发送后不做任何重试、不跟随重定向、连接用完即弃（Connection: close）。
+    """
     try:
         parsed = urllib.parse.urlsplit(str(url or ""))
         scheme = (parsed.scheme or "").lower()
@@ -565,6 +571,32 @@ def _open_upstream_pooled(method, url, headers, body, timeout, proxy, ctx):
         if raccoon_socks5.parse_socks5_url(proxy) is None                 and _parse_http_proxy(proxy) is None:
             return None
     key = (proxy, scheme, parsed.hostname, port)
+    if single_use:
+        conn = _make_pooled_connection(scheme, parsed.hostname, port,
+                                       timeout, proxy)
+        if conn is None:
+            return None
+        try:
+            conn.connect()
+        except Exception as exc:
+            _close_quiet(conn)
+            raise UpstreamNotSent("续期连接未建立：%s" % exc) from exc
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            selector, req_headers = _pooled_request_parts(
+                conn, scheme, parsed, port, headers)
+            req_headers["Connection"] = "close"
+            conn.request(method, selector, body=body, headers=req_headers)
+            raw_resp = conn.getresponse()
+        except BaseException:
+            _close_quiet(conn)
+            raise
+        wrapper = _PooledResponse(raw_resp, conn, key, reusable=False)
+        if raw_resp.status >= 300:
+            return urllib.error.HTTPError(
+                url, raw_resp.status, raw_resp.reason, raw_resp.headers, wrapper)
+        return wrapper
     for attempt in range(2):
         conn = _pool_take(key)
         reused = conn is not None
@@ -707,21 +739,32 @@ class _TimedHTTPSHandler(urllib.request.HTTPSHandler):
                             check_hostname=self._check_hostname)
 
 
-def _build_timed_opener(proxy=""):
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """3xx 不跟随：不发第二次请求（刷新令牌请求单次使用）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_timed_opener(proxy="", no_redirect=False):
     proxy = str(proxy or "").strip()
+    extra = [_NoRedirectHandler()] if no_redirect else []
     if not proxy:
         return urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _TimedHTTPHandler(),
             _TimedHTTPSHandler(context=_SSL_CONTEXT),
+            *extra
         )
     info = raccoon_socks5.parse_socks5_url(proxy)
     if info is not None:
-        return raccoon_socks5.build_opener(proxy, context=_SSL_CONTEXT)
+        return raccoon_socks5.build_opener(proxy, extra_handlers=extra,
+                                           context=_SSL_CONTEXT)
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
         _TimedHTTPHandler(),
         _TimedHTTPSHandler(context=_SSL_CONTEXT),
+        *extra
     )
 
 
@@ -819,7 +862,13 @@ def _session_dead_signal(lower):
     # Johorion 0.2.26、soapwong 0.1.5、5115qwq 0.1.5、nircikt 0.4.22 实测）。
     for sig in ("unauthorized", "invalid token", "token expired", "token is expired",
                 "token_expired", "authorization_verify_error", "invalid_grant",
-                "200001", "200003", "200009", "登录态已失效", "凭证已失效", "请重新登录"):
+                "200001", "200003", "200009", "登录态已失效", "凭证已失效", "请重新登录",
+                "offline user session not found", "session expired",
+                "session is not active", "session inactive", "invalid session",
+                "session not found", "refresh token expired", "refresh token is expired",
+                "refresh token invalid", "invalid refresh token",
+                "refresh token not found", "token is not active", "token not active",
+                "refresh_token_expired"):
         if sig in lower:
             return True
     return False
@@ -1072,14 +1121,18 @@ def upstream_pool_enabled():
     return str(raw).strip().lower() not in ("0", "false", "no", "off", "")
 
 
-def _open_upstream(method, url, headers=None, body=None, timeout=30.0, proxy=""):
+def _open_upstream(method, url, headers=None, body=None, timeout=30.0, proxy="",
+                   single_use=False):
     """发一个上游请求并返回响应；统一记录 dns/connect/tls/ttfb 打点。
 
     连接池在池化路径可用时优先；禁用或代理类型不支持时回退到 urllib opener。
+    ``single_use=True``：不走连接池复用/重试、不跟随重定向、Connection: close。
     """
     proxy = str(proxy or "").strip()
     req_headers = dict(headers or {})
     req_headers.setdefault("User-Agent", USER_AGENT)
+    if single_use:
+        req_headers["Connection"] = "close"
     ctx = _timing_ctx_for_url(url)
     prev = getattr(_UPSTREAM_TIMING_LOCAL, "ctx", None)
     _UPSTREAM_TIMING_LOCAL.ctx = ctx
@@ -1088,7 +1141,8 @@ def _open_upstream(method, url, headers=None, body=None, timeout=30.0, proxy="")
         if upstream_pool_enabled():
             try:
                 opened = _open_upstream_pooled(
-                    method, url, req_headers, body, timeout, proxy, ctx)
+                    method, url, req_headers, body, timeout, proxy, ctx,
+                    single_use=single_use)
             except Exception:
                 _upstream_finish_timing(ctx, error=True)
                 raise
@@ -1100,7 +1154,9 @@ def _open_upstream(method, url, headers=None, body=None, timeout=30.0, proxy="")
                 return opened
         req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
         try:
-            resp = _opener(proxy).open(req, timeout=timeout)
+            opener = (_build_timed_opener(proxy, no_redirect=True)
+                      if single_use else _opener(proxy))
+            resp = opener.open(req, timeout=timeout)
         except urllib.error.HTTPError:
             _upstream_finish_timing(ctx, ttfb=time.perf_counter() - started, http_error=True)
             raise
@@ -1113,12 +1169,14 @@ def _open_upstream(method, url, headers=None, body=None, timeout=30.0, proxy="")
         _UPSTREAM_TIMING_LOCAL.ctx = prev
 
 
-def _http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
+def _http(method, url, headers=None, body=None, timeout=30.0, proxy="",
+          single_use=False):
     req_headers = dict(headers or {})
     req_headers.setdefault("User-Agent", USER_AGENT)
     try:
         resp = _open_upstream(method, url, headers=req_headers, body=body,
-                              timeout=timeout, proxy=proxy)
+                              timeout=timeout, proxy=proxy,
+                              single_use=single_use)
         try:
             with resp as r:
                 status = r.status

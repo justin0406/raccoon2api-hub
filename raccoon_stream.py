@@ -894,6 +894,17 @@ class RaccoonStream(object):
                 if isinstance(delta.get("reasoning_content"), str):
                     delta["reasoning_content"] = _THINK_TAG_RE.sub(
                         "", delta["reasoning_content"])
+                # 流式 tool_calls 增量里空占位的 function.name 会让客户端覆盖已收到的
+                # 工具名（niyou PR #276 / v2.9.4）；只删空 name 与空列表，其余原样保留。
+                _tool_calls = delta.get("tool_calls")
+                if isinstance(_tool_calls, list):
+                    if not _tool_calls:
+                        delta.pop("tool_calls", None)
+                    else:
+                        for _tc in _tool_calls:
+                            _fn = _tc.get("function") if isinstance(_tc, dict) else None
+                            if isinstance(_fn, dict) and _fn.get("name") == "":
+                                del _fn["name"]
                 out = {
                     "id": payload.get("id") or "chatcmpl-raccoon",
                     "object": "chat.completion.chunk",

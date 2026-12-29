@@ -52,7 +52,7 @@ import raccoon_socks5
 
 
 from raccoon_errors import (
-    RaccoonError, RaccoonUnavailable, RaccoonBusy, RaccoonAuthError,
+    RaccoonError, RaccoonUnavailable, UpstreamNotSent, RaccoonBusy, RaccoonAuthError,
     RaccoonBadRequest, RaccoonSlotFullError, RaccoonContextLimit,
     CONTEXT_LIMIT_MESSAGE, RaccoonNotFound,
     RaccoonConflict, RaccoonUpstreamError, RaccoonRestricted, RaccoonRejected,
@@ -121,8 +121,8 @@ from raccoon_pool import (
 
 from raccoon_auth import (
     _REFRESH_FLIGHTS, _REFRESH_FLIGHTS_LOCK, confirm_iam, _refresh_once,
-    _ensure_token, _is_iam_confirm_required, get_user_info, _device_name_of,
-    _already_bound_error, _bind_device, bind_device,
+    _ensure_token, _is_iam_confirm_required, refresh_uncertain, get_user_info,
+    _device_name_of, _already_bound_error, _bind_device, bind_device,
 )
 
 from raccoon_oauth import (
@@ -197,12 +197,12 @@ __all__ = [
     "RESTRICT_JITTER", "MODEL_DENIED_COOLDOWN", "EDGE_DENIED_COOLDOWN",
     "RISK_CONTROL_COOLDOWNS", "HOURLY_LIMIT_DEFAULT", "HOURLY_LIMIT_MAX", "IMAGE_LIMITER_RETRIES",
     "IMAGE_LIMITER_WAIT", "BODY_TIMEOUT", "ALERT_DEDUP", "DEFAULTS", "AUTO_CHECKIN_MAX_ATTEMPTS",
-    "AUTO_CHECKIN_RETRY_GAP", "RaccoonError", "RaccoonUnavailable", "RaccoonBusy", "RaccoonAuthError",
+    "AUTO_CHECKIN_RETRY_GAP", "RaccoonError", "RaccoonUnavailable", "UpstreamNotSent", "RaccoonBusy", "RaccoonAuthError",
     "RaccoonBadRequest", "RaccoonSlotFullError", "RaccoonContextLimit", "CONTEXT_LIMIT_MESSAGE", "RaccoonNotFound", "RaccoonConflict",
     "RaccoonUpstreamError", "RaccoonRestricted", "RaccoonRejected", "RaccoonServerError", "RaccoonTimeout",
     "load_config", "save_config", "configured", "configured_config", "masked_config",
     "accounts_path", "load_auths", "save_auth", "delete_auth", "RaccoonAccount",
-    "RaccoonPool", "pool_for", "invalidate_pool", "confirm_iam", "get_user_info",
+    "RaccoonPool", "pool_for", "invalidate_pool", "confirm_iam", "refresh_uncertain", "get_user_info",
     "bind_device", "parse_callback_code", "OAuthSession", "oauth_start", "oauth_poll",
     "oauth_callback", "oauth_callback_get", "import_credentials", "desktop_locations", "desktop_scan",
     "desktop_import", "fetch_models", "ensure_models", "model_for_account", "model_entries",

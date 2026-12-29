@@ -146,7 +146,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 全量（496 个用例）
+python3 tests/run_all.py        # 全量（508 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```
@@ -252,6 +252,8 @@ tests/                测试套件与假上游
 | `client_version` 必须是可打印 ASCII | niyou（`f7e9a7b`，v2.8.8+） | `save_config` 在 `enabled=true` 时校验 `client_version` 全为 32..126；非 ASCII（如全角点）拒绝落盘，避免发请求时 `UnicodeEncodeError`。存量写坏版本号仍允许 `{"enabled": false}` 自救关闭 |
 | 代理槽 `max_accounts` 账号上限 | niyou（`9a2544a`，PR #261 / v2.9.0） | 槽位新增 `max_accounts`（0=不限，上限 10000）；只统计绑定该槽且未停用的账号。`set_proxy_slot`（启用态改绑）、`enable` 超限抛 `RaccoonSlotFullError`（400）；`set_all(enabled=true)` 跳过满额槽并返回 `skipped_full`/提示。面板代理槽可编辑上限 |
 | Anthropic 面 `stop_reason` 纠正 | niyou（`b6318da`，v2.9.3，2026-12-28） | 上游 `finish_reason=stop` 却已产出工具调用时，`from_chat_response`（非流式）与 `translate_stream`（流式收尾）把 `stop_reason` 从 `end_turn` 改为 `tool_use`，避免 Claude Code 等按 `stop_reason` 判断是否执行工具的客户端漏执行；纯文本 `stop` 仍为 `end_turn` |
+| 流式 `tool_calls` 增量省略空 `function.name` | niyou（PR #276 / `0af4708`，v2.9.4，2026-12-29） | `RaccoonStream.__iter__` 在输出 delta 前删掉 `tool_calls[].function.name == ""` 的空占位与空 `tool_calls` 列表，保留有效工具名、下标、id 与参数分片，避免客户端用空 name 覆盖已收到的工具名；OpenAI 与 Anthropic 流式共用该迭代器 |
+| 旋转 `refresh_token` 单次使用 + 结果未知保护 | niyou（PR #277 / `0af4708`，v2.9.4；PR #282 身份一致性语义，open） | `_refresh_once` 改走 `_http(..., single_use=True)`：专用新建连接（不复用/不重试/不跟随 3xx/`Connection: close`），建连阶段失败抛 `UpstreamNotSent`（未发出，可重试不标记）；发出后超时/断连、5xx、3xx、非 JSON、缺 `access_token` 或身份不符时把 `sha256(refresh_token)` 写入账号文件 `refresh_uncertain_digest`，`_ensure_token` 对同一枚 RT 不再自动重提（旧 access token 未过期则继续用，过期/显式 force 才报 `REFRESH_UNCERTAIN`）；续期返回的 `uid` 字段或 JWT uid 与账号不符时拒绝落盘；`update_tokens` / 重新登录换新 RT 自动解除；`view()` 暴露 `refresh_uncertain`，keepalive 归类为 `uncertain`；`_session_dead_signal` 补齐 session/refresh token 失效措辞 |
 
 明确**没有**照搬的：
 

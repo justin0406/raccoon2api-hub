@@ -174,6 +174,10 @@ class RaccoonAccount(object):
             exp_ms = _parse_ts_millis(self.auth.get("expires_at"))
             if self.auth.get("session_capped") and exp_ms > int((time.time() + SESSION_CAP_RECOVER) * 1000):
                 self.auth["session_capped"] = False
+            # 续期成功即解除「结果未知」标记（新 RT 会改 digest，同 RT 成功也解除）
+            for _uncertain_key in ("refresh_uncertain_digest", "refresh_uncertain_at",
+                                   "refresh_uncertain_reason"):
+                self.auth.pop(_uncertain_key, None)
             self.auth["updated_at"] = int(time.time())
             self.auth = _rc.save_auth(self.pool.accounts_dir, self.auth)
             self.needs_relogin = False
@@ -391,6 +395,7 @@ class RaccoonAccount(object):
             "needs_relogin": bool(self.needs_relogin),
             "session_capped": bool(auth_copy.get("session_capped")),
             "can_refresh": self.can_refresh(),
+            "refresh_uncertain": bool(_rc.refresh_uncertain(self)),
             "is_iam": self.is_iam(),
             "device_bound": str(auth_copy.get("device_bound") or ""),
             "client_device_id": str(auth_copy.get("client_device_id") or ""),
@@ -639,6 +644,11 @@ class RaccoonPool(object):
                         merged[k] = v
                 if not new_rt and old_rt and not _is_iam_token(merged.get("access_token")):
                     merged["refresh_token"] = old_rt
+                elif new_rt and new_rt != old_rt:
+                    # 重新登录/导入换了新 refresh_token：旧 RT 的「续期结果未知」标记作废
+                    for _uncertain_key in ("refresh_uncertain_digest", "refresh_uncertain_at",
+                                           "refresh_uncertain_reason"):
+                        merged.pop(_uncertain_key, None)
                 if not merged.get("proxySlot") and existing.proxy_slot:
                     merged["proxySlot"] = existing.proxy_slot
                 merged["session_capped"] = False

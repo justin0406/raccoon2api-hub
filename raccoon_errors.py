@@ -20,6 +20,10 @@ class RaccoonUnavailable(RaccoonError):
     pass
 
 
+class UpstreamNotSent(RaccoonUnavailable):
+    """连接建立/握手阶段就失败，请求字节一个都还没发出（可安全重试）。"""
+
+
 class RaccoonBusy(RaccoonUnavailable):
     """池里还有健康账号，只是并发名额暂时被占满。"""
 

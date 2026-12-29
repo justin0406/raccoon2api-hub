@@ -15,12 +15,13 @@ import uuid
 from raccoon_base import (
     CLIENT_CHANNEL, CLIENT_NAME, DEFAULTS, EP_DEVICE_BIND, EP_IAM_CONFIRM, EP_REFRESH,
     EP_USER_INFO, REFRESH_SKEW, SESSION_CAP_WINDOW, _beijing_iso, _client_headers,
-    _jwt_expiry_ms, _mask_phone, _norm_version, _parse_ts_millis, _strip_bearer,
+    _jwt_expiry_ms, _jwt_user_id, _mask_phone, _norm_version, _parse_ts_millis,
+    _strip_bearer,
 )
 from raccoon_config import _pick_first_text
 from raccoon_errors import (
     RaccoonAuthError, RaccoonBadRequest, RaccoonError, RaccoonNotFound, RaccoonRestricted,
-    RaccoonServerError, RaccoonUpstreamError,
+    RaccoonServerError, RaccoonUnavailable, RaccoonUpstreamError, UpstreamNotSent,
 )
 from raccoon_http import (
     _classify_error, _error_text, _model_service_denied_signal, _raise_classified,
@@ -38,6 +39,44 @@ _IAM_CONFIRM_LOCK = threading.Lock()
 _IAM_CONFIRM_DONE = {}
 _IAM_CONFIRM_FLIGHTS = {}
 _IAM_CONFIRM_TTL = 300.0
+
+REFRESH_UNCERTAIN_MESSAGE = (
+    "小浣熊续期结果未知，已暂停自动重复提交同一 refresh_token，请重新登录或重新导入账号"
+)
+
+
+class _RefreshUncertain(RaccoonUnavailable):
+    """续期请求可能已被上游处理（旋转了 refresh_token）但结果未拿到。"""
+
+
+def _refresh_rt_digest(rt):
+    return hashlib.sha256(str(rt or "").encode("utf-8")).hexdigest()
+
+
+def refresh_uncertain(acct):
+    """当前 refresh_token 是否已被标记为「续期结果未知、禁止自动重提」。"""
+    rt = acct.refresh_token_value()
+    if not rt:
+        return False
+    with acct._lock:
+        stored = str(acct.auth.get("refresh_uncertain_digest") or "")
+    return bool(stored) and stored == _refresh_rt_digest(rt)
+
+
+def _mark_refresh_uncertain(acct, rt, reason=""):
+    digest = _refresh_rt_digest(rt)
+    with acct._lock:
+        acct.auth["refresh_uncertain_digest"] = digest
+        acct.auth["refresh_uncertain_at"] = int(time.time())
+        acct.auth["refresh_uncertain_reason"] = str(reason or "")[:200]
+        acct.last_error = REFRESH_UNCERTAIN_MESSAGE
+        folder = str(getattr(getattr(acct, "pool", None), "accounts_dir", "") or "")
+        if folder:
+            try:
+                import raccoon_client as _rc
+                acct.auth = _rc.save_auth(folder, acct.auth)
+            except Exception:
+                pass
 
 
 def _iam_token_key(tok):
@@ -108,12 +147,28 @@ def _refresh_once(acct, cfg, timeout=None):
     current_access = acct.access_token()
     if current_access:
         headers["Authorization"] = "Bearer " + current_access
-    status, raw = _rc._http(
-        "POST", _rc.AUTH_BASE + EP_REFRESH, headers=headers,
-        body=json.dumps({"refresh_token": rt}).encode("utf-8"),
-        timeout=timeout, proxy=proxy,
-    )
+    # 旋转 refresh_token 只能发一次：专用单次连接（不复用连接池、不重试、不跟 3xx），
+    # 结果不确定时落盘标记，阻止下次用同一枚旧 RT 重提交（niyou PR #277 语义）。
+    try:
+        status, raw = _rc._http(
+            "POST", _rc.AUTH_BASE + EP_REFRESH, headers=headers,
+            body=json.dumps({"refresh_token": rt}).encode("utf-8"),
+            timeout=timeout, proxy=proxy, single_use=True,
+        )
+    except UpstreamNotSent as exc:
+        # 建连/握手阶段失败：请求未发出，可安全重试（不标不确定）
+        raise RaccoonUnavailable("小浣熊续期请求未发出：%s" % exc)
+    except RaccoonUnavailable as exc:
+        # 已连接后超时/断连/回包丢失：上游可能已经旋转了 RT
+        _mark_refresh_uncertain(acct, rt, str(exc))
+        raise _RefreshUncertain(str(exc))
     text = raw.decode("utf-8", "replace")
+    if 300 <= status < 400:
+        _mark_refresh_uncertain(acct, rt, "HTTP %d 重定向" % status)
+        raise _RefreshUncertain("小浣熊续期返回 HTTP %d 重定向" % status)
+    if status >= 500:
+        _mark_refresh_uncertain(acct, rt, "HTTP %d" % status)
+        raise _RefreshUncertain("小浣熊续期返回 HTTP %d" % status)
     if _service_error_signal(text):
         raise RaccoonServerError(
             "小浣熊续期服务暂时不可用：%s" % _error_text(raw), status=502, retryable=True)
@@ -136,9 +191,11 @@ def _refresh_once(acct, cfg, timeout=None):
     try:
         envelope = json.loads(text)
     except Exception:
-        raise RaccoonServerError("小浣熊续期返回非 JSON：%s" % text[:160], status=502)
+        _mark_refresh_uncertain(acct, rt, "非 JSON 回包")
+        raise _RefreshUncertain("小浣熊续期返回非 JSON：%s" % text[:160])
     if not isinstance(envelope, dict):
-        raise RaccoonServerError("小浣熊续期返回无效对象", status=502)
+        _mark_refresh_uncertain(acct, rt, "回包不是对象")
+        raise _RefreshUncertain("小浣熊续期返回无效对象")
     code = envelope.get("code")
     if code not in (None, "", 0, "0"):
         code_str = str(code).strip()
@@ -158,11 +215,25 @@ def _refresh_once(acct, cfg, timeout=None):
     data = envelope.get("data") if isinstance(envelope.get("data"), dict) else envelope
     access = _strip_bearer(_pick_first_text(data, ("access_token", "accessToken", "token")))
     if not access:
-        raise RaccoonServerError("小浣熊续期响应缺少 access_token，旧凭证未覆盖", status=502)
+        _mark_refresh_uncertain(acct, rt, "响应缺少 access_token")
+        raise _RefreshUncertain("小浣熊续期响应缺少 access_token")
     new_rt = _strip_bearer(_pick_first_text(data, ("refresh_token", "refreshToken")))
     uid = _pick_first_text(data, ("user_id", "uid", "userId"))
-    if uid and acct.uid and not acct.uid.startswith("pu-") and uid != acct.uid and not uid.startswith("pu-"):
-        raise RaccoonServerError("小浣熊续期返回了不同账号 (%s != %s)" % (uid, acct.uid), status=502)
+    acct_uid = str(getattr(acct, "uid", "") or "")
+    if (uid and acct_uid and not acct_uid.startswith("pu-")
+            and uid != acct_uid and not uid.startswith("pu-")):
+        msg = "小浣熊续期返回了不同账号 (%s != %s)，已拒绝写入，请重新登录" % (uid, acct_uid)
+        _mark_refresh_uncertain(acct, rt, msg)
+        raise RaccoonAuthError(msg, status=401, code="REFRESH_IDENTITY_MISMATCH")
+    jwt_uid = _jwt_user_id(access)
+    if (jwt_uid and acct_uid and not acct_uid.startswith("pu-")
+            and not jwt_uid.startswith("pu-") and jwt_uid != acct_uid):
+        # PR #282 语义：刷新返回别身份的 access token 时拒绝落盘（否则后续请求
+        # 携不匹配的 uid 打上游，触发 401 吊销），旧 RT 可能已被消耗 → 标不确定。
+        msg = ("小浣熊续期返回了其他账号的凭证（%s != %s），已拒绝写入，请重新登录"
+               % (jwt_uid, acct_uid))
+        _mark_refresh_uncertain(acct, rt, msg)
+        raise RaccoonAuthError(msg, status=401, code="REFRESH_IDENTITY_MISMATCH")
     exp_ms = 0
     for key in ("expires_at", "expiresAt", "expire_time", "expireTime"):
         exp_ms = _parse_ts_millis(data.get(key))
@@ -201,6 +272,13 @@ def _ensure_token(acct, cfg=None, force=False, failed_token=None, timeout=None):
     skew = float(cfg.get("refresh_skew_seconds", REFRESH_SKEW))
     if not force and not acct.needs_refresh(skew):
         return False
+    if refresh_uncertain(acct):
+        # 同一枚 refresh_token 上次续期结果未知：不再自动重提。
+        # access_token 仍有效时继续用它跑到过期；已过期或显式要求续期才报需重登。
+        if force or acct.expired():
+            raise RaccoonAuthError(REFRESH_UNCERTAIN_MESSAGE, status=401,
+                                   code="REFRESH_UNCERTAIN")
+        return False
     rt = acct.refresh_token_value()
     flight_key = "%s|%s" % (acct.uid, rt)
     leader = False
@@ -215,9 +293,17 @@ def _ensure_token(acct, cfg=None, force=False, failed_token=None, timeout=None):
         flight["event"].wait(timeout=45.0 if timeout is None else min(45.0, float(timeout)))
         if flight["error"] is not None:
             raise flight["error"]
-        return True
+        return bool(flight.get("result"))
     try:
-        access, new_rt, exp_ms, uid = _refresh_once(acct, cfg, timeout=timeout)
+        try:
+            access, new_rt, exp_ms, uid = _refresh_once(acct, cfg, timeout=timeout)
+        except _RefreshUncertain as exc:
+            if not force and acct.access_token() and not acct.expired():
+                # 旧 access token 未过期：先继续用，等它过期或重新登录/导入
+                flight["result"] = False
+                return False
+            raise RaccoonAuthError(REFRESH_UNCERTAIN_MESSAGE, status=401,
+                                   code="REFRESH_UNCERTAIN") from exc
         now_ms = int(time.time() * 1000)
         if exp_ms and (exp_ms - now_ms) < int(SESSION_CAP_WINDOW * 1000):
             acct.update_tokens(access, new_rt, exp_ms)

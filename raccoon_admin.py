@@ -258,6 +258,8 @@ def refresh_credits(config, uids=None, timeout=None):
 
 def _classify_keepalive_error(exc):
     if isinstance(exc, RaccoonAuthError):
+        if str(getattr(exc, "code", "") or "") == "REFRESH_UNCERTAIN":
+            return "uncertain", True
         return "auth_rejected", False
     status = getattr(exc, "status", None)
     if isinstance(exc, RaccoonUnavailable) or status is None or status >= 500:
