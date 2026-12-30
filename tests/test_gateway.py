@@ -2016,3 +2016,179 @@ class RoundHardeningGatewayTest(GatewayBase):
         status, _h, _data = self.chat(stream=False, model="sn-x")
         self.assertEqual(status, 200)
         self.assertEqual(self.state.last_body.get("model"), "sn-x-p")
+
+
+class CyclicToolRefGatewayTest(GatewayBase):
+    """循环 $ref 工具 schema：同号原地重放一次、成功后同模型预截断。"""
+
+    _PART_REF = "#/$defs/GmailMessagePartRequest"
+
+    def setUp(self):
+        super().setUp()
+        import raccoon_msg_norm as rmn
+        rmn._clear_cyclic_ref_models()
+
+    def tearDown(self):
+        import raccoon_msg_norm as rmn
+        rmn._clear_cyclic_ref_models()
+        super().tearDown()
+
+    def _draft_schema(self):
+        part = self._PART_REF
+        return {
+            "type": "object",
+            "required": ["draft_id"],
+            "properties": {
+                "draft_id": {"type": "string"},
+                "payload": {"anyOf": [{"$ref": part}, {"type": "null"}]},
+            },
+            "$defs": {
+                "GmailMessagePartRequest": {
+                    "type": "object",
+                    "required": ["mime_type"],
+                    "properties": {
+                        "mime_type": {"type": "string"},
+                        "parts": {"anyOf": [
+                            {"type": "array", "items": {"$ref": part}},
+                            {"type": "null"},
+                        ]},
+                    },
+                },
+            },
+        }
+
+    def _tools(self):
+        return [
+            {"type": "function", "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"$ref": "#/$defs/Path"}},
+                    "$defs": {"Path": {"type": "string"}},
+                },
+            }},
+            {"type": "function", "function": {
+                "name": "update_draft",
+                "parameters": self._draft_schema(),
+            }},
+        ]
+
+    def _anthropic_tools(self):
+        return [
+            {"name": "update_draft", "description": "d",
+             "input_schema": self._draft_schema()},
+            {"name": "read_file", "description": "r", "input_schema": {
+                "type": "object", "properties": {"path": {"type": "string"}}}},
+        ]
+
+    def _anthropic_body(self, stream=False, **over):
+        payload = {"model": "raccoon-8c4485", "max_tokens": 128,
+                   "messages": [{"role": "user", "content": "你好"}],
+                   "tools": self._anthropic_tools(), "stream": stream}
+        payload.update(over)
+        return payload
+
+    def test_nonstream_cyclic_ref_retried_on_same_account_with_same_params(self):
+        self.state.chat_reject_cyclic_tools = True
+        status, _h, data = self.chat(
+            stream=False, tools=self._tools(), max_tokens=3000,
+            raccoon_thinking_level="level_3")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["choices"][0]["message"]["content"], self.state.chat_text)
+        self.assertEqual(len(self.chat_requests()), 2)
+        b0, b1 = self.state.chat_bodies
+        self.assertIn("$ref", json.dumps(b0["tools"]))
+        self.assertNotIn("$ref", json.dumps(b1["tools"][1]["function"]["parameters"]))
+        self.assertEqual(b1["tools"][0], b0["tools"][0], "非循环工具不得被改写")
+        for key in ("model", "max_tokens", "raccoon_thinking_level", "stream"):
+            self.assertEqual(b0[key], b1[key], key)
+        self.assertFalse(b1["stream"])
+        self.assertTrue(all(r[1].startswith("/api/web/llm/v1/")
+                            for r in self.chat_requests()))
+        acct = self.pool().accounts[0]
+        view = acct.view()
+        self.assertEqual(acct.auth_err_count, 0)
+        self.assertEqual(acct.cool_until, 0.0)
+        self.assertFalse(view["cooling"])
+        self.assertFalse(view["restricted"])
+        self.assertFalse(acct.disabled)
+        rows = [r for r in gw.read_usage(20) if r.get("kind") == "chat"]
+        self.assertEqual(len(rows), 1, "内部重试只记最终一条 chat 用量")
+        self.assertEqual(rows[0]["status"], 200)
+
+    def test_precut_next_request_avoids_failed_roundtrip(self):
+        self.state.chat_reject_cyclic_tools = True
+        status, _h, _d = self.chat(stream=False, tools=self._tools())
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.chat_requests()), 2)
+        self.state.requests.clear()
+        self.state.chat_bodies.clear()
+        status, _h, data = self.chat(stream=False, tools=self._tools())
+        self.assertEqual(status, 200, data)
+        self.assertEqual(len(self.chat_requests()), 1, "同模型后续请求应直接预截断")
+        self.assertEqual(len(self.state.chat_bodies), 1)
+        params = self.state.chat_bodies[0]["tools"][1]["function"]["parameters"]
+        self.assertNotIn("$ref", json.dumps(params))
+
+    def test_stream_cyclic_ref_retries_before_first_byte(self):
+        self.state.chat_reject_cyclic_tools = True
+        status, _h, raw = H.call(
+            self.base, "POST", "/v1/chat/completions",
+            body=dict(CHAT, stream=True, tools=self._tools(),
+                      max_tokens=4096, raccoon_thinking_level="level_5"))
+        self.assertEqual(status, 200)
+        self.assertEqual(H.stream_text(H.sse_frames(raw)), self.state.chat_text)
+        self.assertEqual(len(self.chat_requests()), 2)
+        self.assertTrue(all(r[1].startswith("/api/web/llm/v2/")
+                            for r in self.chat_requests()))
+        b0, b1 = self.state.chat_bodies
+        self.assertIn("$ref", json.dumps(b0["tools"]))
+        self.assertNotIn("$ref", json.dumps(b1["tools"][1]["function"]["parameters"]))
+        for key in ("model", "max_tokens", "raccoon_thinking_level", "stream"):
+            self.assertEqual(b0[key], b1[key], key)
+        self.assertEqual(self.pool().accounts[0].auth_err_count, 0)
+
+    def test_anthropic_nonstream_cyclic_input_schema_recovers(self):
+        self.state.chat_reject_cyclic_tools = True
+        status, _h, data = H.call_json(
+            self.base, "POST", "/v1/messages", body=self._anthropic_body())
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["type"], "message")
+        self.assertEqual(len(self.chat_requests()), 2)
+        b0, b1 = self.state.chat_bodies
+        self.assertIn("$ref", json.dumps(b0["tools"]))
+        self.assertNotIn("$ref", json.dumps(b1["tools"]))
+        self.assertEqual(b0["max_tokens"], b1["max_tokens"])
+
+    def test_anthropic_stream_cyclic_input_schema_recovers(self):
+        self.state.chat_reject_cyclic_tools = True
+        status, _h, raw = H.call(
+            self.base, "POST", "/v1/messages",
+            body=self._anthropic_body(stream=True))
+        self.assertEqual(status, 200)
+        frames = [f for f in H.sse_frames(raw) if isinstance(f, dict)]
+        self.assertEqual(frames[-1].get("type"), "message_stop")
+        self.assertEqual(H.anthropic_text(frames), self.state.chat_text)
+        self.assertEqual(len(self.chat_requests()), 2)
+        b1 = self.state.chat_bodies[-1]
+        self.assertNotIn("$ref", json.dumps(b1["tools"]))
+
+    def test_cyclic_retry_is_bounded_to_one_attempt_on_persistent_400(self):
+        self.state.chat_force_cyclic_400 = True
+        status, _h, data = self.chat(stream=False, tools=self._tools())
+        self.assertEqual(status, 400, data)
+        self.assertIn("cyclic $ref", json.dumps(data, ensure_ascii=False))
+        self.assertEqual(len(self.chat_requests()), 2,
+                         "首次截断重放后仍 400：截断后无环可再截，必须立即停手")
+        acct = self.pool().accounts[0]
+        self.assertEqual(acct.auth_err_count, 0)
+        self.assertEqual(acct.cool_until, 0.0)
+
+    def test_non_cyclic_400_is_not_retried(self):
+        self.state.chat_http_error = (400, {"error": {
+            "message": "unsupported parameter foo", "type": "invalid_request_error"}})
+        status, _h, _data = self.chat(stream=False, tools=self._tools())
+        self.assertEqual(status, 400)
+        self.assertEqual(len(self.chat_requests()), 1)
+        import raccoon_msg_norm as rmn
+        self.assertFalse(rmn.cyclic_ref_model_known("raccoon-8c4485"))

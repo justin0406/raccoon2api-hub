@@ -4,6 +4,7 @@
 不联网、不起 HTTP 服务。
 """
 
+import copy
 import json
 import os
 import random
@@ -19,6 +20,7 @@ gw, rc, raccoon_settings = H.modules()
 import raccoon_anthropic as ra  # noqa: E402
 import raccoon_compact_guard as rcg  # noqa: E402
 import raccoon_loopguard  # noqa: E402
+import raccoon_msg_norm as rmn  # noqa: E402
 
 
 class BuildChatBodyTest(unittest.TestCase):
@@ -3795,3 +3797,207 @@ class PhoneAndConfigHardeningTest(unittest.TestCase):
         self.assertEqual(acct.restricted_until, 0.0)
         self.assertFalse(acct.view()["restricted"])
         self.assertTrue(acct.view()["cooling"])
+
+
+class CyclicRefToolSchemaTest(unittest.TestCase):
+    """官方 magpie raccoon 0.1.47：循环 $ref 工具 schema 截断（plugins#3066）。"""
+
+    _PART_REF = "#/$defs/GmailMessagePartRequest"
+
+    def _draft_schema(self):
+        part = self._PART_REF
+        return {
+            "type": "object",
+            "required": ["draft_id"],
+            "properties": {
+                "draft_id": {"type": "string"},
+                "payload": {"anyOf": [
+                    {"$ref": part, "description": "MIME 分部"},
+                    {"type": "null"},
+                ]},
+            },
+            "$defs": {
+                "GmailMessagePartRequest": {
+                    "type": "object",
+                    "required": ["mime_type"],
+                    "properties": {
+                        "mime_type": {"type": "string"},
+                        "parts": {"anyOf": [
+                            {"type": "array", "items": {"$ref": part}},
+                            {"type": "null"},
+                        ]},
+                    },
+                },
+            },
+        }
+
+    def _body(self, schema, name="update_draft"):
+        return {"model": "m", "tools": [
+            {"type": "function", "function": {"name": name, "parameters": schema}}]}
+
+    def test_self_cycle_cut_at_four_levels_and_other_tools_untouched(self):
+        draft = self._draft_schema()
+        plain = {"type": "function", "function": {
+            "name": "read_file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"$ref": "#/$defs/Path"}},
+                "$defs": {"Path": {"type": "string"}},
+            },
+        }}
+        body = {"model": "m", "tools": [copy.deepcopy(plain),
+                                        {"type": "function", "function": {
+                                            "name": "update_draft",
+                                            "parameters": copy.deepcopy(draft)}}]}
+        out = rmn.uncycle_cyclic_tools(body)
+        self.assertIsNotNone(out)
+        self.assertEqual(out["tools"][0], plain)
+        cut = out["tools"][1]["function"]["parameters"]
+        self.assertNotIn("$defs", cut)
+        self.assertNotIn("$ref", json.dumps(cut))
+        self.assertEqual(cut["required"], ["draft_id"])
+        self.assertEqual(cut["properties"]["draft_id"], {"type": "string"})
+        at = cut["properties"]["payload"]["anyOf"][0]
+        self.assertEqual(at.get("description"), "MIME 分部")
+        for _ in range(4):
+            self.assertEqual(at["properties"]["mime_type"], {"type": "string"})
+            at = at["properties"]["parts"]["anyOf"][0]["items"]
+        self.assertEqual(at, {"type": "object"})
+        self.assertIsNone(rmn.uncycle_cyclic_tools(out), "截断后再无环可截")
+
+    def test_mutual_cycle_with_escaped_and_encoded_pointers(self):
+        schema = {
+            "type": "object",
+            "properties": {"start": {"$ref": "#/$defs/a~1b"}},
+            "$defs": {
+                "a/b": {"type": "object", "properties": {
+                    "next": {"$ref": "#/$defs/b%20name"}}},
+                "b name": {"type": "object", "properties": {
+                    "back": {"$ref": "#/$defs/a~1b"},
+                    "leaf": {"$ref": "#/definitions/z~0"}}},
+            },
+            "definitions": {"z~": {"type": "string"}},
+        }
+        self.assertTrue(rmn._cyclic_refs(schema))
+        out = rmn.uncycle_cyclic_tools(self._body(schema, "t"))
+        self.assertIsNotNone(out)
+        params = out["tools"][0]["function"]["parameters"]
+        self.assertNotIn("$ref", json.dumps(params))
+        self.assertNotIn("$defs", params)
+        self.assertNotIn("definitions", params)
+
+    def test_non_cyclic_tools_return_none_and_keep_ref(self):
+        schema = {
+            "type": "object",
+            "properties": {"path": {"$ref": "#/$defs/Path"}},
+            "$defs": {"Path": {"type": "string"}},
+        }
+        body = self._body(copy.deepcopy(schema), "read_file")
+        self.assertIsNone(rmn.uncycle_cyclic_tools(body))
+        self.assertEqual(body["tools"][0]["function"]["parameters"], schema)
+        self.assertIsNone(rmn.uncycle_cyclic_tools({"model": "m"}))
+        self.assertIsNone(rmn.uncycle_cyclic_tools(
+            {"tools": ["bad", {"function": "x"}, {"function": {"name": "n"}}]}))
+        self.assertEqual(rmn._cyclic_refs("not a schema"), set())
+
+    def test_property_named_ref_with_schema_object_is_not_cyclic(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "$ref": {"type": "string"},
+                "nested": {"type": "object", "properties": {
+                    "$ref": {"type": "object", "properties": {
+                        "x": {"type": "string"}}}}},
+            },
+        }
+        self.assertEqual(rmn._cyclic_refs(schema), set())
+        self.assertIsNone(rmn.uncycle_cyclic_tools(self._body(schema, "t")))
+
+    def test_root_pointer_cycle_is_cut(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "self": {"$ref": "#"},
+                "name": {"type": "string"},
+            },
+        }
+        out = rmn.uncycle_cyclic_tools(self._body(schema, "t"))
+        self.assertIsNotNone(out)
+        params = out["tools"][0]["function"]["parameters"]
+        self.assertNotIn("$ref", json.dumps(params))
+        at = params["properties"]["self"]
+        for _ in range(4):
+            self.assertEqual(at["properties"]["name"], {"type": "string"})
+            at = at["properties"]["self"]
+        self.assertEqual(at, {"type": "object"})
+
+    def test_external_ref_is_not_cyclic(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "x": {"$ref": "https://example.com/x.json"},
+                "y": {"$ref": "#/$defs/Plain"},
+            },
+            "$defs": {"Plain": {"type": "integer"}},
+        }
+        self.assertEqual(rmn._cyclic_refs(schema), set())
+        self.assertIsNone(rmn.uncycle_cyclic_tools(self._body(schema, "t")))
+        # 无 #/ 前缀的碎片引用也不解引
+        self.assertIsNone(rmn._ref_target(schema, "#not-a-pointer"))
+
+    def test_node_budget_falls_back_to_shallower_expansion(self):
+        part_ref = "#/$defs/N"
+        node = {"type": "object", "properties": {
+            ("c%d" % i): {"$ref": part_ref} for i in range(4)}}
+        schema = {
+            "type": "object",
+            "properties": {"root": {"$ref": part_ref}},
+            "$defs": {"N": node},
+        }
+        old = rmn._DEEP_NODES
+        rmn._DEEP_NODES = 40
+        try:
+            out = rmn.uncycle_cyclic_tools(self._body(schema, "t"))
+        finally:
+            rmn._DEEP_NODES = old
+        self.assertIsNotNone(out)
+        params = out["tools"][0]["function"]["parameters"]
+        self.assertNotIn("$ref", json.dumps(params))
+        depth = 0
+        at = params.get("properties", {}).get("root", {})
+        while isinstance(at, dict) and isinstance(at.get("properties"), dict) \
+                and "c0" in at["properties"] and depth < 10:
+            depth += 1
+            at = at["properties"]["c0"]
+        self.assertLess(depth, 4, "超过 DEEP_NODES 应回退到更浅层截断")
+
+    def test_cyclic_error_pattern_and_bounded_model_cache(self):
+        self.assertTrue(rmn.is_cyclic_ref_error(
+            "tools[60].***.parameters contains cyclic $ref"))
+        self.assertTrue(rmn.is_cyclic_ref_error("CYCLIC $REF at tools[1]"))
+        self.assertFalse(rmn.is_cyclic_ref_error("invalid $ref in tools[0]"))
+        self.assertFalse(rmn.is_cyclic_ref_error(""))
+        rmn._clear_cyclic_ref_models()
+        try:
+            for i in range(rmn._CYCLELESS_MAX + 2):
+                rmn.remember_cyclic_ref_model("m%d" % i)
+            self.assertFalse(rmn.cyclic_ref_model_known("m0"))
+            self.assertFalse(rmn.cyclic_ref_model_known("m1"))
+            self.assertTrue(rmn.cyclic_ref_model_known("m2"))
+            rmn.remember_cyclic_ref_model("m2")  # 刷新 LRU
+            rmn.remember_cyclic_ref_model("m-new")
+            self.assertTrue(rmn.cyclic_ref_model_known("m2"))
+            self.assertFalse(rmn.cyclic_ref_model_known("m3"))
+            self.assertFalse(rmn.cyclic_ref_model_known(""))
+            rmn.remember_cyclic_ref_model("")
+            self.assertFalse(rmn.cyclic_ref_model_known(""))
+        finally:
+            rmn._clear_cyclic_ref_models()
+
+    def test_rewrite_does_not_mutate_input_and_is_idempotent(self):
+        body = self._body(self._draft_schema())
+        snapshot = copy.deepcopy(body)
+        out = rmn.uncycle_cyclic_tools(body)
+        self.assertIsNotNone(out)
+        self.assertEqual(body, snapshot)
+        self.assertIsNone(rmn.uncycle_cyclic_tools(out))

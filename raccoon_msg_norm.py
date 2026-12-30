@@ -22,6 +22,7 @@ import math
 import os
 import re
 import threading
+import urllib.parse
 from collections import OrderedDict
 
 from raccoon_sanitize import sanitize_text as _sanitize_text
@@ -407,6 +408,205 @@ def _normalize_schema_pattern(pattern):
         return match[0]
 
     return _SCHEMA_PATTERN_ESCAPE.sub(replace, pattern)
+
+
+# 循环 $ref 工具 schema：上游在生成前直接 400
+#   tools[N].***.parameters contains cyclic $ref
+# 一个递归工具（如 Gmail 草稿的 MIME 分部）会废掉整轮请求。按官方 magpie
+# raccoon 0.1.47（PR #3084 / #3066）：只对真正成环的工具把引用展开最多 4 层并
+# 截断（带节点预算防止组合爆炸），非循环工具原样保留；同一模型后续请求直接
+# 预截断，不再白撞一次 400。
+_CYCLIC_REF_ERROR_RE = re.compile(r"\bcyclic \$ref", re.IGNORECASE)
+_CYCLE_DEPTH = 4
+_DEEP_NODES = 1000
+_REF_NODES = 20000
+
+_CYCLELESS_MAX = 128
+_CYCLELESS_MODELS = OrderedDict()
+_CYCLELESS_LOCK = threading.Lock()
+
+
+def is_cyclic_ref_error(text):
+    """上游 400 报错是否是循环 $ref 拒绝。"""
+    return bool(_CYCLIC_REF_ERROR_RE.search(str(text or "")))
+
+
+def _ref_of(node):
+    ref = node.get("$ref")
+    return ref if isinstance(ref, str) else ""
+
+
+def _ref_target(root, ref):
+    """解析工具 schema 内部的 JSON Pointer（#、#/$defs/X 等）；外部引用返回 None。"""
+    if ref == "#":
+        return root
+    if not ref.startswith("#/"):
+        return None
+    at = root
+    for raw in ref[2:].split("/"):
+        key = raw
+        try:
+            key = urllib.parse.unquote(raw)
+        except Exception:  # noqa: BLE001
+            pass
+        key = key.replace("~1", "/").replace("~0", "~")
+        if isinstance(at, dict):
+            if key not in at:
+                return None
+            at = at[key]
+        elif isinstance(at, list):
+            if not key.isdigit() or int(key) >= len(at):
+                return None
+            at = at[int(key)]
+        else:
+            return None
+    return at if isinstance(at, dict) else None
+
+
+def _named_refs(node, into=None):
+    """递归收集 schema 内出现的所有 $ref 字符串（属性名恰好叫 $ref 的对象不算）。"""
+    if into is None:
+        into = set()
+    if isinstance(node, list):
+        for value in node:
+            _named_refs(value, into)
+    elif isinstance(node, dict):
+        ref = _ref_of(node)
+        if ref:
+            into.add(ref)
+        for value in node.values():
+            _named_refs(value, into)
+    return into
+
+
+def _cyclic_refs(root):
+    """返回指向自己的能力（自指或互指环）的 $ref 集合。"""
+    if not isinstance(root, dict):
+        return set()
+    leads = {}
+    todo = list(_named_refs(root))
+    while todo:
+        ref = todo.pop()
+        if ref in leads:
+            continue
+        target = _ref_target(root, ref)
+        leads[ref] = _named_refs(target) if target is not None else set()
+        todo.extend(leads[ref])
+    cyclic = set()
+    for ref in leads:
+        seen = set()
+        stack = list(leads[ref])
+        while stack:
+            nxt = stack.pop()
+            if nxt == ref:
+                cyclic.add(ref)
+                break
+            if nxt in seen:
+                continue
+            seen.add(nxt)
+            stack.extend(leads.get(nxt) or ())
+    return cyclic
+
+
+def _uncycled(schema, cyclic):
+    """把成环引用展开并截断：超过深度/节点预算处只保留 type（array 补空 items）。"""
+    rest = {k: v for k, v in schema.items() if k not in ("$defs", "definitions")}
+    out = None
+    for depth in range(_CYCLE_DEPTH, 0, -1):
+        left = [_DEEP_NODES if depth > 1 else _REF_NODES]
+
+        def walk(node, inside):
+            if isinstance(node, list):
+                return [walk(v, inside) for v in node]
+            if not isinstance(node, dict):
+                return node
+            left[0] -= 1
+            if left[0] < 0 and depth > 1:
+                return {}
+            ref = _ref_of(node)
+            own = {}
+            for key, value in node.items():
+                if key == "$ref" and ref:
+                    continue
+                own[key] = walk(value, inside)
+            if not ref:
+                return own
+            target = rest if ref == "#" else _ref_target(schema, ref)
+            if target is None:
+                return own
+            turns = ref in cyclic
+            if left[0] < 0 or (turns and inside >= depth):
+                end = {}
+                if isinstance(target.get("type"), str):
+                    end["type"] = target["type"]
+                    if target["type"] == "array":
+                        end["items"] = {}
+                end.update(own)
+                return end
+            expanded = walk(target, inside + 1 if turns else inside)
+            expanded.update(own)
+            return expanded
+
+        out = walk(rest, 0)
+        if left[0] >= 0 or depth == 1:
+            return out
+    return out
+
+
+def uncycle_cyclic_tools(body):
+    """返回截断循环工具 schema 后的新请求体；无循环工具时返回 None。
+
+    只重写成环的工具（不原地改入参、非循环工具原样保留）；返回 None 保证调用方
+    只在请求体确实发生变化时才重试，天然限制为一次。
+    """
+    if not isinstance(body, dict) or not isinstance(body.get("tools"), list):
+        return None
+    new_tools = None
+    for index, tool in enumerate(body["tools"]):
+        if not isinstance(tool, dict) or not isinstance(tool.get("function"), dict):
+            continue
+        params = tool["function"].get("parameters")
+        if not isinstance(params, dict):
+            continue
+        cyclic = _cyclic_refs(params)
+        if not cyclic:
+            continue
+        if new_tools is None:
+            new_tools = list(body["tools"])
+        new_tool = dict(tool)
+        new_fn = dict(tool["function"])
+        new_fn["parameters"] = _uncycled(params, cyclic)
+        new_tool["function"] = new_fn
+        new_tools[index] = new_tool
+    if new_tools is None:
+        return None
+    out = dict(body)
+    out["tools"] = new_tools
+    return out
+
+
+def cyclic_ref_model_known(model):
+    key = str(model or "").strip()
+    if not key:
+        return False
+    with _CYCLELESS_LOCK:
+        return key in _CYCLELESS_MODELS
+
+
+def remember_cyclic_ref_model(model):
+    key = str(model or "").strip()
+    if not key:
+        return
+    with _CYCLELESS_LOCK:
+        _CYCLELESS_MODELS[key] = True
+        _CYCLELESS_MODELS.move_to_end(key)
+        while len(_CYCLELESS_MODELS) > _CYCLELESS_MAX:
+            _CYCLELESS_MODELS.popitem(last=False)
+
+
+def _clear_cyclic_ref_models():
+    with _CYCLELESS_LOCK:
+        _CYCLELESS_MODELS.clear()
 
 
 def normalize_roles(messages):

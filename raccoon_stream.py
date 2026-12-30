@@ -1229,6 +1229,8 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
     决定最坏耗时。
     """
     import raccoon_client as _rc
+    from raccoon_msg_norm import (cyclic_ref_model_known, is_cyclic_ref_error,
+                                  remember_cyclic_ref_model, uncycle_cyclic_tools)
     pool = _rc.pool_for(config["accounts_dir"])
     requested_model = str(body.get("model") or DEFAULT_MODEL)
     exclude = set(exclude_accounts or ())
@@ -1285,6 +1287,12 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
                     status=400, code="model_not_found")
                 continue
             req_body["model"] = served_model
+            if cyclic_ref_model_known(served_model):
+                # 该上游模型已拒绝过循环 $ref：后续请求先截断再发，不再白撞一次 400
+                #（uncycle_cyclic_tools 幂等，非循环工具不动）。
+                precut = uncycle_cyclic_tools(req_body)
+                if precut is not None:
+                    req_body = precut
             clamped_once = False
             auth_retried = False
             timeout_retried = False
@@ -1317,6 +1325,14 @@ def open_chat(config, body, session_key=None, allowed_accounts=None, turn_title=
                         if changed:
                             req_body = new_body
                             clamped_once = True
+                            continue
+                    if is_cyclic_ref_error(str(exc)):
+                        cut_body = uncycle_cyclic_tools(req_body)
+                        if cut_body is not None:
+                            # 同账号原地重放一次（官方 magpie 0.1.47）；截断后已无环，
+                            # 若上游仍 400 则 uncycle 返回 None，不会再次 continue。
+                            req_body = cut_body
+                            remember_cyclic_ref_model(served_model)
                             continue
                     raise
                 except RaccoonAuthError:

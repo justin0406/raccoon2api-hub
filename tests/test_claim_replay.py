@@ -238,3 +238,26 @@ class SliderReplayTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ClaimBusyCodeTest(unittest.TestCase):
+    """1000208：领取服务繁忙/暂不可用 → retryable，不是验证码或票据过期。"""
+
+    def test_1000208_outcome_is_retryable_and_not_terminal(self):
+        claim = {"kind": "claim", "code": 1000208,
+                 "message": "领取服务繁忙，请稍后再试"}
+        self.assertIsNone(slider._terminal_claim([claim]))
+        out = slider._decide_claim_outcome([claim], {}, {"grant_points_today": 0})
+        self.assertEqual(out["outcome"], "retryable")
+        self.assertIn("1000208", out["message"])
+        self.assertIn("领取服务繁忙", out["message"])
+        self.assertFalse(out.get("ok"))
+        # 账单已实到账时仍优先判已到账（原优先级不变）
+        settled = slider._decide_claim_outcome(
+            [claim], {}, {"grant_points_today": 300})
+        self.assertEqual(settled["outcome"], "claimed")
+        self.assertEqual(settled["credit"], 300)
+        # 1000202/1000206 原有可重试口径不变
+        for code in (1000202, 1000206):
+            got = slider._decide_claim_outcome([{"kind": "claim", "code": code}], {}, {})
+            self.assertEqual(got["outcome"], "retryable", code)

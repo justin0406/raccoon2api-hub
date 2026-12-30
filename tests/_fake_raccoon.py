@@ -34,6 +34,54 @@ _BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 def _beijing_today():
     return datetime.datetime.now(_BEIJING).strftime("%Y-%m-%d")
 
+
+def _schema_has_cyclic_ref(schema):
+    """独立实现：按 JSON Pointer 展开时若目标对象已在当前递归栈上即成环。"""
+    def resolve(root, ref):
+        if not ref.startswith("#"):
+            return None
+        if ref == "#":
+            return root
+        if not ref.startswith("#/"):
+            return None
+        cur = root
+        for raw in ref[2:].split("/"):
+            key = raw.replace("~1", "/").replace("~0", "~")
+            if isinstance(cur, dict):
+                if key not in cur:
+                    return None
+                cur = cur[key]
+            elif isinstance(cur, list):
+                if not key.isdigit() or int(key) >= len(cur):
+                    return None
+                cur = cur[int(key)]
+            else:
+                return None
+        return cur if isinstance(cur, dict) else None
+
+    def walk(node, stack_ids):
+        if isinstance(node, list):
+            return any(walk(v, stack_ids) for v in node)
+        if not isinstance(node, dict):
+            return False
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref:
+            target = resolve(schema, ref)
+            if isinstance(target, dict):
+                tid = id(target)
+                if tid in stack_ids:
+                    return True
+                if walk(target, stack_ids + (tid,)):
+                    return True
+        for key, value in node.items():
+            if key == "$ref":
+                continue
+            if walk(value, stack_ids):
+                return True
+        return False
+
+    return isinstance(schema, dict) and walk(schema, (id(schema),))
+
 SAMPLE_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
     "/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
@@ -85,6 +133,9 @@ class FakeRaccoonState(object):
         self.chat_reasoning = "先思考一下。"
         self.chat_tool_calls = None
         self.chat_tool_finish_reason = "tool_calls"  # 带工具调用时的 finish_reason
+        self.chat_reject_cyclic_tools = False  # True 时带循环 $ref 工具 schema 回 400（plugins#3066）
+        self.chat_force_cyclic_400 = False     # True 时无视 body 恒回 400 cyclic $ref（测重试上限）
+        self.chat_bodies = []                 # 每次 chat 的请求体（含被 400 拒绝的那次）
         self.sse_first_frame_error = None  # 若设 dict，第一次 SSE 返回 HTTP 200 + 该错后自恢复
         self.max_tokens_range_once = False  # 第一次返回 max_tokens [1, 4096] 范围错后恢复
         self.chat_http_error = None         # (status, dict)
@@ -437,6 +488,27 @@ def _make_handler(state):
                         "/api/web/llm/v1/chat/completions"):
                 state.last_chat_headers = dict(state.last_headers or {})
                 state.last_chat_path = path
+                state.chat_bodies.append(body)
+                if state.chat_force_cyclic_400:
+                    self._send_json(400, {
+                        "error": {
+                            "message": "tools[0].***.parameters contains cyclic $ref",
+                            "type": "invalid_request_error",
+                        },
+                    })
+                    return
+                if state.chat_reject_cyclic_tools and isinstance(body, dict):
+                    for tool in body.get("tools") or []:
+                        fn = tool.get("function") if isinstance(tool, dict) else None
+                        params = fn.get("parameters") if isinstance(fn, dict) else None
+                        if isinstance(params, dict) and _schema_has_cyclic_ref(params):
+                            self._send_json(400, {
+                                "error": {
+                                    "message": "tools[0].***.parameters contains cyclic $ref",
+                                    "type": "invalid_request_error",
+                                },
+                            })
+                            return
                 if state.chat_iam_confirm_required and not state.iam_confirmed:
                     self._send_json(403, {"code": 200901, "message": "iam_confirm required"})
                     return

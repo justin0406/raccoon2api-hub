@@ -254,7 +254,9 @@ def _decide_claim_outcome(claim_responses, after, bills_after, fallback_points=N
     if code in (1000203, 1000207):
         return {"outcome": "token_expired",
                 "message": "领取票据已过期（%s），请重新发起领取" % code}
-    if code in (1000202, 1000206):
+    if code in (1000202, 1000206, 1000208):
+        # 1000208：领取服务繁忙或暂不可用（liaoshaohua123/dsh-raccoon、L0NE-6
+        # /Raccoon-Daily 交叉记录），不是验证码失败也不是票据过期，可稍后重试。
         return {"outcome": "retryable",
                 "message": "领取暂未成功（%s，可稍后重试）：%s" % (code, last_msg or "无响应")}
     if code == 1000201:
@@ -702,7 +704,7 @@ class ClaimRun:
                         break
                     claims = self.claim_responses()
                     if claims and claims[-1].get("code") not in (None, 1000201):
-                        # e.g. 1000202/1000203/1000206/1000207: stop and report
+                        # e.g. 1000202/1000203/1000206/1000207/1000208: stop and report
                         if claims[-1].get("code") not in (0, 1000204, 1000205):
                             break
                     geom = slider_state(page)

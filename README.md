@@ -146,7 +146,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 全量（508 个用例）
+python3 tests/run_all.py        # 全量（525 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```
@@ -254,6 +254,8 @@ tests/                测试套件与假上游
 | Anthropic 面 `stop_reason` 纠正 | niyou（`b6318da`，v2.9.3，2026-12-28） | 上游 `finish_reason=stop` 却已产出工具调用时，`from_chat_response`（非流式）与 `translate_stream`（流式收尾）把 `stop_reason` 从 `end_turn` 改为 `tool_use`，避免 Claude Code 等按 `stop_reason` 判断是否执行工具的客户端漏执行；纯文本 `stop` 仍为 `end_turn` |
 | 流式 `tool_calls` 增量省略空 `function.name` | niyou（PR #276 / `0af4708`，v2.9.4，2026-12-29） | `RaccoonStream.__iter__` 在输出 delta 前删掉 `tool_calls[].function.name == ""` 的空占位与空 `tool_calls` 列表，保留有效工具名、下标、id 与参数分片，避免客户端用空 name 覆盖已收到的工具名；OpenAI 与 Anthropic 流式共用该迭代器 |
 | 旋转 `refresh_token` 单次使用 + 结果未知保护 | niyou（PR #277 / `0af4708`，v2.9.4；PR #282 身份一致性语义，open） | `_refresh_once` 改走 `_http(..., single_use=True)`：专用新建连接（不复用/不重试/不跟随 3xx/`Connection: close`），建连阶段失败抛 `UpstreamNotSent`（未发出，可重试不标记）；发出后超时/断连、5xx、3xx、非 JSON、缺 `access_token` 或身份不符时把 `sha256(refresh_token)` 写入账号文件 `refresh_uncertain_digest`，`_ensure_token` 对同一枚 RT 不再自动重提（旧 access token 未过期则继续用，过期/显式 force 才报 `REFRESH_UNCERTAIN`）；续期返回的 `uid` 字段或 JWT uid 与账号不符时拒绝落盘；`update_tokens` / 重新登录换新 RT 自动解除；`view()` 暴露 `refresh_uncertain`，keepalive 归类为 `uncertain`；`_session_dead_signal` 补齐 session/refresh token 失效措辞 |
+| 循环 `$ref` 工具 schema 截断并原号重放一次 | 官方 Magpie `raccoon` 0.1.47（PR #3084 / `714b3641`，关闭 #3066；2026-12-30） | `raccoon_msg_norm.uncycle_cyclic_tools`：只对 `$ref` 自指/互指成环（支持 `#` 根、`#/$defs/...` JSON Pointer `~0`/`~1`/URI 解码）的工具展开最多 4 层并按节点预算（`DEEP_NODES` 1000 / `REF_NODES` 20000）截断（截断处只留 `type`，array 补空 `items`），非循环工具不重写；`open_chat` 收到含 `cyclic $ref` 的 400 且请求体确有改写时同账号原地重放一次（保持模型/`raccoon_thinking_level`/`max_tokens`，不换号不冷却），截断后无环可再截天然限一次；成功一次后按上送模型记入有界 LRU（128）`CYCLELESS`，后续请求先预截断。OpenAI/Anthropic、流式/非流式共用 |
+| `1000208` 领取服务繁忙归可重试 | liaoshaohua123/dsh-raccoon、L0NE-6/Raccoon-Daily（2026-12-30 巡检交叉印证） | `tools/claim_slider/raccoon_claim_slider.py` 的 `_decide_claim_outcome` 把 `1000208` 与 `1000202/1000206` 同列为 `retryable`（不是验证码失败也不是票据过期）；账单实到账/已 claimed 仍优先判已到账 |
 
 明确**没有**照搬的：
 
