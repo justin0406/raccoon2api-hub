@@ -148,8 +148,8 @@ from raccoon_stream import (
     _has_high_and_max_raw_levels, _apply_raccoon_sampling_constraints, _standard_rule_level, _standard_effort,
     _normalize_thinking, build_chat_body, _clamp_max_tokens, _max_tokens_range_from_error,
     _wrap_json_as_sse, _ReplayRaw, _HeartbeatRaw, RaccoonStream,
-    _peek_first_sse_frame, _safe_header_title, _SESSION_IDS, _SESSION_IDS_LOCK,
-    SESSION_ID_TTL, SESSION_ID_CAP, _conversation_session_id, _chat_url,
+    _peek_first_sse_frame, _safe_header_title, _first_user_text,
+    _conversation_session_id, _conversation_turn_id, _chat_url,
     _client_chat_once, _rate_retry_backoff, open_chat,
 )
 
@@ -208,7 +208,7 @@ __all__ = [
     "desktop_import", "fetch_models", "ensure_models", "model_for_account", "model_entries",
     "catalog_id_set", "models_meta",
     "invalidate_models", "refresh_models", "compact_guard_enabled", "build_chat_body", "RaccoonStream",
-    "SESSION_ID_TTL", "SESSION_ID_CAP", "open_chat", "is_image_model", "clamp_image_size",
+    "open_chat", "is_image_model", "clamp_image_size",
     "image_cost_points", "generate_image", "edit_image", "fetch_balance", "fetch_income_bills",
     "fetch_recent_bills", "fetch_daily_claim_state", "credit_detail", "checkin_account",
     "probe_daily_claim", "checkin",

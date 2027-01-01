@@ -11,6 +11,7 @@ import random
 import string
 import sys
 import time
+import uuid
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1075,6 +1076,13 @@ class ConfigClientVersionTest(unittest.TestCase):
         self.assertFalse(saved["enabled"])
         saved = rc.save_config(self.tmp.name, {"enabled": False, "client_version": "v1．3．2"})
         self.assertFalse(saved["enabled"])
+
+    def test_chat_client_version_normalizes_and_rejects_non_ascii(self):
+        saved = rc.save_config(self.tmp.name, {"enabled": True, "chat_client_version": "1.3.10"})
+        self.assertEqual(saved["chat_client_version"], "v1.3.10")
+        self.assertEqual(saved["client_version"], "v1.3.2")
+        with self.assertRaises(ValueError):
+            rc.save_config(self.tmp.name, {"enabled": True, "chat_client_version": "1．3．10"})
 
 
 class ProxySlotCapTest(unittest.TestCase):
@@ -2241,22 +2249,30 @@ class DesktopIdentityTest(unittest.TestCase):
         self.assertEqual(h["User-Agent"], "AsyncOpenAI/Python 2.8.0")
         self.assertEqual(h["X-Stainless-Lang"], "python")
         self.assertEqual(h["X-Stainless-Package-Version"], "2.8.0")
+        self.assertEqual(h["X-Stainless-OS"], "Windows")
+        self.assertEqual(h["X-Stainless-Arch"], "other:amd64")
         self.assertEqual(h["X-Stainless-Runtime"], "CPython")
         self.assertEqual(h["X-Stainless-Runtime-Version"], "3.12.13")
         self.assertEqual(h["X-Stainless-Async"], "async:asyncio")
         self.assertEqual(h["X-Stainless-Retry-Count"], "0")
-        self.assertEqual(h["X-Stainless-Read-Timeout"], "600.0")
+        self.assertEqual(h["X-Stainless-Read-Timeout"], "1200.0")
+        self.assertEqual(h["X-Stainless-Raw-Response"], "true")
         self.assertEqual(h["X-Client-OS-Version"], "10.0.26100")
         self.assertEqual(h["x-client-name"], "@raccoon/office-desktop")
+        self.assertEqual(h["x-client-platform"], "desktop-windows-x64")
+        self.assertEqual(h["x-client-version"], "v1.3.9")
         self.assertEqual(h["x-client-channel"], "official")
         self.assertNotIn("X-Client-Device-ID", h)
+        h2 = rc._sdk_client_headers({"chat_client_version": "1.3.11", "client_version": "v1.3.4"})
+        self.assertEqual(h2["x-client-version"], "v1.3.11")
+        self.assertEqual(rc._client_headers({"client_version": "v1.3.4"})["x-client-version"], "v1.3.4")
 
     def test_conversation_session_id_shape_and_stability(self):
-        rc._SESSION_IDS.clear()
         body = {"messages": [{"role": "system", "content": "sys"},
                              {"role": "user", "content": "same"}]}
         first = rc._conversation_session_id("u1", body)
-        self.assertRegex(first, r"^sess-0-[0-9a-f]{8}$")
+        self.assertEqual(uuid.UUID(first).version, 4)
+        self.assertEqual(len(first), 36)
         self.assertEqual(first, rc._conversation_session_id("u1", body))
         next_turn = {"messages": body["messages"] + [
             {"role": "assistant", "content": "ok"},
@@ -2265,7 +2281,33 @@ class DesktopIdentityTest(unittest.TestCase):
         self.assertNotEqual(first, rc._conversation_session_id("u2", body))
         self.assertNotEqual(first, rc._conversation_session_id(
             "u1", {"messages": [{"role": "user", "content": "other"}]}))
-        rc._SESSION_IDS.clear()
+
+    def test_conversation_turn_id_shared_within_user_turn(self):
+        sid = "11111111-2222-4333-8444-555555555555"
+        t1 = rc._conversation_turn_id(sid, {"messages": [{"role": "user", "content": "q1"}]})
+        self.assertEqual(t1, sid + "-turn-1")
+        with_steps = {"messages": [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "assistant", "content": "part"},
+        ]}
+        self.assertEqual(rc._conversation_turn_id(sid, with_steps), t1)
+        with_next = {"messages": with_steps["messages"] + [{"role": "user", "content": "q2"}]}
+        self.assertEqual(rc._conversation_turn_id(sid, with_next), sid + "-turn-2")
+        self.assertEqual(rc._conversation_turn_id(sid, {"messages": []}), "")
+        self.assertEqual(rc._conversation_turn_id("", with_steps), "")
+
+    def test_safe_header_title_ascii_contract(self):
+        self.assertEqual(rc._safe_header_title(""), "")
+        self.assertEqual(rc._safe_header_title("   \n\t"), "")
+        self.assertEqual(rc._safe_header_title("纯中文标题"), "Box-Agent")
+        self.assertEqual(rc._safe_header_title("hello\r\n world"), "hello world")
+        cleaned = rc._safe_header_title("你好 hello\t中文 world")
+        self.assertEqual(cleaned, "hello world")
+        long_ascii = "a" * 80
+        self.assertEqual(len(rc._safe_header_title(long_ascii)), 32)
+        self.assertEqual(rc._safe_header_title("Title" + "é" * 10 + "End"), "TitleEnd")
 
 
 class HourlyBudgetTest(unittest.TestCase):
@@ -2776,33 +2818,29 @@ class SessionKeyLightFingerprintTest(unittest.TestCase):
         self.assertNotEqual(first, gw.session_key_for(other, {}))
 
     def test_conversation_session_id_is_stable_and_light(self):
-        rc._SESSION_IDS.clear()
         body = self._body()
         started = time.perf_counter()
         sid = rc._conversation_session_id("10086", body)
         elapsed = time.perf_counter() - started
-        self.assertRegex(sid, r"^sess-0-[0-9a-f]{8}$")
+        self.assertEqual(str(uuid.UUID(sid)), sid)
         self.assertEqual(sid, rc._conversation_session_id("10086", body))
         self.assertLess(elapsed, 0.05,
                         "_conversation_session_id 耗时 %.1fms" % (elapsed * 1000))
 
 
 class SessionIdKeyTest(unittest.TestCase):
-    """P0-4：会话映射的 key 不能是整条首条消息（MB 级 × 256 条会 OOM）。"""
-
-    def setUp(self):
-        rc._SESSION_IDS.clear()
+    """P0-4：会话 id 的派生只走轻量哈希，不把 MB 级首条消息塞进内存缓存。"""
 
     def test_key_is_hashed_and_bounded(self):
         blob = "A" * (2 * 1024 * 1024)
         body = {"messages": [{"role": "user", "content": [
             {"type": "image_url",
              "image_url": {"url": "data:image/png;base64," + blob}}]}]}
+        started = time.perf_counter()
         sid = rc._conversation_session_id("10086", body)
-        self.assertRegex(sid, r"^sess-0-[0-9a-f]{8}$")
-        (key,) = list(rc._SESSION_IDS)
-        self.assertTrue(key.startswith("10086|"))
-        self.assertLess(len(key), 128)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(str(uuid.UUID(sid)), sid)
+        self.assertLess(elapsed, 0.05, "_conversation_session_id 耗时 %.1fms" % (elapsed * 1000))
         self.assertEqual(sid, rc._conversation_session_id("10086", body))
         other = rc._conversation_session_id(
             "10086", {"messages": [{"role": "user", "content": "别的会话"}]})

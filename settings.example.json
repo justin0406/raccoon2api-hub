@@ -35,6 +35,7 @@
     "auth_cooldown_max_seconds": 1800,
     "refresh_skew_seconds": 21600,
     "client_version": "v1.3.2",
+    "chat_client_version": "v1.3.9",
     "callback_base": "",
     "client_dirs": [],
     "stream_heartbeat_seconds": 15,

@@ -25,7 +25,7 @@ from raccoon_http import (
     _classify_error, _error_code, _error_text, _limiter_signal, _raise_classified,
     _risk_control_code,
 )
-from raccoon_stream import _rate_retry_backoff
+from raccoon_stream import _rate_retry_backoff, _safe_header_title
 
 
 # ---------------------------------------------------------------------------
@@ -216,8 +216,9 @@ def _post_image(config, path, raw_body, content_type, turn_title="", allowed_acc
             headers = _rc._auth_headers(acct, config)
             headers["Content-Type"] = content_type
             headers["Accept"] = "application/json"
-            if turn_title:
-                headers["X-RACCOON-Title"] = turn_title
+            safe_title = _safe_header_title(turn_title)
+            if safe_title:
+                headers["X-RACCOON-Title"] = safe_title
             limiter_tries = 0
             timeout_tries = 0
             limiter_max = int(config.get("image_limiter_retries", IMAGE_LIMITER_RETRIES))

@@ -137,7 +137,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 | 告警 | `alert_webhook_url` | 空 | 账号级风控/封禁（200108/200109/200114）推送到 webhook，留空关闭 |
 | 告警 | `alert_webhook_kind` | `json` | 载荷格式：`json`（原文）/ `feishu` / `wecom` |
 | 告警 | `alert_dedup_seconds` | 1800 | 同一 uid 同一事件的去重窗口 |
-| 其他 | `client_version` / `callback_base` / `client_dirs` | — | 客户端版本号、OAuth 回调基址、桌面端额外扫描目录 |
+| 其他 | `client_version` / `chat_client_version` / `callback_base` / `client_dirs` | — | 管理面客户端版本号（默认 `v1.3.2`）/ 对话 chat 客户端版本号（默认 `v1.3.9`）、OAuth 回调基址、桌面端额外扫描目录 |
 
 另有三组顶层键：`proxy_slots`（出口代理槽，每账号可绑一个；支持 `http://` / `https://` / `socks5://` / `socks5h://`；`max_accounts` 为该槽最多绑定多少个启用账号，0=不限）、`model_reasoning_efforts`（按模型配思考档位：`{"模型": {"effort": "high", "override": false}}`）、`checkin_delay_min/max`（批量签到的账号间随机延时）。示例见 `settings.example.json`。
 
@@ -146,7 +146,7 @@ RACCOON_ADMIN_PASSWORD=你的管理口令 RACCOON_API_KEY=sk-xxx docker compose 
 ## 测试
 
 ```bash
-python3 tests/run_all.py        # 全量（525 个用例）
+python3 tests/run_all.py        # 全量（532 个用例）
 python3 tests/test_units.py     # 纯单元（出站规整/错误分类/模型解析/复读守卫/Anthropic 翻译）
 python3 tests/test_gateway.py   # 端到端（假上游 + 进程内网关）
 ```
@@ -197,7 +197,7 @@ tests/                测试套件与假上游
 | 首帧 peek + 流内错误不换号 | niyou、rsfree、JustCnc | 客户端 SSE 首帧预读 |
 | 思考吃光额度 → 抬 `max_tokens` 重试 | rsfree、ShourGG、niyou | `min_output_tokens` + 网关重试（流式/非流式各一次） |
 | temperature 一律不外发 | rsfree（线上 57% 失败来自这一条）、niyou | `strip_temperature` |
-| 会话粘性 + 稳定 Session/Turn ID | rsfree、JustCnc、xiuchuan666、ShourGG；niyou #171 校正头形状 | `session_key_for` 仍管池内会话亲和；chat 头定为 `sess-0-<8hex>`（uid + 首条 user，2h TTL）+ 每请求 UUID v4 Turn + `X-RACCOON-Call-Kind: main` |
+| 会话粘性 + 稳定 Session/Turn ID | rsfree、JustCnc、xiuchuan666、ShourGG；Session/Turn 形状 2027-01-02 起按官方插件 0.1.50 与 1.3.9 MITM 校正（见下表后段） | `session_key_for` 仍管池内会话亲和；chat 头为 UUID 形状 `Session-ID`（uid + 首条 user 哈希派生）+ `<session>-turn-<user 消息数>` `Turn-ID`（同一轮工具步骤共用）；主对话不发 `X-RACCOON-Call-Kind` |
 | 单飞刷新 + refresh 轮换原子落盘 | JustCnc、haoxinyu1、niyou | `_ensure_token` / `_atomic_write` |
 | 选号排序键 + 软容量 | niyou、xxcyou3、ShourGG、rsfree | `RaccoonPool.pick` |
 | 未知模型直接拒绝 | JustCnc、haoxinyu1、rsfree | `resolve_model` + `strict_models` |
@@ -231,9 +231,9 @@ tests/                测试套件与假上游
 | 签到只在 08:00 后跑、失败 3 分钟补一轮 | mickeu（`d8efbef`，凌晨上游账单未同步） | `CHECKIN_EARLIEST_HOUR=8`：凌晨不调度也不消耗当天重试额度（**定时任务与自动签到两条路径都受约束**，面板单账号「签到」是人工操作不受限）；`manual` 不打 `checked_in` 标记，白天重试可自愈 |
 | 每日积分 v2 协议探测（`prepare` → `daily-claim`） | mickeu（`0fdcb4d`，Go + WebView 过验证码） | `probe_daily_claim`：只探第一步拿 `claim_token`，判「待人工领取」并在面板给领取入口；不猜验证码、不逐号硬撞 |
 | 半自动领取：官方页面人工过验证码 + 自动回读确认 | niyou（#182 浏览器实测的入口与按钮；维护者 12-19 拒绝自动拖滑块） | `CLAIM_PAGE` 指向官方 `/work/home`（「领取积分」按钮页，页面在浏览器会话内自己 prepare + daily-claim）；面板「领取」先用一次性票据（`POST /admin/accounts/claim-ticket`，300s、单次、绑 uid）打开 `/work/home#rc_ticket=…`，配合 Stay / 油猴用户脚本（`GET /claim/stay.user.js`，面板「账号」页一键复制 / 下载；同一份脚本也在 [justin0406/Scripts](https://github.com/justin0406/Scripts)）：脚本在官方页自动读票据，经 `GET /claim/bm/<ticket>`（CORS 只允许 `https://xiaohuanxiong.com`）换该账号 access_token 并写入 `xhx_token`/`raccoon_token` cookie 后刷新（免手动登录；浏览器禁止从本域直接给官方域写 cookie）；并启动 20s/60s/3min 回读（切回页面也会触发），到账以 `daily_grant` 流水为准。网关不代领、不碰验证码 |
-| 管理面 UA 对齐桌面端 | ShourGG（v1.2.7）、niyou（`64d5d2a`，#122/#111） | 管理接口/目录/积分仍用默认桌面端 Electron UA（`RaccoonDesktop/1.3.2 Chrome/130.0.6723.118 Electron/33.2.0`，`WB_RACCOON_USER_AGENT` 可覆盖；`client_version` 控制 `x-client-version`）；12-19 #171 后 chat 改用下方 SDK 指纹 |
+| 管理面 UA 对齐桌面端 | ShourGG（v1.2.7）、niyou（`64d5d2a`，#122/#111） | 管理接口/目录/积分仍用默认桌面端 Electron UA（`RaccoonDesktop/1.3.2 Chrome/130.0.6723.118 Electron/33.2.0`，`WB_RACCOON_USER_AGENT` 可覆盖；`client_version` 只控制管理面 `x-client-version`）；chat 走下方 SDK 指纹（`chat_client_version` 单独控制） |
 | 客户端版本 v1.3.2 与控制面设备 ID | niyou（`c729e368` / #160）、rsfree（`46b6c3e1`）；#171 收回 chat 设备 ID；6ed5eed（v2.8.1）恢复控制面设备头 | `DEFAULT_CLIENT_VERSION = v1.3.2`；绑定/心跳沿用显式请求头；`_auth_headers` 对目录/积分/签到/生图等控制面请求附带已绑定的 `X-Client-Device-ID`；chat SDK 路径在 `_client_chat_once` 明确剥离该头 |
-| 完整 SDK 指纹 + 官方会话头 | niyou（#171 / `601d870`，v2.7.9） | `_sdk_client_headers`：`AsyncOpenAI/Python 2.8.0` + `X-Stainless-Lang/Package-Version/OS/Arch/Runtime/Runtime-Version/Async/Retry-Count/Read-Timeout` + `X-Client-OS-Version`；`_conversation_session_id` 生成 `sess-0-<8hex>`（uid + 首条 user，2h TTL），每请求 UUID v4 Turn 与 `X-RACCOON-Call-Kind: main`；chat 不带 `X-Client-Device-ID`、`Accept: application/json`。管理面 UA 不受影响 |
+| 完整 SDK 指纹 + 官方会话头 | niyou（#171 / `601d870`，v2.7.9）起手；2027-01-02 按 1.3.9 MITM 与官方插件 0.1.50 校正（见下表新增行） | `_sdk_client_headers`：`AsyncOpenAI/Python 2.8.0` + `X-Stainless-*` + `X-Client-OS-Version` + `x-client-*`；`_conversation_session_id` 生成 UUID 形状会话 id、`_conversation_turn_id` 生成 `<session>-turn-<user 数>`；chat 不带 `X-Client-Device-ID`、不带 `X-RACCOON-Call-Kind`，`Accept: application/json`。管理面 UA 不受影响 |
 | 单号 1h 成功调用预算（默认关） | niyou（#171 `hourly.go` 语义）；本机 12-19 修正 | `hourly_limit` 默认 **0**、上限 50；`recent_successes` 只记成功调用并滚 1h；`pick` 硬门，全池达限回 429 且不派发。`test_account` 等管理动作不计数，计数内存态重启归零。**默认关闭**：40 上限上线后 14 分钟误拦 80 次成功，已退回按需启用 |
 | 上下文超限单列 | rsfree（`b2bd67bb` / v0.1.91） | `_context_limit_signal` + `RaccoonContextLimit`：HTTP 与流内错误帧都识别，固定文案回 400 `context_length_exceeded`，不换号、不冷却、不回显上游阈值/请求 id；不做选号前的窗口预检（本地无可靠模型窗口） |
 | 明确审核码归内容拦截 | rsfree（`4043e17b` / `b3e5ac22`） | `_content_filter_signal`：敏感词（`COMMON_SENSITIVE_WORDS` / `100041`）与图片审核（`new_sensitive`、`1026`+审核措辞）与状态码无关地按拒答处理，账号不罚、不重放、不回显被拒正文；没有审核码的 400 仍是 `client` |
@@ -249,18 +249,19 @@ tests/                测试套件与假上游
 | 余额不足认业务码 | rsfree（`14c8547` / v0.1.58） | `_quota_signal` 认业务码 `1000007`（HTTP 400「积分余额不足」），消息被转译/省略时也不漏判 `plan_limit` |
 | 业务码细分：未授权 / 服务错误 / 短限流 | Johorion 0.2.26–0.2.27、soapwong 0.1.5、5115qwq 0.1.5、nircikt 0.4.22（2026-12-17~22） | `_session_dead_signal` 认 `200001` / `200003` / `200009`；`_service_error_signal` 把 `200901–200905` 归 `server`（不踢号）；`_limiter_signal` 认 `200113`（「短时间内使用量较高」）走普通 429 退避而非风控/参数错；HTTP 200 业务信封按码分类并保留 `code`（`get_user_info` 与 chat 的 `200901` 均会原地 `/iam/confirm` 重放一次） |
 | 续期请求带被替换的 access token | Johorion 0.2.26 / soapwong 0.1.5（转述官方 1.3.3 `accountRequests.request('refresh', {refresh_token}, token(accessToken))`） | `_refresh_once` 在 body `refresh_token` 之外附 `Authorization: Bearer <当前 access_token>`；续期信封只有 `200001` / `200003` / `200009` 判登录过期，`200901–200905` 按服务错误、`200113` 按限流、未知业务码不再一律踢号 |
-| `client_version` 必须是可打印 ASCII | niyou（`f7e9a7b`，v2.8.8+） | `save_config` 在 `enabled=true` 时校验 `client_version` 全为 32..126；非 ASCII（如全角点）拒绝落盘，避免发请求时 `UnicodeEncodeError`。存量写坏版本号仍允许 `{"enabled": false}` 自救关闭 |
+| `client_version` / `chat_client_version` 必须是可打印 ASCII | niyou（`f7e9a7b`，v2.8.8+） | `save_config` 在 `enabled=true` 时校验 `client_version` 与 `chat_client_version` 全为 32..126；非 ASCII（如全角点）拒绝落盘，避免发请求时 `UnicodeEncodeError`。存量写坏版本号仍允许 `{"enabled": false}` 自救关闭 |
 | 代理槽 `max_accounts` 账号上限 | niyou（`9a2544a`，PR #261 / v2.9.0） | 槽位新增 `max_accounts`（0=不限，上限 10000）；只统计绑定该槽且未停用的账号。`set_proxy_slot`（启用态改绑）、`enable` 超限抛 `RaccoonSlotFullError`（400）；`set_all(enabled=true)` 跳过满额槽并返回 `skipped_full`/提示。面板代理槽可编辑上限 |
 | Anthropic 面 `stop_reason` 纠正 | niyou（`b6318da`，v2.9.3，2026-12-28） | 上游 `finish_reason=stop` 却已产出工具调用时，`from_chat_response`（非流式）与 `translate_stream`（流式收尾）把 `stop_reason` 从 `end_turn` 改为 `tool_use`，避免 Claude Code 等按 `stop_reason` 判断是否执行工具的客户端漏执行；纯文本 `stop` 仍为 `end_turn` |
 | 流式 `tool_calls` 增量省略空 `function.name` | niyou（PR #276 / `0af4708`，v2.9.4，2026-12-29） | `RaccoonStream.__iter__` 在输出 delta 前删掉 `tool_calls[].function.name == ""` 的空占位与空 `tool_calls` 列表，保留有效工具名、下标、id 与参数分片，避免客户端用空 name 覆盖已收到的工具名；OpenAI 与 Anthropic 流式共用该迭代器 |
 | 旋转 `refresh_token` 单次使用 + 结果未知保护 | niyou（PR #277 / `0af4708`，v2.9.4；PR #282 身份一致性语义，open） | `_refresh_once` 改走 `_http(..., single_use=True)`：专用新建连接（不复用/不重试/不跟随 3xx/`Connection: close`），建连阶段失败抛 `UpstreamNotSent`（未发出，可重试不标记）；发出后超时/断连、5xx、3xx、非 JSON、缺 `access_token` 或身份不符时把 `sha256(refresh_token)` 写入账号文件 `refresh_uncertain_digest`，`_ensure_token` 对同一枚 RT 不再自动重提（旧 access token 未过期则继续用，过期/显式 force 才报 `REFRESH_UNCERTAIN`）；续期返回的 `uid` 字段或 JWT uid 与账号不符时拒绝落盘；`update_tokens` / 重新登录换新 RT 自动解除；`view()` 暴露 `refresh_uncertain`，keepalive 归类为 `uncertain`；`_session_dead_signal` 补齐 session/refresh token 失效措辞 |
 | 循环 `$ref` 工具 schema 截断并原号重放一次 | 官方 Magpie `raccoon` 0.1.47（PR #3084 / `714b3641`，关闭 #3066；2026-12-30） | `raccoon_msg_norm.uncycle_cyclic_tools`：只对 `$ref` 自指/互指成环（支持 `#` 根、`#/$defs/...` JSON Pointer `~0`/`~1`/URI 解码）的工具展开最多 4 层并按节点预算（`DEEP_NODES` 1000 / `REF_NODES` 20000）截断（截断处只留 `type`，array 补空 `items`），非循环工具不重写；`open_chat` 收到含 `cyclic $ref` 的 400 且请求体确有改写时同账号原地重放一次（保持模型/`raccoon_thinking_level`/`max_tokens`，不换号不冷却），截断后无环可再截天然限一次；成功一次后按上送模型记入有界 LRU（128）`CYCLELESS`，后续请求先预截断。OpenAI/Anthropic、流式/非流式共用 |
 | `1000208` 领取服务繁忙归可重试 | liaoshaohua123/dsh-raccoon、L0NE-6/Raccoon-Daily（2026-12-30 巡检交叉印证） | `tools/claim_slider/raccoon_claim_slider.py` 的 `_decide_claim_outcome` 把 `1000208` 与 `1000202/1000206` 同列为 `retryable`（不是验证码失败也不是票据过期）；账单实到账/已 claimed 仍优先判已到账 |
+| 会话身份与 chat 指纹对齐桌面端 1.3.9（MITM） | nircikt 0.4.27/0.4.28（`98517c7b` / `e51e8ad9`，2027-01-01 桌面端 1.3.9 MITM seq 309/310/320/335 基线）、官方 Magpie `raccoon` 0.1.50（#1569 / `cec32dee`）、交叉参考 plugins PR #2650（open，未吸收其任务设备头形态） | ① `X-RACCOON-Call-Kind` 不再发本地独有的 `main`（官方插件用 `session_turn`、1.3.9 MITM 主对话不带，取省略）；`Session-ID` 改 UUID 形状（uid + 首条 user 摘要哈希生成 v4 UUID，跨重启稳定、无内存状态）；`Turn-ID` 改 `<session>-turn-<user 消息数>`（同一用户轮的工具步骤共享，新 user 才递增）。② `_sdk_client_headers` 固定 `X-Stainless-OS: Windows`、`X-Stainless-Arch: other:amd64`（消除 Linux 容器 `Stainless-OS: Linux` 配 `desktop-windows-x64` 的矛盾），chat 独立默认 `chat_client_version=v1.3.9`（管理面 `client_version=v1.3.2` 不动），补 `X-Stainless-Raw-Response: true`，`X-Stainless-Read-Timeout` 对齐官方 `1200.0`。③ `X-RACCOON-Title` 只发可打印 ASCII ≤32（去 CJK 的 `%XX` 编码；上游对非法 Title 回 502 `Header 'X-RACCOON-Title' has invalid value`），优先客户端 `title`、否则首条 user 文本，非 ASCII 回退 `Box-Agent`；chat 与生图路径共用 `_safe_header_title` |
 
 明确**没有**照搬的：
 
 - 共享官方客户端的 refresh_token（refresh 是单次语义，会互相顶掉）→ 桌面端导入账号默认不续期。
-- 客户端版本默认上调：官方自动更新清单实测 Win `latest.yml` 1.3.7（12-23）、官网 catalog `mac-arm64` 1.3.7、`mac-x64`/`mac/latest-mac.yml` 1.3.6（官网下载页静态 HTML 的 1.1.3 是旧兜底数据）；但本仓 `USER_AGENT` 在导入期按 `DEFAULT_CLIENT_VERSION` 固定生成、Chrome/Electron 段仍是旧值，只改 `client_version` 会造成 `x-client-version` 与 UA 版本分裂，且控制面头线上 24h 零风控 → 默认仍 `v1.3.2`，需要时用 `client_version` / `WB_RACCOON_USER_AGENT` 覆盖（整版对齐需版本号+UA+sidecar UA 联动，不单拧）。
+- 管理面客户端版本默认上调：官方自动更新清单 Win `latest.yml` 1.3.9（12-30）、`mac/latest-mac.yml` 1.3.8（12-29）；但管理面 `USER_AGENT` 在导入期按 `DEFAULT_CLIENT_VERSION` 固定生成、Chrome/Electron 段仍是旧值，只改 `client_version` 会造成 `x-client-version` 与 UA 版本分裂，且控制面头线上零风控 → **管理面默认仍 `v1.3.2`**，需要时用 `client_version` / `WB_RACCOON_USER_AGENT` 覆盖。**chat 路径不受此约束**（走 `AsyncOpenAI` SDK UA），已单独按 MITM 基线把 `chat_client_version` 默认升到 `v1.3.9`（如需回退用 `chat_client_version` 覆盖）。PR #2650 的任务形态（带 `x-client-device-id`/`X-Org-Code`、`Title: Box-Agent`）未合并、免 200109 仅个案观察，本轮不吸收。
 - 首帧前 prefill 心跳（xingluo `9ccb9be`，10s 无首包后每 15s 发 `: keep-alive`）→ 与「首帧预读后再决定 HTTP 状态码」冲突，暂不做；现有心跳仍只在首帧之后发。
 - 第三方自建验证码控件 / 独立注入 captcha SDK / 官方客户端 CDP 抓 `captcha_param` 桥接（5115qwq v0.1.5、Johorion、Bring5、J-Heibang v0.18.49）→ 本仓仍由 `sidecar/claim` 打开官方页面、在页面回调内提交；`1000201` 保留同一实例等待、`1000204`/`1000205` 终态处理与 `HeadlessChrome` UA 替换已在 `tools/claim_slider` 中。
 - 把 v1 当主通道（BlackTor 与 ShourGG 结论相反，风控随时间变化）→ 只对非流式切 v1，流式仍走 v2。

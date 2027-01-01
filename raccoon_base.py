@@ -100,9 +100,19 @@ MAX_IMAGE_EDIT_COUNT = 16
 MAX_TOKEN_LENGTH = 8192
 
 DEFAULT_CLIENT_VERSION = "v1.3.2"
+#: chat 路径（SDK 指纹）单独用桌面端 1.3.9：nircikt 0.4.27 的 2027-01-01 MITM 抓包
+#: （seq 309/310/320/335）实测 1.3.9 chat 头为 x-client-version: v1.3.9；chat 走
+#: AsyncOpenAI/Python 2.8.0 UA，不依赖管理面 Electron UA，因此可以跟管理面分开升。
+#: 管理面/目录/积分仍用 DEFAULT_CLIENT_VERSION（v1.3.2，UA 同版本生成）。
+CHAT_CLIENT_VERSION = "v1.3.9"
 CLIENT_NAME = "@raccoon/office-desktop"
 CLIENT_PLATFORM = "desktop-windows-x64"
 CLIENT_CHANNEL = "official"
+#: chat SDK 指纹固定为官方 Windows 基线（与 x-client-platform: desktop-windows-x64
+#: 自洽）；此前容器按宿主 sys.platform 发 Linux/x64，与 windows-x64 平台矛盾。
+CHAT_STAINLESS_OS = "Windows"
+CHAT_STAINLESS_ARCH = "other:amd64"
+CHAT_READ_TIMEOUT = "1200.0"
 #: 出站 UA 与请求头自称的桌面端人设保持一致（`x-client-platform: desktop-windows-x64`）。
 #: niyou 64d5d2a（#122/#111）同款：自报网关家门、或与人设矛盾的 UA，是 200109
 #: 「非官方客户端」排查里最可疑的自识别信号（作者声明不等于唯一成因）。
@@ -240,6 +250,7 @@ DEFAULTS = {
     "hourly_limit": HOURLY_LIMIT_DEFAULT,
     "busy_wait_seconds": BUSY_WAIT_SECONDS,
     "client_version": DEFAULT_CLIENT_VERSION,
+    "chat_client_version": CHAT_CLIENT_VERSION,
     "min_output_tokens": 2048,
     #: 压缩请求的最小输出预算；0 = 关闭。
     "compact_min_max_tokens": COMPACT_MIN_MAX_TOKENS,
@@ -618,29 +629,28 @@ def _client_headers(config=None):
 
 
 def _sdk_client_headers(config=None):
-    """官方桌面端 chat 的完整指纹（niyou #171 / 601d870）。
+    """官方桌面端 chat 的完整指纹（1.3.9 MITM 基线 + niyou #171 / 601d870）。
 
     桌面端 chat 是 AsyncOpenAI Python SDK 形状：SDK 版本/运行时 + x-client-* +
     每轮 Session/Turn 必须成组出现。管理面/目录/积分仍走 _client_headers。
-    chat 不再混入控制面的 X-Client-Device-ID。
+    chat 不再混入控制面的 X-Client-Device-ID。chat 的 x-client-version 用
+    chat_client_version（默认 v1.3.9），与只看 client_version 的管理面分开。
     """
-    h = _client_headers(config)
-    os_name = {"darwin": "MacOS", "win32": "Windows"}.get(sys.platform, "Linux")
-    machine = platform.machine().lower()
-    arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
-    if sys.platform == "win32" and machine in ("amd64", "x86_64"):
-        arch = "other:amd64"
+    cfg = config or {}
+    h = _client_headers(cfg)
+    h["x-client-version"] = _norm_version(cfg.get("chat_client_version") or CHAT_CLIENT_VERSION)
     h.update({
         "User-Agent": CHAT_USER_AGENT,
         "X-Stainless-Lang": "python",
         "X-Stainless-Package-Version": SDK_VERSION,
-        "X-Stainless-OS": os_name,
-        "X-Stainless-Arch": arch,
+        "X-Stainless-OS": CHAT_STAINLESS_OS,
+        "X-Stainless-Arch": CHAT_STAINLESS_ARCH,
         "X-Stainless-Runtime": "CPython",
         "X-Stainless-Runtime-Version": SDK_PYTHON_VERSION,
         "X-Stainless-Async": "async:asyncio",
         "X-Stainless-Retry-Count": "0",
-        "X-Stainless-Read-Timeout": "600.0",
+        "X-Stainless-Read-Timeout": CHAT_READ_TIMEOUT,
+        "X-Stainless-Raw-Response": "true",
         "X-Client-OS-Version": "10.0.26100",
     })
     h.pop("X-Client-Device-ID", None)

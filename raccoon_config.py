@@ -123,6 +123,8 @@ def _normalize_config(raw, accounts_dir):
             raw.get("busy_wait_seconds"),
             DEFAULTS["busy_wait_seconds"], 0.0, 120.0),
         "client_version": _norm_version(raw.get("client_version")),
+        "chat_client_version": _norm_version(
+            raw.get("chat_client_version") or DEFAULTS["chat_client_version"]),
         "min_output_tokens": min_out_i,
         "compact_min_max_tokens": compact_min_i,
         "compact_hallucination_guard":
@@ -209,9 +211,10 @@ def save_config(accounts_dir, patch):
         # 会在每次发上游请求时抛 UnicodeEncodeError。仅在启用时拦截；存量已写坏
         # 时必须允许 {"enabled": False} 自救关闭。
         if cleaned.get("enabled"):
-            ver = str(cleaned.get("client_version") or "").strip()
-            if any(ord(ch) < 32 or ord(ch) > 126 for ch in ver):
-                raise ValueError("client_version must be printable ASCII")
+            for ver_key in ("client_version", "chat_client_version"):
+                ver = str(cleaned.get(ver_key) or "").strip()
+                if any(ord(ch) < 32 or ord(ch) > 126 for ch in ver):
+                    raise ValueError("%s must be printable ASCII" % ver_key)
         data = raccoon_settings.load(accounts_dir)
         data["raccoon"] = {k: cleaned[k] for k in DEFAULTS}
         raccoon_settings.save(accounts_dir, data)

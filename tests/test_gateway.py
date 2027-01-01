@@ -221,21 +221,59 @@ class ChatTest(GatewayBase):
         headers = {k.lower(): v for k, v in (self.state.last_chat_headers or {}).items()}
         self.assertIn("x-raccoon-session-id", headers)
         self.assertIn("x-raccoon-turn-id", headers)
-        self.assertRegex(headers["x-raccoon-session-id"], r"^sess-0-[0-9a-f]{8}$")
-        self.assertEqual(headers.get("x-raccoon-call-kind"), "main")
-        self.assertEqual(uuid.UUID(headers["x-raccoon-turn-id"]).version, 4)
+        sid = headers["x-raccoon-session-id"]
+        self.assertEqual(str(uuid.UUID(sid)), sid)
+        self.assertRegex(sid, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertEqual(headers["x-raccoon-turn-id"], "%s-turn-1" % sid)
+        self.assertNotIn("x-raccoon-call-kind", headers)
+        self.assertEqual(headers.get("x-raccoon-title"), "Box-Agent")
 
     def test_same_session_reuses_session_id(self):
         self.chat(stream=False)
         first_headers = {k.lower(): v for k, v in self.state.last_chat_headers.items()}
         first = first_headers.get("x-raccoon-session-id")
         first_turn = first_headers.get("x-raccoon-turn-id")
-        self.chat(stream=False)
+        self.assertEqual(first_turn, "%s-turn-1" % first)
+        # 同一轮内工具步骤（user 消息数不变）共用 Turn-ID。
+        self.chat(stream=False, messages=[
+            {"role": "user", "content": "你好"},
+            {"role": "assistant", "content": "中间步骤"},
+            {"role": "user", "content": "继续"},
+        ])
         second_headers = {k.lower(): v for k, v in self.state.last_chat_headers.items()}
         second = second_headers.get("x-raccoon-session-id")
         second_turn = second_headers.get("x-raccoon-turn-id")
         self.assertEqual(first, second)
-        self.assertNotEqual(first_turn, second_turn)
+        self.assertEqual(second_turn, "%s-turn-2" % first)
+
+    def test_tool_steps_share_turn_id_in_gateway(self):
+        msgs = [{"role": "user", "content": "first question"}]
+        self.chat(stream=False, messages=msgs)
+        h1 = {k.lower(): v for k, v in self.state.last_chat_headers.items()}
+        # 同一 user 轮内追加 assistant 步骤（user 数不变）→ Turn-ID 不变。
+        self.chat(stream=False, messages=msgs + [{"role": "assistant", "content": "step 1"}])
+        h_same = {k.lower(): v for k, v in self.state.last_chat_headers.items()}
+        self.assertEqual(h1["x-raccoon-turn-id"], h_same["x-raccoon-turn-id"])
+        self.chat(stream=False, messages=msgs + [
+            {"role": "assistant", "content": "step 1"},
+            {"role": "user", "content": "second"},
+        ])
+        h2 = {k.lower(): v for k, v in self.state.last_chat_headers.items()}
+        self.assertNotEqual(h1["x-raccoon-turn-id"], h2["x-raccoon-turn-id"])
+        self.assertEqual(h2["x-raccoon-turn-id"], "%s-turn-2" % h2["x-raccoon-session-id"])
+        self.assertEqual(h1["x-raccoon-title"], "first question")
+
+    def test_title_header_sanitizes_non_ascii_and_caps_length(self):
+        self.chat(stream=False, title="My 中文 Title\nLine2\t " + "x" * 40)
+        hdrs = {k.lower(): v for k, v in self.state.last_chat_headers.items()}
+        title = hdrs["x-raccoon-title"]
+        self.assertLessEqual(len(title), 32)
+        self.assertTrue(all(32 <= ord(ch) <= 126 for ch in title))
+        self.assertNotIn("%", title)
+        self.assertTrue(title.startswith("My Title Line2"))
+        self.chat(stream=False, title="纯中文标题\r\n换行")
+        hdrs2 = {k.lower(): v for k, v in self.state.last_chat_headers.items()}
+        self.assertEqual(hdrs2.get("x-raccoon-title"), "Box-Agent")
 
     def test_max_tokens_range_is_clamped_and_retried(self):
         self.state.max_tokens_range_once = True
@@ -1375,24 +1413,43 @@ class DesktopIdentityGatewayTest(GatewayBase):
         acct.auth["client_device_id"] = "dev-rac-001"
         hdrs = self._chat_headers()
         self.assertNotIn("x-client-device-id", hdrs)
-        self.assertEqual(hdrs.get("x-client-version"), "v1.3.2")
+        self.assertEqual(hdrs.get("x-client-version"), "v1.3.9")
         self.assertEqual(hdrs.get("user-agent"), "AsyncOpenAI/Python 2.8.0")
 
     def test_unbound_account_omits_device_id(self):
         hdrs = self._chat_headers()
         self.assertNotIn("x-client-device-id", hdrs)
-        self.assertEqual(hdrs.get("x-client-version"), "v1.3.2")
+        self.assertEqual(hdrs.get("x-client-version"), "v1.3.9")
 
     def test_sdk_fingerprint_headers(self):
         hdrs = self._chat_headers()
         self.assertEqual(hdrs.get("x-stainless-lang"), "python")
         self.assertEqual(hdrs.get("x-stainless-package-version"), "2.8.0")
+        self.assertEqual(hdrs.get("x-stainless-os"), "Windows")
+        self.assertEqual(hdrs.get("x-stainless-arch"), "other:amd64")
         self.assertEqual(hdrs.get("x-stainless-runtime"), "CPython")
         self.assertEqual(hdrs.get("x-stainless-runtime-version"), "3.12.13")
+        self.assertEqual(hdrs.get("x-stainless-raw-response"), "true")
+        self.assertEqual(hdrs.get("x-stainless-read-timeout"), "1200.0")
+        self.assertEqual(hdrs.get("x-client-os-version"), "10.0.26100")
         self.assertEqual(hdrs.get("accept"), "application/json")
-        self.assertEqual(hdrs.get("x-raccoon-call-kind"), "main")
-        self.assertRegex(hdrs.get("x-raccoon-session-id", ""), r"^sess-0-[0-9a-f]{8}$")
-        self.assertEqual(uuid.UUID(hdrs.get("x-raccoon-turn-id", "")).version, 4)
+        self.assertNotIn("x-raccoon-call-kind", hdrs)
+        self.assertRegex(hdrs.get("x-raccoon-session-id", ""),
+                         r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertTrue(hdrs.get("x-raccoon-turn-id", "").endswith("-turn-1"))
+        self.assertEqual(hdrs.get("x-raccoon-title"), "Box-Agent")
+
+    def test_chat_client_version_is_separate_from_control_version(self):
+        rc.save_config(self.data_dir, {"client_version": "v1.3.4", "chat_client_version": "1.3.10"})
+        hdrs = self._chat_headers()
+        self.assertEqual(hdrs.get("x-client-version"), "v1.3.10")
+        self.assertEqual(rc._client_headers(rc.load_config(self.data_dir))["x-client-version"], "v1.3.4")
+
+    def test_explicit_control_client_version_does_not_override_chat_default(self):
+        rc.save_config(self.data_dir, {"client_version": "v1.3.4"})
+        hdrs = self._chat_headers()
+        self.assertEqual(hdrs.get("x-client-version"), "v1.3.9")
+        self.assertEqual(rc._client_headers(rc.load_config(self.data_dir))["x-client-version"], "v1.3.4")
 
 
 class HourlyBudgetGatewayTest(GatewayBase):

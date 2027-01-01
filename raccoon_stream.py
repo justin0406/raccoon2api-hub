@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import random
+import re
 import secrets
 import socket
 import threading
@@ -1002,31 +1003,51 @@ def _peek_first_sse_frame(resp, deadline=None):
 
 
 def _safe_header_title(title):
-    val = str(title or "").replace("\r", " ").replace("\n", " ").strip()
-    if not val:
+    """X-RACCOON-Title 取值：上游网关只收可打印 ASCII（≤32 字符）。
+
+    原始用户文本里的中文 / CRLF / 控制字符会被网关以 502
+    ``Header 'X-RACCOON-Title' has invalid value`` 拒绝（nircikt 0.4.27
+    实测）；纯非 ASCII 或清洗后为空则回退官方会话默认值 ``Box-Agent``，
+    空输入返回空串（调用方不发该头）。
+    """
+    raw = str(title or "")
+    if not raw.strip():
         return ""
+    cleaned = re.sub(r"[\r\n\t]+", " ", raw)
+    cleaned = re.sub(r"[^\x20-\x7e]", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[:32].strip()
+    return cleaned or "Box-Agent"
+
+
+def _first_user_text(body):
+    """对话首条 user 消息的纯文本（用于 X-RACCOON-Title 兜底）。"""
     try:
-        val.encode("latin-1")
-        return val
-    except UnicodeEncodeError:
-        return urllib.parse.quote(val, safe="")
+        for message in (body or {}).get("messages") or []:
+            if isinstance(message, dict) and message.get("role") == "user":
+                return _msg_text(message)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
 
 
-_SESSION_IDS = {}
-_SESSION_IDS_LOCK = threading.Lock()
-SESSION_ID_TTL = 2 * 3600.0
-SESSION_ID_CAP = 256
+def _uuidish(seed):
+    """由 seed 生成稳定的 UUID v4 形状 id（36 字符），跨进程重启不变。"""
+    raw = hashlib.sha256(seed.encode("utf-8", "replace")).digest()[:16]
+    b = bytearray(raw)
+    b[6] = (b[6] & 0x0F) | 0x40
+    b[8] = (b[8] & 0x3F) | 0x80
+    h = bytes(b).hex()
+    return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
 
 
 def _conversation_session_id(uid, body):
-    """X-RACCOON-Session-ID：sess-0-<8hex>，按 uid+首条 user 消息，2h 滑动 TTL。
+    """X-RACCOON-Session-ID：UUID 形状（36 字符），同一会话稳定。
 
-    官方桌面端（niyou #171 / 601d870）的 chat 指纹要求这一形状；账号轮询/
-    会话亲和仍由 session_key 与 pool.bind_session 单独决定，不绑死同一账号。
-
-    key 只留 uid + 首条 user 消息的轻量指纹（SHA-256 前 32 位）：摘要逐块 update，
-    文本全文参与、图片块只取长度与首尾各 64 字符，不再对整条消息 json.dumps
-    （含 MB 级 base64 图片时省下几十 ms 与几十 MB 临时串）；value 形状不变。
+    形状对齐官方 Magpie raccoon 插件 0.1.50（#1569 `cec32dee` 的 `uuidish`）
+    与 nircikt 0.4.27 的 2027-01-01 桌面端 1.3.9 MITM 抓包（seq 309/310/320/335
+    为 UUID 形状）；此前本地用 niyou #171 的 `sess-0-<8hex>` 与两来源都不符。
+    由 uid + 首条 user 消息的轻量指纹（SHA-256 前 32 位，文本全文参与、图片块
+    只取长度与首尾各 64 字符）派生，不保存用户文本、无状态、跨重启稳定。
     """
     digest = hashlib.sha256()
     found = False
@@ -1036,23 +1057,32 @@ def _conversation_session_id(uid, body):
                 _update_message_digest(digest, "user", message.get("content"))
                 found = True
                 break
-    except Exception:
+    except Exception:  # noqa: BLE001
         found = False
     if not found:
         digest = hashlib.sha256(b"default")
-    key = "%s|%s" % (uid, digest.hexdigest()[:32])
-    now = time.time()
-    with _SESSION_IDS_LOCK:
-        entry = _SESSION_IDS.get(key)
-        if entry and now - entry[1] < SESSION_ID_TTL:
-            _SESSION_IDS[key] = (entry[0], now)
-            return entry[0]
-        if len(_SESSION_IDS) >= SESSION_ID_CAP:
-            oldest = min(_SESSION_IDS.items(), key=lambda kv: kv[1][1])
-            _SESSION_IDS.pop(oldest[0], None)
-        sid = "sess-0-" + secrets.token_hex(4)
-        _SESSION_IDS[key] = (sid, now)
-        return sid
+    return _uuidish("raccoon-session|%s|%s" % (uid, digest.hexdigest()[:32]))
+
+
+def _conversation_turn_id(session_id, body):
+    """X-RACCOON-Turn-ID：``<session>-turn-<user 消息数>``。
+
+    官方 Magpie raccoon 0.1.50（#1569 的 ``turnOf``）同款：同一轮用户消息里的
+    工具调用步骤共享同一个 Turn-ID，下一条 user 消息才自增；不再每个 HTTP
+    请求换一个新 UUID（否则 10 步工具循环看起来像 10 个新轮次）。
+    """
+    if not session_id:
+        return ""
+    users = 0
+    try:
+        for message in (body or {}).get("messages") or []:
+            if isinstance(message, dict) and message.get("role") == "user":
+                users += 1
+    except Exception:  # noqa: BLE001
+        users = 0
+    if users <= 0:
+        return ""
+    return "%s-turn-%d" % (session_id, users)
 
 
 def _chat_url(body, base=None):
@@ -1077,19 +1107,25 @@ def _client_chat_once(acct, body, cfg, requested_model, turn_title="", deadline=
     for key in [k for k in headers if str(k).lower() == "x-client-device-id"]:
         headers.pop(key, None)
     headers.update(_sdk_client_headers(cfg))
+    session_id = _conversation_session_id(acct.uid, body)
+    turn_id = _conversation_turn_id(session_id, body)
     headers.update({
         "Content-Type": "application/json",
         "Accept": "application/json",
         "Cache-Control": "no-cache",
         "Accept-Encoding": "identity",
-        "X-RACCOON-Session-ID": _conversation_session_id(acct.uid, body),
-        "X-RACCOON-Turn-ID": str(uuid.uuid4()),
-        "X-RACCOON-Call-Kind": "main",
     })
-    if turn_title:
-        safe_title = _safe_header_title(turn_title)
-        if safe_title:
-            headers["X-RACCOON-Title"] = safe_title
+    if session_id:
+        headers["X-RACCOON-Session-ID"] = session_id
+    if turn_id:
+        headers["X-RACCOON-Turn-ID"] = turn_id
+    # 主对话不再发 X-RACCOON-Call-Kind：官方插件 0.1.50 发 session_turn，
+    # 1.3.9 MITM（nircikt seq 309/310/320/335）主对话不带（仅 title_generate
+    # 等辅助调用带），本仓旧值 "main" 两个来源都没有。任务形态（PR #2650）
+    # 同样不带该头。
+    title = _safe_header_title(turn_title) or _safe_header_title(_first_user_text(body))
+    if title:
+        headers["X-RACCOON-Title"] = title
     raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
     #: 正文超时优先（流式=首帧后的相邻数据空闲）；配 0 时回落到流式总超时。
     body_timeout = float(cfg.get("body_timeout_seconds", BODY_TIMEOUT) or 0.0)
